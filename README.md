@@ -6,7 +6,7 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
 
 ## Packages
 
-- `webhooks` sends webhooks as [Standard Webhooks](https://www.standardwebhooks.com/)
+- `webhooks` signs and sends webhooks as [Standard Webhooks](https://www.standardwebhooks.com/)
   describes: signed with the official library, posted only to public addresses, with the
   spec's status handling and retry schedule.
 
