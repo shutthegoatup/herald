@@ -239,7 +239,7 @@ func TestPostSendsWhatWasSignedElsewhere(t *testing.T) {
 
 func TestOutcomeString(t *testing.T) {
 	for o, want := range map[webhooks.Outcome]string{webhooks.Delivered: "delivered", webhooks.Failed: "failed",
-		webhooks.Throttled: "throttled", webhooks.Gone: "gone", webhooks.Refused: "refused", 0: "Outcome(0)"} {
+		webhooks.Throttled: "throttled", webhooks.Gone: "gone", webhooks.Refused: "refused", webhooks.Cancelled: "cancelled", 0: "Outcome(0)"} {
 		if o.String() != want {
 			t.Errorf("%d: %q", int(o), o.String())
 		}

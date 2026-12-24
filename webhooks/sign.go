@@ -22,9 +22,10 @@ const (
 )
 
 var (
-	// ErrInvalidID is a message id that is empty or holds a '.', which the spec forbids
-	// because the signed content is delimited by them.
-	ErrInvalidID = errors.New("webhooks: a message id must be non-empty and hold no '.'")
+	// ErrInvalidID is a message id that is empty, holds a '.', which the spec forbids
+	// because the signed content is delimited by them, or holds anything but visible ASCII,
+	// which can't be sent in its header.
+	ErrInvalidID = errors.New("webhooks: a message id must be visible ASCII with no '.'")
 	// ErrNoSecret is a request to sign with no secret at all.
 	ErrNoSecret = errors.New("webhooks: no secret to sign with")
 	// ErrInvalidSecret is a secret that isn't whsec_ and the base64 of 24 to 64 bytes.
@@ -52,12 +53,12 @@ func parseSecret(secret string) (*standardwebhooks.Webhook, error) {
 }
 
 // Sign returns the webhook-id, webhook-timestamp and webhook-signature headers for one
-// attempt at sending body. The id must be the same on every attempt at a message, and at
-// should be the attempt's own time, so a retry is signed afresh. Each secret adds a
+// attempt at sending body. The id must be the same on every attempt at a message; the
+// time, at, should be the attempt's own, so a retry is signed afresh. Each secret adds a
 // signature, so that a consumer still holding the previous secret during a rotation can
 // verify it.
 func Sign(id string, at time.Time, body []byte, secrets []string) (http.Header, error) {
-	if id == "" || strings.Contains(id, ".") {
+	if id == "" || strings.ContainsFunc(id, func(r rune) bool { return r <= ' ' || r >= 0x7f || r == '.' }) {
 		return nil, ErrInvalidID
 	}
 	if len(secrets) == 0 {

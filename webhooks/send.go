@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -31,9 +32,12 @@ const (
 	Throttled
 	// Gone is 410: the endpoint wants no more webhooks. Disable it.
 	Gone
-	// Refused is an attempt never made, because the URL or the address it resolves to isn't
-	// allowed. Trying again won't help.
+	// Refused is an attempt never made, because the URL, the address it resolves to, the
+	// secrets or the headers aren't allowed. Trying again won't help.
 	Refused
+	// Cancelled is an attempt the caller's context ended before an answer came. It says
+	// nothing about the endpoint, so don't count it against it.
+	Cancelled
 )
 
 func (o Outcome) String() string {
@@ -48,6 +52,8 @@ func (o Outcome) String() string {
 		return "gone"
 	case Refused:
 		return "refused"
+	case Cancelled:
+		return "cancelled"
 	}
 	return "Outcome(" + strconv.Itoa(int(o)) + ")"
 }
@@ -57,8 +63,11 @@ var (
 	ErrURL = errors.New("webhooks: the URL must be absolute and use https")
 	// ErrPrivateAddress is a host that is, or resolves to, an address that isn't public.
 	ErrPrivateAddress = errors.New("webhooks: the host is not a public address")
-	// ErrTimeout is an endpoint that didn't answer within the sender's timeout.
+	// ErrTimeout is an endpoint that didn't answer within the sender's timeouts.
 	ErrTimeout = errors.New("webhooks: the endpoint didn't answer in time")
+	// ErrHeader is a header that can't be sent: a name that isn't a token, or a value
+	// holding a control character.
+	ErrHeader = errors.New("webhooks: a header name or value can't be sent")
 )
 
 // StatusError is an answer outside 2xx.
@@ -112,6 +121,9 @@ type Options struct {
 const (
 	defaultTimeout     = 15 * time.Second
 	defaultDialTimeout = 10 * time.Second
+	// A sender reaches many hosts, so idle connections are bounded and let go.
+	maxIdleConns    = 100
+	idleConnTimeout = 90 * time.Second
 	// maxDrain is how much of an answer's body is read, so its connection can be reused.
 	maxDrain = 64 << 10
 )
@@ -137,6 +149,8 @@ func NewSender(o Options) *Sender {
 		DialContext:         dialer(o),
 		TLSHandshakeTimeout: o.DialTimeout,
 		DisableCompression:  true,
+		MaxIdleConns:        maxIdleConns,
+		IdleConnTimeout:     idleConnTimeout,
 	}
 	return &Sender{opts: o, client: &http.Client{
 		Transport:     transport,
@@ -144,6 +158,9 @@ func NewSender(o Options) *Sender {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
+
+// CloseIdleConnections closes the connections the sender keeps for reuse.
+func (s *Sender) CloseIdleConnections() { s.client.CloseIdleConnections() }
 
 var guard = ssrf.New(ssrf.WithAnyPort())
 
@@ -190,6 +207,9 @@ func (s *Sender) Post(ctx context.Context, rawURL string, h http.Header, body []
 	if err != nil {
 		return Result{Outcome: Refused, Err: ErrURL}
 	}
+	if !validHeader(h) {
+		return Result{Outcome: Refused, Err: ErrHeader}
+	}
 	req.Header = h.Clone()
 	if req.Header == nil {
 		req.Header = http.Header{}
@@ -197,13 +217,21 @@ func (s *Sender) Post(ctx context.Context, rawURL string, h http.Header, body []
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	// An empty User-Agent stops net/http sending its own, which some firewalls refuse.
-	req.Header.Set("User-Agent", s.opts.UserAgent)
+	if s.opts.UserAgent != "" {
+		req.Header.Set("User-Agent", s.opts.UserAgent)
+	} else if _, set := req.Header["User-Agent"]; !set {
+		// An empty User-Agent stops net/http sending its own, which some firewalls refuse.
+		req.Header["User-Agent"] = []string{""}
+	}
 
 	started := time.Now()
 	res, err := s.client.Do(req)
 	if err != nil {
-		return Result{Outcome: failedOrRefused(err), Duration: time.Since(started), Err: transportError(err)}
+		elapsed := time.Since(started)
+		if ctx.Err() != nil {
+			return Result{Outcome: Cancelled, Duration: elapsed, Err: fmt.Errorf("webhooks: %w", ctx.Err())}
+		}
+		return Result{Outcome: failedOrRefused(err), Duration: elapsed, Err: transportError(err)}
 	}
 	// The status is the answer; a body cut short changes nothing about it.
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxDrain))
@@ -240,15 +268,37 @@ func failedOrRefused(err error) Outcome {
 	return Failed
 }
 
-// transportError is a failure to get an answer, in the package's own terms where it has them.
+// transportError is a failure to get an answer, without net/http's restatement of the URL,
+// and marked ErrTimeout when it was a timeout of any kind.
 func transportError(err error) error {
-	if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
-		return ErrTimeout
-	}
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		return urlErr.Err
+		err = urlErr.Err
+	}
+	if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
+		return fmt.Errorf("%w: %w", ErrTimeout, err)
 	}
 	return err
+}
+
+// validHeader is whether every name is an RFC 9110 token and no value holds a control
+// character other than a tab, which net/http would otherwise refuse after the attempt began.
+func validHeader(h http.Header) bool {
+	for name, values := range h {
+		if name == "" || strings.ContainsFunc(name, func(r rune) bool { return !isTokenChar(r) }) {
+			return false
+		}
+		for _, v := range values {
+			if strings.ContainsFunc(v, func(r rune) bool { return (r < 0x20 && r != '\t') || r == 0x7f }) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isTokenChar(r rune) bool {
+	return r < 0x7f && (r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+		strings.ContainsRune("!#$%&'*+-.^_`|~", r))
 }
 
 // retryAfter reads a Retry-After header, delay-seconds or an HTTP-date (RFC 9110 §10.2.3),
@@ -257,7 +307,11 @@ func retryAfter(value string, now time.Time) time.Duration {
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+	if isDigits(value) {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return maxRetryAfter
+		}
 		if seconds <= 0 {
 			return 0
 		}
@@ -268,6 +322,11 @@ func retryAfter(value string, now time.Time) time.Duration {
 		return 0
 	}
 	return max(min(at.Sub(now), maxRetryAfter), 0)
+}
+
+// isDigits is RFC 9110's delay-seconds, 1*DIGIT: no sign, no space.
+func isDigits(s string) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return r < '0' || r > '9' })
 }
 
 // maxRetryAfter keeps an absurd Retry-After from overflowing; Retry.Next caps it further.

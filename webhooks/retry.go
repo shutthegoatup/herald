@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// SpecSchedule is the spec's example retry schedule: the wait after each failed attempt,
+// specSchedule is the spec's example retry schedule: the wait after each failed attempt,
 // about three days in all.
-var SpecSchedule = []time.Duration{
+var specSchedule = []time.Duration{
 	5 * time.Second,
 	5 * time.Minute,
 	30 * time.Minute,
@@ -20,16 +20,19 @@ var SpecSchedule = []time.Duration{
 	24 * time.Hour,
 }
 
+// SpecSchedule returns the spec's example retry schedule, about three days in all.
+func SpecSchedule() []time.Duration { return slices.Clone(specSchedule) }
+
 // DefaultRetry is the spec's schedule with a tenth of jitter either way, as the spec
 // recommends, so that endpoints failing together don't all come back at once.
-var DefaultRetry = Retry{Schedule: SpecSchedule, Jitter: 0.1}
+func DefaultRetry() Retry { return Retry{Jitter: 0.1} }
 
 // Retry is when to try a message again after a failed attempt.
 type Retry struct {
-	// Schedule is the wait after each failed attempt in turn; nil is SpecSchedule. Once it
-	// is spent, the message has failed.
+	// Schedule is the wait after each failed attempt in turn; nil is the spec's. Once it is
+	// spent, the message has failed.
 	Schedule []time.Duration
-	// Jitter moves each wait by up to this fraction of it either way. 0 is none.
+	// Jitter moves each wait by up to this fraction of it either way, from 0 (none) to 1.
 	Jitter float64
 }
 
@@ -40,14 +43,14 @@ type Retry struct {
 func (r Retry) Next(failures int, retryAfter time.Duration) (time.Duration, bool) {
 	schedule := r.Schedule
 	if schedule == nil {
-		schedule = SpecSchedule
+		schedule = specSchedule
 	}
 	if failures < 1 || failures > len(schedule) {
 		return 0, false
 	}
 	wait := schedule[failures-1]
-	if r.Jitter > 0 {
-		wait = time.Duration(float64(wait) * (1 + r.Jitter*(2*rand.Float64()-1)))
+	if jitter := min(r.Jitter, 1); jitter > 0 {
+		wait = time.Duration(float64(wait) * (1 + jitter*(2*rand.Float64()-1)))
 	}
 	if asked := min(retryAfter, slices.Max(schedule)); asked > wait {
 		wait = asked

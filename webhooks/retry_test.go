@@ -69,7 +69,7 @@ func TestRetryHonoursRetryAfterUpToTheLongestWait(t *testing.T) {
 }
 
 func TestDefaultRetryIsTheSpecWithJitter(t *testing.T) {
-	if webhooks.DefaultRetry.Jitter <= 0 || len(webhooks.DefaultRetry.Schedule) != len(webhooks.SpecSchedule) {
-		t.Fatalf("DefaultRetry = %+v", webhooks.DefaultRetry)
+	if r := webhooks.DefaultRetry(); r.Jitter <= 0 || r.Schedule != nil {
+		t.Fatalf("DefaultRetry() = %+v", r)
 	}
 }

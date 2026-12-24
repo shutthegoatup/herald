@@ -24,9 +24,12 @@ func Example() {
 		case webhooks.Refused:
 			// Tell whoever set the endpoint up; no retry can reach it.
 			return
+		case webhooks.Cancelled:
+			// Shutting down: send it again later, without counting this attempt.
+			return
 		}
 		failures++
-		wait, ok := webhooks.DefaultRetry.Next(failures, res.RetryAfter)
+		wait, ok := webhooks.DefaultRetry().Next(failures, res.RetryAfter)
 		if !ok {
 			// The schedule is spent: the message has failed.
 			return
