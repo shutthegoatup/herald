@@ -176,10 +176,11 @@ func reverse(s string) string {
 // Quiet is a logger that drops everything.
 var Quiet = slog.New(slog.DiscardHandler)
 
-// Eventually waits for cond, failing the test after ten seconds.
+// Eventually waits for cond, failing the test after 30 seconds: River's rescuer starts on a
+// stagger, under a leader it elects.
 func Eventually(t testing.TB, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)

@@ -241,13 +241,22 @@ func (c *Client) Record(ctx context.Context, t Ticket, res webhooks.Result) (Nex
 	default:
 		return Next{}, fmt.Errorf("herald: recording an attempt with outcome %v", res.Outcome)
 	}
-	// The answer came, so the record outlives the caller's context: an attempt not
-	// recorded is made again. Via tries again if this fails.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	// The answer came, so the record outlives the caller's cancellation, though not its
+	// deadline: an attempt not recorded is made again. Via tries again if this fails.
+	ctx, cancel := detach(ctx, recordTimeout)
 	defer cancel()
 	return c.record(ctx, t.run, t.seen, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, state EndpointState) (Next, error) {
 		return c.settle(ctx, tx, attempt{Ticket: t, delivery: l.ID, endpoint: l.EndpointID, roundBase: l.RoundBase, test: l.Test, res: res}, state, l.Now)
 	})
+}
+
+// detach outlives ctx's cancellation but not its deadline, for at most d.
+func detach(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(d)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
 }
 
 // ticketMAC authenticates the ticket's fields with the schema's ticket key, read once.

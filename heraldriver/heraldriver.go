@@ -44,15 +44,17 @@ type Config struct {
 
 const defaultTimeout = 2 * time.Minute
 
-// RescueAfter is what to set the RescueStuckJobsAfter of each River client working
-// herald's queue to. A worker that dies mid-attempt leaves its delivery waiting this
-// long for River's rescuer, where River's default is an hour; any shorter, and River
-// would rescue attempts still being made.
+// RescueAfter is the least RescueStuckJobsAfter for every River client started on
+// herald's database, since the rescuer runs on whichever is leader. A worker that dies
+// mid-attempt leaves its delivery waiting this long, where River's default is an hour;
+// any shorter, and River would rescue attempts still being made. River refuses one
+// shorter than the client's JobTimeout: set the larger of the two.
 func (c Config) RescueAfter() time.Duration {
 	if c.Timeout <= 0 {
 		c.Timeout = defaultTimeout
 	}
-	return c.Timeout + 30*time.Second
+	// An attempt can outlast Timeout by its record's 15 seconds and an abandon's.
+	return c.Timeout + time.Minute
 }
 
 // crashAllowance is how many runs River may count as failed that herald didn't, such as
