@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shutthegoatup/drover"
 
 	"github.com/shutthegoatup/herald"
 )
@@ -21,30 +22,49 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	c, err := herald.New(pool, herald.Config{Sealer: keyRing{}})
+	// The application owns drover: herald borrows its client and its workers.
+	queue, err := drover.New(pool, drover.Config{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := queue.Migrate(ctx); err != nil {
+		log.Fatal(err)
+	}
+	c, err := herald.New(pool, herald.Config{Sealer: keyRing{}, Drover: queue})
 	if err != nil {
 		log.Fatal(err)
 	}
 	if err := c.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
+	worker := drover.NewWorker(queue, drover.WorkerConfig{})
+	c.Register(worker)
+	go func() { log.Fatal(worker.Run(ctx)) }()
 
-	// Create the endpoint in the transaction that records who asked for it.
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer tx.Rollback(ctx) // a no-op once committed
-	endpoint, secret, err := c.With(tx).CreateEndpoint(ctx, "acme", herald.EndpointInput{
+	endpoint, secret, err := c.CreateEndpoint(ctx, "acme", herald.EndpointInput{
 		URL:        "https://example.com/webhooks",
 		EventTypes: []herald.EventType{"invoice.paid"},
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Show the secret once: the receiver verifies signatures with it.
+	log.Println(endpoint.ID, secret)
+
+	// Publish in the transaction that makes the change, so the webhook goes out if, and
+	// only if, the change commits.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer tx.Rollback(ctx) // a no-op once committed
+	// ... the application's own writes ...
+	if _, err := c.With(tx).Publish(ctx, "acme", "invoice.paid", func() (any, error) {
+		return map[string]string{"invoice": "in_1"}, nil
+	}); err != nil {
+		log.Fatal(err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		log.Fatal(err)
 	}
-	// Show the secret once: the receiver verifies signatures with it.
-	log.Println(endpoint.ID, secret)
 }

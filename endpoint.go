@@ -87,8 +87,11 @@ type Endpoint struct {
 	EventTypes     []EventType
 	State          EndpointState
 	StateChangedAt time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	// FailingSince is when the endpoint's current run of failed attempts began; zero while
+	// its latest attempt succeeded.
+	FailingSince time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // EndpointInput is what the application sets on an endpoint.
@@ -158,8 +161,8 @@ func (c *Client) CreateEndpoint(ctx context.Context, tenant Tenant, in EndpointI
 		return Endpoint{}, "", err
 	}
 	var e Endpoint
-	err = c.inTx(ctx, func(tx templated) error {
-		row, err := c.queries.CreateEndpoint(ctx, tx, dbsqlc.CreateEndpointParams{
+	err = c.inTx(ctx, func(tx pgx.Tx) error {
+		row, err := c.queries.CreateEndpoint(ctx, c.on(tx), dbsqlc.CreateEndpointParams{
 			ID:          uuid.UUID(id),
 			Tenant:      string(tenant),
 			Url:         in.URL,
@@ -171,7 +174,7 @@ func (c *Client) CreateEndpoint(ctx context.Context, tenant Tenant, in EndpointI
 			return err
 		}
 		e = endpointFrom(row)
-		return c.queries.InsertSecret(ctx, tx, dbsqlc.InsertSecretParams{
+		return c.queries.InsertSecret(ctx, c.on(tx), dbsqlc.InsertSecretParams{
 			ID: uuid.NewV7(), EndpointID: row.ID, Sealed: sealed, Now: c.clock(),
 		})
 	})
@@ -248,8 +251,8 @@ func (c *Client) DisableEndpoint(ctx context.Context, tenant Tenant, id Endpoint
 	}))
 }
 
-// EnableEndpoint resumes sending to the endpoint, whatever disabled it. Nothing missed
-// while it was disabled is sent by enabling it.
+// EnableEndpoint resumes sending to the endpoint, whatever disabled it, with its failures
+// forgotten. Nothing missed while it was disabled is sent by enabling it.
 func (c *Client) EnableEndpoint(ctx context.Context, tenant Tenant, id EndpointID) (Endpoint, error) {
 	if !tenant.valid() {
 		return Endpoint{}, ErrNotFound
@@ -259,21 +262,29 @@ func (c *Client) EnableEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 	}))
 }
 
-// DeleteEndpoint deletes the endpoint and its secrets, or returns ErrNotFound.
+// DeleteEndpoint deletes the endpoint with its secrets and deliveries, or returns
+// ErrNotFound.
 func (c *Client) DeleteEndpoint(ctx context.Context, tenant Tenant, id EndpointID) error {
 	if !tenant.valid() {
 		return ErrNotFound
 	}
-	n, err := c.queries.DeleteEndpoint(ctx, c.conn(), dbsqlc.DeleteEndpointParams{
-		ID: uuid.UUID(id), Tenant: string(tenant),
+	return c.inTx(ctx, func(tx pgx.Tx) error {
+		if err := c.queries.LockEndpointDeliveries(ctx, c.on(tx), dbsqlc.LockEndpointDeliveriesParams{
+			ID: uuid.UUID(id), Tenant: string(tenant),
+		}); err != nil {
+			return err
+		}
+		n, err := c.queries.DeleteEndpoint(ctx, c.on(tx), dbsqlc.DeleteEndpointParams{
+			ID: uuid.UUID(id), Tenant: string(tenant),
+		})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 func found(row dbsqlc.Endpoint, err error) (Endpoint, error) {
@@ -291,7 +302,12 @@ func endpointFrom(row dbsqlc.Endpoint) Endpoint {
 	for i, t := range row.EventTypes {
 		types[i] = EventType(t)
 	}
+	var failingSince time.Time
+	if row.FailingSince != nil {
+		failingSince = *row.FailingSince
+	}
 	return Endpoint{
+		FailingSince:   failingSince,
 		ID:             EndpointID(row.ID),
 		Tenant:         Tenant(row.Tenant),
 		URL:            row.Url,

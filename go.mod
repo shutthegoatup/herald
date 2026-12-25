@@ -5,6 +5,7 @@ go 1.27
 require (
 	code.dny.dev/ssrf v0.3.0
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/shutthegoatup/drover v0.28.0
 	github.com/standard-webhooks/standard-webhooks/libraries v1.4.2
 )
 

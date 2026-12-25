@@ -33,25 +33,25 @@ func (c *Client) RotateSecret(ctx context.Context, tenant Tenant, id EndpointID)
 	if err != nil {
 		return "", err
 	}
-	err = c.inTx(ctx, func(tx templated) error {
-		_, err := c.queries.LockEndpoint(ctx, tx, dbsqlc.LockEndpointParams{ID: uuid.UUID(id), Tenant: string(tenant)})
+	err = c.inTx(ctx, func(tx pgx.Tx) error {
+		_, err := c.queries.LockEndpoint(ctx, c.on(tx), dbsqlc.LockEndpointParams{ID: uuid.UUID(id), Tenant: string(tenant)})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
 		}
-		if err := c.queries.RetireCurrentSecret(ctx, tx, dbsqlc.RetireCurrentSecretParams{
+		if err := c.queries.RetireCurrentSecret(ctx, c.on(tx), dbsqlc.RetireCurrentSecretParams{
 			EndpointID: uuid.UUID(id), Overlap: c.overlap, Now: c.clock(),
 		}); err != nil {
 			return err
 		}
-		if err := c.queries.InsertSecret(ctx, tx, dbsqlc.InsertSecretParams{
+		if err := c.queries.InsertSecret(ctx, c.on(tx), dbsqlc.InsertSecretParams{
 			ID: uuid.NewV7(), EndpointID: uuid.UUID(id), Sealed: sealed, Now: c.clock(),
 		}); err != nil {
 			return err
 		}
-		return c.queries.PruneSecrets(ctx, tx, dbsqlc.PruneSecretsParams{
+		return c.queries.PruneSecrets(ctx, c.on(tx), dbsqlc.PruneSecretsParams{
 			EndpointID: uuid.UUID(id), Keep: maxLiveSecrets, Now: c.clock(),
 		})
 	})

@@ -136,7 +136,7 @@ func TestSealerFailure(t *testing.T) {
 	}
 	works, _ := newClient(t, Config{})
 	e, first := create(t, works, "t")
-	failing, err := New(pool(t), Config{Schema: works.Schema(), Sealer: testSealer{failSeal: broken}})
+	failing, err := New(pool(t), Config{Schema: works.Schema(), Sealer: testSealer{failSeal: broken}, Drover: works.drover})
 	if err != nil {
 		t.Fatal(err)
 	}

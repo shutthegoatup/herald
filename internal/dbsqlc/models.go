@@ -12,6 +12,139 @@ import (
 	"uuid"
 )
 
+type AttemptOutcome string
+
+const (
+	AttemptOutcomeDelivered AttemptOutcome = "delivered"
+	AttemptOutcomeFailed    AttemptOutcome = "failed"
+	AttemptOutcomeThrottled AttemptOutcome = "throttled"
+	AttemptOutcomeGone      AttemptOutcome = "gone"
+	AttemptOutcomeRefused   AttemptOutcome = "refused"
+)
+
+func (e *AttemptOutcome) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = AttemptOutcome(s)
+	case string:
+		*e = AttemptOutcome(s)
+	default:
+		return fmt.Errorf("unsupported scan type for AttemptOutcome: %T", src)
+	}
+	return nil
+}
+
+type NullAttemptOutcome struct {
+	AttemptOutcome AttemptOutcome
+	Valid          bool // Valid is true if AttemptOutcome is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullAttemptOutcome) Scan(value interface{}) error {
+	if value == nil {
+		ns.AttemptOutcome, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.AttemptOutcome.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullAttemptOutcome) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.AttemptOutcome), nil
+}
+
+type DeliveryFailure string
+
+const (
+	DeliveryFailureExhausted        DeliveryFailure = "exhausted"
+	DeliveryFailureRefused          DeliveryFailure = "refused"
+	DeliveryFailureGone             DeliveryFailure = "gone"
+	DeliveryFailureEndpointDisabled DeliveryFailure = "endpoint_disabled"
+	DeliveryFailureAbandoned        DeliveryFailure = "abandoned"
+)
+
+func (e *DeliveryFailure) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = DeliveryFailure(s)
+	case string:
+		*e = DeliveryFailure(s)
+	default:
+		return fmt.Errorf("unsupported scan type for DeliveryFailure: %T", src)
+	}
+	return nil
+}
+
+type NullDeliveryFailure struct {
+	DeliveryFailure DeliveryFailure
+	Valid           bool // Valid is true if DeliveryFailure is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullDeliveryFailure) Scan(value interface{}) error {
+	if value == nil {
+		ns.DeliveryFailure, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.DeliveryFailure.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullDeliveryFailure) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.DeliveryFailure), nil
+}
+
+type DeliveryStatus string
+
+const (
+	DeliveryStatusQueued    DeliveryStatus = "queued"
+	DeliveryStatusDelivered DeliveryStatus = "delivered"
+	DeliveryStatusFailed    DeliveryStatus = "failed"
+)
+
+func (e *DeliveryStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = DeliveryStatus(s)
+	case string:
+		*e = DeliveryStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for DeliveryStatus: %T", src)
+	}
+	return nil
+}
+
+type NullDeliveryStatus struct {
+	DeliveryStatus DeliveryStatus
+	Valid          bool // Valid is true if DeliveryStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullDeliveryStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.DeliveryStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.DeliveryStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullDeliveryStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.DeliveryStatus), nil
+}
+
 type EndpointState string
 
 const (
@@ -56,6 +189,29 @@ func (ns NullEndpointState) Value() (driver.Value, error) {
 	return string(ns.EndpointState), nil
 }
 
+type Attempt struct {
+	DeliveryID uuid.UUID
+	N          int32
+	StartedAt  time.Time
+	Duration   time.Duration
+	Outcome    AttemptOutcome
+	HttpStatus int32
+	Error      string
+}
+
+type Delivery struct {
+	ID            uuid.UUID
+	MessageID     string
+	EndpointID    uuid.UUID
+	Status        DeliveryStatus
+	Failure       *DeliveryFailure
+	Attempts      int32
+	NextAttemptAt time.Time
+	DeliveredAt   *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
 type Endpoint struct {
 	ID             uuid.UUID
 	Tenant         string
@@ -66,6 +222,9 @@ type Endpoint struct {
 	StateChangedAt time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	FailingSince   *time.Time
+	LastFailedAt   *time.Time
+	Revision       int64
 }
 
 type EndpointSecret struct {
@@ -74,4 +233,12 @@ type EndpointSecret struct {
 	Sealed     string
 	CreatedAt  time.Time
 	ExpiresAt  *time.Time
+}
+
+type Message struct {
+	ID        string
+	Tenant    string
+	EventType string
+	Body      []byte
+	CreatedAt time.Time
 }

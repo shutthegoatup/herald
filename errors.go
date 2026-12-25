@@ -17,4 +17,5 @@ var (
 	ErrInvalidDescription = errors.New("herald: the description must be at most 1024 bytes of UTF-8, without NUL")
 	ErrInvalidEventTypes  = errors.New(`herald: event types must be 1 to 100 names of [A-Za-z0-9._:-], or "*" alone`)
 	ErrInvalidLimit       = errors.New("herald: the limit must be between 0 and 500")
+	ErrInvalidEventType   = errors.New("herald: a message's event type must be a name of [A-Za-z0-9._:-]")
 )

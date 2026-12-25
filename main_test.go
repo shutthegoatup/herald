@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shutthegoatup/drover"
 )
 
 // Tests that need Postgres read HERALD_TEST_DATABASE_URL. Without it they skip, unless CI
@@ -120,6 +122,9 @@ func newSchemaClient(t testing.TB, cfg Config) *Client {
 	if cfg.Sealer == nil {
 		cfg.Sealer = testSealer{}
 	}
+	if cfg.Drover == nil {
+		cfg.Drover = newDrover(t, cfg.Schema+"_drover", cfg.Now)
+	}
 	c, err := New(p, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +139,27 @@ func newSchemaClient(t testing.TB, cfg Config) *Client {
 	}
 	return c
 }
+
+// newDrover returns a drover client on a fresh, migrated schema, on the clock given.
+func newDrover(t testing.TB, schema string, now func() time.Time) *drover.Client {
+	t.Helper()
+	p := pool(t)
+	d, err := drover.New(p, drover.Config{Schema: schema, Now: now, Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := p.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
+			t.Errorf("dropping schema: %v", err)
+		}
+	})
+	if err := d.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+var quiet = slog.New(slog.DiscardHandler)
 
 func create(t testing.TB, c *Client, tenant Tenant, types ...EventType) (Endpoint, string) {
 	t.Helper()
