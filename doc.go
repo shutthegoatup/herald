@@ -7,7 +7,8 @@
 //
 // [Client.Publish] stores a message and queues a delivery of it to each subscribed
 // endpoint, in the caller's transaction when bound with [Client.With]. Attempts run on
-// the application's drover workers ([Client.Register]): each is signed as it is made,
+// the application's queue workers, through a [Queue] such as
+// [github.com/shutthegoatup/herald/heralddrover]: each is signed as it is made,
 // posted outside any transaction, and recorded with its outcome. A failed attempt is made
 // again on the schedule of Config.Retry; an endpoint that answers 410 Gone, or fails every
 // attempt for Config.DisableAfter, is disabled, as Svix does, and the application hears

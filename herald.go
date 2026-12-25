@@ -14,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/shutthegoatup/drover"
 
 	"github.com/shutthegoatup/herald/internal/dbsqlc"
 	"github.com/shutthegoatup/herald/webhooks"
@@ -55,19 +54,16 @@ type Hooks struct {
 	OnDisabled func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 }
 
-// Config configures a Client. Sealer and Drover are required.
+// Config configures a Client. Sealer and Queue are required.
 type Config struct {
 	// Schema holds herald's tables. Default "herald". It must be a lower-case SQL identifier.
 	Schema string
 
 	Sealer Sealer
 
-	// Drover queues and runs herald's attempts. It must be on herald's database, so that a
-	// message and its jobs commit together.
-	Drover *drover.Client
-
-	// Queue is herald's drover queue. Default "herald_webhooks".
-	Queue string
+	// Queue runs herald's attempts. It must be on herald's database, so that a message
+	// and its runs commit together.
+	Queue Queue
 
 	// Retry is when a failed attempt is made again. Nil is webhooks.DefaultRetry().
 	Retry *webhooks.Retry
@@ -98,19 +94,17 @@ type Config struct {
 const (
 	defaultRotationOverlap = 24 * time.Hour
 	defaultDisableAfter    = 5 * 24 * time.Hour
-	defaultQueue           = "herald_webhooks"
 )
 
 // Client stores endpoints, their secrets and the messages sent to them in one schema, and
-// delivers the messages through drover. It is safe for concurrent use.
+// delivers the messages through a Queue. It is safe for concurrent use.
 type Client struct {
 	db           DB
 	queries      *dbsqlc.Queries
 	schema       string
 	sql          *schemaSQL
 	sealer       Sealer
-	drover       *drover.Client
-	queue        string
+	queue        Queue
 	sender       *webhooks.Sender
 	retry        webhooks.Retry
 	disableAfter *time.Duration
@@ -133,11 +127,8 @@ func New(db DB, cfg Config) (*Client, error) {
 	if cfg.Sealer == nil {
 		return nil, errors.New("herald: Config.Sealer is required")
 	}
-	if cfg.Drover == nil {
-		return nil, errors.New("herald: Config.Drover is required")
-	}
-	if cfg.Queue == "" {
-		cfg.Queue = defaultQueue
+	if cfg.Queue == nil {
+		return nil, errors.New("herald: Config.Queue is required")
 	}
 	retry := webhooks.DefaultRetry()
 	if cfg.Retry != nil {
@@ -175,7 +166,6 @@ func New(db DB, cfg Config) (*Client, error) {
 		schema:       cfg.Schema,
 		sql:          newSchemaSQL(cfg.Schema),
 		sealer:       cfg.Sealer,
-		drover:       cfg.Drover,
 		queue:        cfg.Queue,
 		sender:       cfg.Sender,
 		retry:        retry,
