@@ -14,7 +14,8 @@ type Pruned struct {
 	// Messages counts the messages deleted, each with its deliveries and attempts.
 	Messages int
 	// More says the batch was full and some of it deleted: call again for the next. A batch
-	// whose messages are all in use elsewhere says no more, so a loop on it doesn't spin.
+	// whose messages are all in use elsewhere says no more, so a loop on it doesn't spin,
+	// though older messages may remain: the next scheduled call tries them again.
 	More bool
 }
 

@@ -221,3 +221,35 @@ func TestPruneBesideAnother(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Prune locks a message before its deliveries, and only the deliveries of messages it
+// holds, so a Prune beside it holding a message can take that message's deliveries too.
+func TestPruneLeavesTheDeliveriesOfMessagesItSkips(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newDeliveryClient(t, Config{Retention: time.Hour})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	theirs := publish(t, c, "t", "a", nil)
+	publish(t, c, "t", "a", nil)
+	endAll(t, c)
+	clock.Advance(2 * time.Hour)
+	other, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Rollback(context.WithoutCancel(ctx))
+	if held, err := c.queries.LockMessages(ctx, c.on(other), []string{string(theirs)}); err != nil || len(held) != 1 {
+		t.Fatalf("the other's message: %v, %v", held, err)
+	}
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if got, err := c.With(tx).Prune(ctx, 0); err != nil || got.Messages != 1 {
+		t.Fatalf("Prune = %+v, %v; want all but the other's", got, err)
+	}
+	if locked, err := c.queries.LockDeliveriesOfMessages(ctx, c.on(other), []string{string(theirs)}); err != nil || len(locked) != 1 {
+		t.Errorf("the other's deliveries: %v, %v; want them free of Prune", locked, err)
+	}
+}
