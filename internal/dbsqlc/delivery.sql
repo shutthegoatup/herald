@@ -102,10 +102,10 @@ UPDATE /* TEMPLATE: schema */endpoint SET
 WHERE id = @id AND revision = @seen AND state = 'enabled'
 RETURNING *;
 
--- name: AbandonDelivery :exec
+-- name: AbandonDeliveries :exec
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
 FROM clock AS c
-WHERE d.id = @id AND d.status = 'queued';
+WHERE d.id = ANY(@ids::uuid[]) AND d.status = 'queued';

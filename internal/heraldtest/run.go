@@ -1,0 +1,474 @@
+package heraldtest
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
+
+	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/webhooks"
+)
+
+// Run runs the suite against the harness's queues.
+func Run(t *testing.T, h Harness) {
+	for _, tt := range []struct {
+		name string
+		test func(*testing.T, Harness)
+	}{
+		{"PublishQueuesARunPerDelivery", publishQueuesARunPerDelivery},
+		{"PublishCommitsWithTheCaller", publishCommitsWithTheCaller},
+		{"DeliverSignsAndSends", deliverSignsAndSends},
+		{"RetriesFollowTheSchedule", retriesFollowTheSchedule},
+		{"RetryAfterSlowsRetries", retryAfterSlowsRetries},
+		{"FailingEndpointIsDisabledAfterDisableAfter", failingEndpointIsDisabledAfterDisableAfter},
+		{"SuccessStopsTheFailureClock", successStopsTheFailureClock},
+		{"GoneDisablesTheEndpoint", goneDisablesTheEndpoint},
+		{"RefusedFailsAtOnce", refusedFailsAtOnce},
+		{"DisabledEndpointsQueuedDeliveriesFail", disabledEndpointsQueuedDeliveriesFail},
+		{"DeletedEndpointsDeliveriesGo", deletedEndpointsDeliveriesGo},
+		{"ConcurrentFailuresDisableOnce", concurrentFailuresDisableOnce},
+		{"HeraldsFaultsWaitUncounted", heraldsFaultsWaitUncounted},
+		{"ASlowFaultWaitsFaultWaitFromItsEnd", aSlowFaultWaitsFaultWaitFromItsEnd},
+		{"OnDisabledFailureRetriesTheRecord", onDisabledFailureRetriesTheRecord},
+		{"GivingUpAbandonsTheDelivery", givingUpAbandonsTheDelivery},
+		{"FailureClockRestartsAfterAQuietSpell", failureClockRestartsAfterAQuietSpell},
+		{"SlowRetriesDontRestartTheFailureClock", slowRetriesDontRestartTheFailureClock},
+		{"OutcomesForAnOldURLDontCount", outcomesForAnOldURLDontCount},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.test(t, h)
+		})
+	}
+}
+
+func publishQueuesARunPerDelivery(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	s.create("https://example.com/a", herald.AllEvents)
+	s.create("https://example.com/b", "invoice.paid")
+	s.create("https://example.com/c", "other")
+	id := s.publish("invoice.paid", nil)
+	ds := s.deliveries(id)
+	if len(ds) != 2 || s.q.Runs(t) != 2 {
+		t.Fatalf("%d deliveries, %d runs; want 2 of each", len(ds), s.q.Runs(t))
+	}
+	for _, d := range ds {
+		if r := s.q.Run(t, herald.DeliveryID(d.ID)); r.State != Ready {
+			t.Errorf("run of %v is %v, want ready", d.ID, r.State)
+		}
+	}
+}
+
+func publishCommitsWithTheCaller(t *testing.T, h Harness) {
+	ctx := t.Context()
+	s := newSuite(t, h, herald.Config{})
+	s.create("https://example.com/a", herald.AllEvents)
+	tx, err := Pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.c.With(tx).Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.q.Runs(t); n != 0 {
+		t.Errorf("after rollback: %d runs, want none", n)
+	}
+}
+
+func deliverSignsAndSends(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	r := newReceiver(t, always(http.StatusNoContent))
+	e, secret := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("invoice.paid", map[string]string{"id": "in_1"})
+	Eventually(t, "the delivery", func() bool { return s.delivery(id).Status == "delivered" })
+
+	got := r.request(0)
+	if got.header.Get("webhook-id") != string(id) {
+		t.Errorf("webhook-id = %q, want %q", got.header.Get("webhook-id"), id)
+	}
+	verifier, err := standardwebhooks.NewWebhook(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifier.Verify(got.body, got.header); err != nil {
+		t.Errorf("the signature doesn't verify: %v", err)
+	}
+	var outcome string
+	var status int
+	if err := Pool(t).QueryRow(t.Context(), "SELECT outcome::text, http_status FROM "+s.c.Schema()+".attempt").Scan(&outcome, &status); err != nil {
+		t.Fatal(err)
+	}
+	if outcome != "delivered" || status != http.StatusNoContent || s.delivery(id).Attempts != 1 {
+		t.Errorf("attempt = %s %d", outcome, status)
+	}
+	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+	if got := s.endpoint(e.ID); !got.FailingSince.IsZero() {
+		t.Errorf("failing since %v after a success", got.FailingSince)
+	}
+}
+
+func retriesFollowTheSchedule(t *testing.T, h Harness) {
+	schedule := []time.Duration{time.Minute, 5 * time.Minute, time.Hour}
+	s := newSuite(t, h, herald.Config{Retry: &webhooks.Retry{Schedule: schedule}, DisableAfter: -1})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	for i, wait := range schedule {
+		Eventually(t, "attempt "+strconv.Itoa(i+1), func() bool { return s.delivery(id).Attempts == i+1 })
+		d := s.delivery(id)
+		if d.Status != "queued" || !d.NextAttemptAt.Equal(s.clock.Now().Add(wait)) {
+			t.Fatalf("after attempt %d: %+v, want queued until %v", i+1, d, s.clock.Now().Add(wait))
+		}
+		if run := s.waiting(id); !run.At.Equal(s.clock.Now().Add(wait)) {
+			t.Fatalf("runs at %v, want %v", run.At, s.clock.Now().Add(wait))
+		}
+		s.clock.Advance(wait - time.Second)
+		time.Sleep(30 * time.Millisecond)
+		if r.count() != i+1 {
+			t.Fatalf("attempt %d came early", i+2)
+		}
+		s.clock.Advance(time.Second)
+	}
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	d := s.delivery(id)
+	if *d.Failure != "exhausted" || d.Attempts != len(schedule)+1 || r.count() != len(schedule)+1 {
+		t.Errorf("%+v after %d requests", d, r.count())
+	}
+	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+}
+
+func retryAfterSlowsRetries(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	r := newReceiver(t, func(n int) (int, string) {
+		if n == 1 {
+			return http.StatusTooManyRequests, "120"
+		}
+		return http.StatusOK, ""
+	})
+	s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the first attempt", func() bool { return s.delivery(id).Attempts == 1 })
+	if run := s.waiting(id); !run.At.Equal(s.clock.Now().Add(2 * time.Minute)) {
+		t.Errorf("runs at %v, want Retry-After's 2 minutes", run.At)
+	}
+	s.clock.Advance(2 * time.Minute)
+	Eventually(t, "the retry", func() bool { return s.delivery(id).Status == "delivered" })
+}
+
+func failingEndpointIsDisabledAfterDisableAfter(t *testing.T, h Harness) {
+	ctx := t.Context()
+	var log disabledLog
+	s := newSuite(t, h, herald.Config{DisableAfter: 2 * time.Hour, Hooks: herald.Hooks{OnDisabled: log.hook}})
+	r := newReceiver(t, always(http.StatusServiceUnavailable))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the first attempt", func() bool { return s.delivery(id).Attempts == 1 })
+	s.waiting(id)
+	started := s.clock.Now()
+	if got := s.endpoint(e.ID); !got.FailingSince.Equal(started) {
+		t.Fatalf("failing since %v, want %v", got.FailingSince, started)
+	}
+	// The spec's waits: 5s, 5m, 30m, 2h. The fourth attempt is 35m05s in: not yet.
+	for i, wait := range []time.Duration{5 * time.Second, 5 * time.Minute, 30 * time.Minute} {
+		s.clock.Advance(wait)
+		Eventually(t, "attempt "+strconv.Itoa(i+2), func() bool { return s.delivery(id).Attempts == i+2 })
+		s.waiting(id)
+	}
+	if got := s.endpoint(e.ID); got.State != herald.EndpointEnabled || len(log.told()) != 0 {
+		t.Fatalf("disabled early: %+v", got)
+	}
+	s.clock.Advance(2 * time.Hour)
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	if d := s.delivery(id); *d.Failure != "endpoint_disabled" || d.Attempts != 5 {
+		t.Errorf("delivery = %+v", d)
+	}
+	got := s.endpoint(e.ID)
+	if got.State != herald.EndpointFailed || !got.StateChangedAt.Equal(s.clock.Now()) {
+		t.Errorf("endpoint = %+v, want failed now", got)
+	}
+	if told := log.told(); len(told) != 1 || told[0].ID != e.ID || told[0].State != herald.EndpointFailed {
+		t.Errorf("OnDisabled was told %+v", told)
+	}
+
+	// Nothing more is sent to it, and enabling it starts its clock afresh.
+	if next := s.publish("a", nil); len(s.deliveries(next)) != 0 {
+		t.Error("a disabled endpoint was queued a delivery")
+	}
+	enabled, err := s.c.EnableEndpoint(ctx, "t", e.ID)
+	if err != nil || enabled.State != herald.EndpointEnabled || !enabled.FailingSince.IsZero() {
+		t.Fatalf("enabled = %+v, %v", enabled, err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if r.count() != 5 {
+		t.Errorf("%d requests: enabling sent something", r.count())
+	}
+	third := s.publish("a", nil)
+	Eventually(t, "an attempt after enabling", func() bool { return s.delivery(third).Attempts == 1 })
+	if got := s.endpoint(e.ID); got.State != herald.EndpointEnabled || !got.FailingSince.Equal(s.clock.Now()) {
+		t.Errorf("after enabling and failing once: %+v", got)
+	}
+}
+
+func successStopsTheFailureClock(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{DisableAfter: time.Hour})
+	var failing atomic.Bool
+	failing.Store(true)
+	r := newReceiver(t, func(int) (int, string) {
+		if failing.Load() {
+			return http.StatusInternalServerError, ""
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	first := s.publish("a", nil)
+	Eventually(t, "a failure", func() bool { return s.delivery(first).Attempts == 1 })
+	s.waiting(first)
+	failing.Store(false)
+	s.clock.Advance(5 * time.Second)
+	Eventually(t, "a success", func() bool { return s.delivery(first).Status == "delivered" })
+	if got := s.endpoint(e.ID); !got.FailingSince.IsZero() {
+		t.Errorf("failing since %v after a success", got.FailingSince)
+	}
+	failing.Store(true)
+	s.clock.Advance(2 * time.Hour)
+	second := s.publish("a", nil)
+	Eventually(t, "a failure", func() bool { return s.delivery(second).Attempts == 1 })
+	if got := s.endpoint(e.ID); got.State != herald.EndpointEnabled {
+		t.Errorf("disabled by a clock the success should have stopped: %+v", got)
+	}
+}
+
+func goneDisablesTheEndpoint(t *testing.T, h Harness) {
+	var log disabledLog
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnDisabled: log.hook}})
+	r := newReceiver(t, always(http.StatusGone))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	if d := s.delivery(id); *d.Failure != "gone" || d.Attempts != 1 {
+		t.Errorf("delivery = %+v", d)
+	}
+	if got := s.endpoint(e.ID); got.State != herald.EndpointGone {
+		t.Errorf("endpoint state %s, want gone", got.State)
+	}
+	if told := log.told(); len(told) != 1 || told[0].State != herald.EndpointGone {
+		t.Errorf("OnDisabled was told %+v", told)
+	}
+	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+}
+
+func refusedFailsAtOnce(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{Sender: webhooks.NewSender(webhooks.Options{})})
+	r := newReceiver(t, always(http.StatusOK))
+	// Stored by a client that allows the address, sent by one that doesn't.
+	local, err := herald.New(Pool(t), herald.Config{Schema: s.c.Schema(), Sealer: Sealer{}, Queue: s.q, Sender: localSender})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := createOn(t, local, "t", r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	if d := s.delivery(id); *d.Failure != "refused" || d.Attempts != 1 || r.count() != 0 {
+		t.Errorf("delivery = %+v after %d requests", d, r.count())
+	}
+	if got := s.endpoint(e.ID); got.State != herald.EndpointEnabled || !got.FailingSince.IsZero() {
+		t.Errorf("a refusal counted against the endpoint: %+v", got)
+	}
+}
+
+func disabledEndpointsQueuedDeliveriesFail(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	r := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	id := s.publish("a", nil)
+	if _, err := s.c.DisableEndpoint(t.Context(), "t", e.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.work()
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	if d := s.delivery(id); *d.Failure != "endpoint_disabled" || d.Attempts != 0 || r.count() != 0 {
+		t.Errorf("delivery = %+v after %d requests", d, r.count())
+	}
+}
+
+func deletedEndpointsDeliveriesGo(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	r := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	id := s.publish("a", nil)
+	d := herald.DeliveryID(s.delivery(id).ID)
+	if err := s.c.DeleteEndpoint(t.Context(), "t", e.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.work()
+	Eventually(t, "the run to finish", func() bool { return s.q.Run(t, d).State == Finished })
+	if r.count() != 0 {
+		t.Error("a deleted endpoint was sent to")
+	}
+}
+
+func concurrentFailuresDisableOnce(t *testing.T, h Harness) {
+	var log disabledLog
+	s := newSuite(t, h, herald.Config{DisableAfter: time.Hour, Hooks: herald.Hooks{OnDisabled: log.hook}})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	var ids []herald.MessageID
+	for range 8 {
+		ids = append(ids, s.publish("a", nil))
+	}
+	s.exec("UPDATE "+s.c.Schema()+".endpoint SET failing_since = $1", s.clock.Now().Add(-2*time.Hour))
+	s.q.Work(t, s.c, 8)
+	for _, id := range ids {
+		Eventually(t, "every delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	}
+	if told := log.told(); len(told) != 1 || told[0].ID != e.ID {
+		t.Errorf("OnDisabled was told %d times, want once", len(told))
+	}
+}
+
+func heraldsFaultsWaitUncounted(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{Sealer: Sealer{FailOpen: errors.New("key ring unavailable")}})
+	r := newReceiver(t, always(http.StatusOK))
+	s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	if run := s.waiting(id); !run.At.Equal(s.clock.Now().Add(herald.FaultWait)) {
+		t.Errorf("runs at %v, want in %v", run.At, herald.FaultWait)
+	}
+	if d := s.delivery(id); d.Attempts != 0 || d.Status != "queued" || r.count() != 0 {
+		t.Errorf("delivery = %+v after %d requests", d, r.count())
+	}
+}
+
+func aSlowFaultWaitsFaultWaitFromItsEnd(t *testing.T, h Harness) {
+	var clock *Clock
+	s := newSuite(t, h, herald.Config{Sealer: Sealer{
+		FailOpen: errors.New("key ring unavailable"),
+		Opening:  func() { clock.Advance(time.Minute) }, // it took a minute to fail
+	}})
+	clock = s.clock
+	s.create("https://example.com/a", herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	run := s.waiting(id)
+	if want := s.clock.Now().Add(herald.FaultWait); run.At.Before(want) || run.At.After(want.Add(time.Minute)) {
+		t.Errorf("runs at %v, want about %v: FaultWait from when the fault came back", run.At, want)
+	}
+}
+
+func onDisabledFailureRetriesTheRecord(t *testing.T, h Harness) {
+	log := disabledLog{fail: errors.New("notice queue unavailable")}
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnDisabled: log.hook}})
+	r := newReceiver(t, always(http.StatusGone))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "an attempt", func() bool { return r.count() >= 1 })
+	s.waiting(id)
+	if d := s.delivery(id); d.Status != "queued" || d.Attempts != 0 {
+		t.Errorf("delivery = %+v, want nothing recorded", d)
+	}
+	if got := s.endpoint(e.ID); got.State != herald.EndpointEnabled {
+		t.Errorf("disabled although OnDisabled failed: %+v", got)
+	}
+	log.succeed()
+	s.clock.Advance(herald.FaultWait)
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	if got := s.endpoint(e.ID); got.State != herald.EndpointGone || len(log.told()) != 1 {
+		t.Errorf("endpoint = %+v, told %d", got, len(log.told()))
+	}
+}
+
+func givingUpAbandonsTheDelivery(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{Sealer: Sealer{FailOpen: errors.New("key ring unavailable")}})
+	s.create("https://example.com/a", herald.AllEvents)
+	id := s.publish("a", nil)
+	s.q.GiveUp(t, herald.DeliveryID(s.delivery(id).ID))
+	s.work()
+	Eventually(t, "the delivery to be abandoned", func() bool { return s.delivery(id).Status == "failed" })
+	if got := s.delivery(id); *got.Failure != "abandoned" {
+		t.Errorf("delivery = %+v", got)
+	}
+	Eventually(t, "the queue to give up the run", func() bool { return s.run(id).State == GivenUp })
+}
+
+func failureClockRestartsAfterAQuietSpell(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{DisableAfter: 5 * 24 * time.Hour})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	// It failed for three days, a week ago.
+	s.exec("UPDATE "+s.c.Schema()+".endpoint SET failing_since = $1, last_failed_at = $2",
+		s.clock.Now().Add(-10*24*time.Hour), s.clock.Now().Add(-7*24*time.Hour))
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "an attempt", func() bool { return s.delivery(id).Attempts == 1 })
+	if got := s.endpoint(e.ID); got.State != herald.EndpointEnabled || !got.FailingSince.Equal(s.clock.Now()) {
+		t.Errorf("endpoint = %+v, want its clock restarted, not disabled", got)
+	}
+	if d := s.delivery(id); d.Status != "queued" {
+		t.Errorf("delivery = %+v, want it retried", d)
+	}
+}
+
+func slowRetriesDontRestartTheFailureClock(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{Retry: &webhooks.Retry{Schedule: []time.Duration{time.Hour, time.Hour}}, DisableAfter: 90 * time.Minute})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the first attempt", func() bool { return s.delivery(id).Attempts == 1 })
+	s.waiting(id)
+	started := s.clock.Now()
+	// The retry runs well after it was due, past the longest wait.
+	s.clock.Advance(time.Hour + 45*time.Minute)
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	if got := s.endpoint(e.ID); got.State != herald.EndpointFailed || !got.FailingSince.Equal(started) {
+		t.Errorf("endpoint = %+v; want disabled with its clock from %v, not restarted", got, started)
+	}
+}
+
+func outcomesForAnOldURLDontCount(t *testing.T, h Harness) {
+	ctx := t.Context()
+	var log disabledLog
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnDisabled: log.hook}})
+	fresh := newReceiver(t, always(http.StatusOK))
+	var e herald.Endpoint
+	var moved atomic.Bool
+	old := newReceiver(t, func(int) (int, string) {
+		// The application moves the endpoint while the old URL is answering.
+		if _, err := s.c.UpdateEndpoint(context.WithoutCancel(ctx), "t", e.ID, herald.EndpointInput{URL: fresh.URL, EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
+			t.Error(err)
+		}
+		moved.Store(true)
+		return http.StatusGone, ""
+	})
+	e, _ = s.create(old.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the first attempt", func() bool { return s.delivery(id).Attempts == 1 })
+	s.waiting(id)
+	if got := s.endpoint(e.ID); !moved.Load() || got.State != herald.EndpointEnabled || len(log.told()) != 0 {
+		t.Fatalf("an old URL's 410 disabled the endpoint at its new one: %+v", got)
+	}
+	s.clock.Advance(5 * time.Second)
+	Eventually(t, "delivery to the new URL", func() bool { return s.delivery(id).Status == "delivered" })
+	if fresh.count() != 1 {
+		t.Errorf("the new URL got %d requests", fresh.count())
+	}
+}

@@ -7,13 +7,15 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/shutthegoatup/drover"
 )
 
 // Tests that need Postgres read HERALD_TEST_DATABASE_URL. Without it they skip, unless CI
@@ -122,8 +124,8 @@ func newSchemaClient(t testing.TB, cfg Config) *Client {
 	if cfg.Sealer == nil {
 		cfg.Sealer = testSealer{}
 	}
-	if cfg.Drover == nil {
-		cfg.Drover = newDrover(t, cfg.Schema+"_drover", cfg.Now)
+	if cfg.Queue == nil {
+		cfg.Queue = &fakeQueue{}
 	}
 	c, err := New(p, cfg)
 	if err != nil {
@@ -140,24 +142,37 @@ func newSchemaClient(t testing.TB, cfg Config) *Client {
 	return c
 }
 
-// newDrover returns a drover client on a fresh, migrated schema, on the clock given.
-func newDrover(t testing.TB, schema string, now func() time.Time) *drover.Client {
-	t.Helper()
-	p := pool(t)
-	d, err := drover.New(p, drover.Config{Schema: schema, Now: now, Logger: quiet})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := p.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
-			t.Errorf("dropping schema: %v", err)
-		}
-	})
-	if err := d.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	return d
+// fakeQueue keeps the runs it is given, outside any transaction, and runs none: tests here
+// call Attempt themselves. Each queue's own tests run the conformance suite.
+type fakeQueue struct {
+	mu   sync.Mutex
+	runs []DeliveryID
 }
+
+func (q *fakeQueue) Enqueue(_ context.Context, _ pgx.Tx, deliveries []DeliveryID) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.runs = append(q.runs, deliveries...)
+	return nil
+}
+
+func (q *fakeQueue) queued() []DeliveryID {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return slices.Clone(q.runs)
+}
+
+// fakeDB is a DB for tests that only construct a Client.
+type fakeDB struct{}
+
+func (fakeDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.ErrUnsupported
+}
+func (fakeDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, errors.ErrUnsupported
+}
+func (fakeDB) QueryRow(context.Context, string, ...any) pgx.Row { return nil }
+func (fakeDB) Begin(context.Context) (pgx.Tx, error)            { return nil, errors.ErrUnsupported }
 
 var quiet = slog.New(slog.DiscardHandler)
 

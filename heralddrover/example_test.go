@@ -1,4 +1,4 @@
-package herald_test
+package heralddrover_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"github.com/shutthegoatup/drover"
 
 	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/heralddrover"
 )
 
 // An application seals secrets with its own key ring.
@@ -23,22 +24,26 @@ func Example() {
 		log.Fatal(err)
 	}
 	// The application owns drover: herald borrows its client and its workers.
-	queue, err := drover.New(pool, drover.Config{})
+	d, err := drover.New(pool, drover.Config{})
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := queue.Migrate(ctx); err != nil {
+	if err := d.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
-	c, err := herald.New(pool, herald.Config{Sealer: keyRing{}, Drover: queue})
+	queue := heralddrover.New(d, heralddrover.Config{})
+	c, err := herald.New(pool, herald.Config{Sealer: keyRing{}, Queue: queue})
 	if err != nil {
 		log.Fatal(err)
 	}
 	if err := c.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
-	worker := drover.NewWorker(queue, drover.WorkerConfig{})
-	c.Register(worker)
+	if err := queue.Declare(ctx, c); err != nil {
+		log.Fatal(err)
+	}
+	worker := drover.NewWorker(d, drover.WorkerConfig{})
+	queue.Register(worker, c)
 	go func() { log.Fatal(worker.Run(ctx)) }()
 
 	endpoint, secret, err := c.CreateEndpoint(ctx, "acme", herald.EndpointInput{

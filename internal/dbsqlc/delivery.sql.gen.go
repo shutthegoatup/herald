@@ -12,22 +12,22 @@ import (
 	"uuid"
 )
 
-const abandonDelivery = `-- name: AbandonDelivery :exec
+const abandonDeliveries = `-- name: AbandonDeliveries :exec
 WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
 FROM clock AS c
-WHERE d.id = $1 AND d.status = 'queued'
+WHERE d.id = ANY($1::uuid[]) AND d.status = 'queued'
 `
 
-type AbandonDeliveryParams struct {
-	ID  uuid.UUID
+type AbandonDeliveriesParams struct {
+	Ids []uuid.UUID
 	Now *time.Time
 }
 
-func (q *Queries) AbandonDelivery(ctx context.Context, db DBTX, arg AbandonDeliveryParams) error {
-	_, err := db.Exec(ctx, abandonDelivery, arg.ID, arg.Now)
+func (q *Queries) AbandonDeliveries(ctx context.Context, db DBTX, arg AbandonDeliveriesParams) error {
+	_, err := db.Exec(ctx, abandonDeliveries, arg.Ids, arg.Now)
 	return err
 }
 

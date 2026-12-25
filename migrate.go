@@ -59,8 +59,8 @@ type Migration struct {
 }
 
 // Migrations returns the steps Migrate applies to an empty database, for a host that runs
-// its DDL through its own tooling. Run each in a transaction, in order, then call
-// DeclareQueue; Migrate then finds the work done.
+// its DDL through its own tooling. Run each in a transaction, in order; Migrate then finds
+// the work done.
 func (c *Client) Migrations() ([]Migration, error) {
 	all, err := migrations()
 	if err != nil {
@@ -80,8 +80,7 @@ func (c *Client) Migrations() ([]Migration, error) {
 	return out, nil
 }
 
-// Migrate creates or upgrades herald's schema, then declares its queue, so drover's schema
-// must be migrated first. Racing calls are safe: one migrates and the rest find the work
+// Migrate creates or upgrades herald's schema. Racing calls are safe: one migrates and the rest find the work
 // done. It returns ErrSchemaVersion if the schema is newer than this version of herald
 // knows.
 func (c *Client) Migrate(ctx context.Context) error {
@@ -90,7 +89,7 @@ func (c *Client) Migrate(ctx context.Context) error {
 		return err
 	}
 	schema := pgx.Identifier{c.schema}.Sanitize()
-	err = c.inTx(ctx, func(tx pgx.Tx) error {
+	return c.inTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "herald.migrate."+c.schema); err != nil {
 			return err
 		}
@@ -117,8 +116,4 @@ func (c *Client) Migrate(ctx context.Context) error {
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	return c.DeclareQueue(ctx)
 }

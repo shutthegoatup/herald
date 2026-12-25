@@ -1,0 +1,222 @@
+package heralddrover
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shutthegoatup/drover"
+
+	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/webhooks"
+)
+
+func TestConformance(t *testing.T) { heraldtest.Run(t, harness{}) }
+
+type harness struct{}
+
+// testQueue is a Queue on its own drover schema.
+type testQueue struct {
+	*Queue
+	pool *pgxpool.Pool
+	now  func() time.Time
+}
+
+func (harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
+	t.Helper()
+	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Now: now, Logger: heraldtest.Quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return &testQueue{Queue: New(d, Config{Logger: heraldtest.Quiet}), pool: pool, now: now}
+}
+
+func (q *testQueue) Prepare(t testing.TB, c *herald.Client) {
+	t.Helper()
+	if err := q.Declare(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
+	t.Helper()
+	w := drover.NewWorker(q.drover, drover.WorkerConfig{
+		PollInterval:    2 * time.Millisecond,
+		PollIntervalMax: 5 * time.Millisecond,
+		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
+		Logger:          heraldtest.Quiet,
+	})
+	q.Register(w, c, drover.Concurrency(concurrency))
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("worker: %v", err)
+		}
+	})
+}
+
+func (q *testQueue) Run(t testing.TB, d herald.DeliveryID) heraldtest.Status {
+	t.Helper()
+	var state string
+	var at time.Time
+	if err := q.pool.QueryRow(t.Context(), `SELECT state::text, run_at FROM `+q.drover.Schema()+`.job
+		WHERE queue = $1 AND data->>'delivery' = $2`, q.name, d.String()).Scan(&state, &at); err != nil {
+		t.Fatal(err)
+	}
+	switch state {
+	case "available", "scheduled":
+		if at.After(q.now()) {
+			return heraldtest.Status{State: heraldtest.Waiting, At: at}
+		}
+		return heraldtest.Status{State: heraldtest.Ready, At: at}
+	case "running":
+		return heraldtest.Status{State: heraldtest.Running}
+	case "completed", "cancelled":
+		return heraldtest.Status{State: heraldtest.Finished}
+	case "failed":
+		return heraldtest.Status{State: heraldtest.GivenUp}
+	}
+	t.Fatalf("drover job state %q", state)
+	return heraldtest.Status{}
+}
+
+func (q *testQueue) Runs(t testing.TB) int {
+	t.Helper()
+	var n int
+	if err := q.pool.QueryRow(t.Context(), "SELECT count(*) FROM "+q.drover.Schema()+".job WHERE queue = $1", q.name).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// GiveUp puts the run one failure from its queue's limit, its uncounted waits spent.
+func (q *testQueue) GiveUp(t testing.TB, d herald.DeliveryID) {
+	t.Helper()
+	info, err := q.drover.Queue(t.Context(), q.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	max := info.Config.MaxAttempts
+	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.drover.Schema()+".job SET failures = $1, attempt = $2 WHERE queue = $3 AND data->>'delivery' = $4",
+		max-1, max+herald.MaxFaults, q.name, d.String()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newQueue(t *testing.T, cfg herald.Config) (*testQueue, *herald.Client) {
+	t.Helper()
+	clock := heraldtest.NewClock()
+	q := harness{}.Queue(t, heraldtest.Pool(t), clock.Now).(*testQueue)
+	cfg.Schema = heraldtest.Schema(t, "herald_test")
+	cfg.Queue = q
+	cfg.Now = clock.Now
+	if cfg.Sealer == nil {
+		cfg.Sealer = heraldtest.Sealer{}
+	}
+	cfg.Logger = heraldtest.Quiet
+	c, err := herald.New(heraldtest.Pool(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	q.Prepare(t, c)
+	return q, c
+}
+
+func TestDeclareLeavesHeraldTheSchedule(t *testing.T) {
+	t.Parallel()
+	q, _ := newQueue(t, herald.Config{Retry: &webhooks.Retry{Schedule: []time.Duration{time.Minute}}})
+	info, err := q.drover.Queue(t.Context(), q.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Config.MaxAttempts != 2+crashAllowance || info.Config.DeadLetter != q.abandoned() {
+		t.Errorf("queue = %+v; want herald's 2 attempts and %d lost, dead letters to %s", info.Config, crashAllowance, q.abandoned())
+	}
+}
+
+// One delivery whose runs herald can't finish, and its job.
+func faulting(t *testing.T) (runner, *drover.Job[job]) {
+	t.Helper()
+	q, c := newQueue(t, herald.Config{Sealer: heraldtest.Sealer{FailOpen: errors.New("key ring unavailable")}})
+	if _, _, err := c.CreateEndpoint(t.Context(), "t", herald.EndpointInput{URL: "https://example.com/a", EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	var d herald.DeliveryID
+	if err := q.pool.QueryRow(t.Context(), "SELECT id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
+		t.Fatal(err)
+	}
+	return runner{client: c, logger: heraldtest.Quiet}, &drover.Job[job]{Data: job{Delivery: d}, Attempt: 1}
+}
+
+func TestHeraldsFaultsCountOnceTheyRunOn(t *testing.T) {
+	t.Parallel()
+	r, j := faulting(t)
+	var snoozed *drover.SnoozeError
+	if err := r.attempt(t.Context(), j); !errors.As(err, &snoozed) || snoozed.Delay != herald.FaultWait {
+		t.Errorf("herald's own error at first: %v, want a %v snooze that counts nothing", err, herald.FaultWait)
+	}
+	j.Attempt = herald.MaxFaults + 2
+	if err := r.attempt(t.Context(), j); err == nil || errors.As(err, &snoozed) {
+		t.Errorf("after %d uncounted snoozes: %v, want the error, counted", herald.MaxFaults, err)
+	}
+}
+
+func TestTimeLimitCountsAndShutdownDoesnt(t *testing.T) {
+	t.Parallel()
+	q, c := newQueue(t, herald.Config{Sender: webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true})})
+	var cancel context.CancelCauseFunc
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = r.Body.Read(make([]byte, 1<<16))
+		cancel(nil)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(slow.Close)
+	if _, _, err := c.CreateEndpoint(t.Context(), "t", herald.EndpointInput{URL: slow.URL, EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	var d herald.DeliveryID
+	if err := q.pool.QueryRow(t.Context(), "SELECT id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
+		t.Fatal(err)
+	}
+	r := runner{client: c, logger: heraldtest.Quiet}
+	j := &drover.Job[job]{Data: job{Delivery: d}, Attempt: 1}
+	for _, tt := range []struct {
+		cause error
+		check func(error) bool
+	}{
+		{drover.ErrTimeLimit, func(err error) bool { return errors.Is(err, drover.ErrTimeLimit) }},
+		{drover.ErrShutdown, func(err error) bool { var s *drover.SnoozeError; return errors.As(err, &s) && s.Delay == 0 }},
+	} {
+		ctx, c := context.WithCancelCause(t.Context())
+		cancel = func(error) { c(tt.cause) }
+		if err := r.attempt(ctx, j); !tt.check(err) {
+			t.Errorf("cancelled by %v: %v", tt.cause, err)
+		}
+	}
+}
+
+func TestResultRefusesAnUnsetNext(t *testing.T) {
+	if err := result(herald.Next{}); err == nil {
+		t.Error("an unset Next settled a job")
+	}
+}
