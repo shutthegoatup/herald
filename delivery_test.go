@@ -662,7 +662,7 @@ func TestOnDisabledFailureRetriesTheRecord(t *testing.T) {
 }
 
 // A run that recorded its attempt but lost its lease before settling is run again: it
-// must neither post early nor record twice.
+// must neither post early nor record twice, nor end the job.
 func TestRerunAfterALostLease(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -672,34 +672,35 @@ func TestRerunAfterALostLease(t *testing.T) {
 	id := publish(t, c, "t", "a", nil)
 	d := deliveryOf(t, c, id)
 
-	if _, err := c.deliver(ctx, d.ID); err != nil {
-		t.Fatal(err)
-	}
-	if after := deliveryOf(t, c, id); after.Attempts != 1 || r.count() != 1 {
-		t.Fatalf("after the first run: %+v, %d requests", after, r.count())
+	v, err := c.deliver(ctx, d.ID)
+	if err != nil || v.kind != retry || v.wait != 5*time.Second {
+		t.Fatalf("first run = %+v, %v; want a retry in 5s", v, err)
 	}
 	clock.Advance(time.Second)
-	if _, err := c.deliver(ctx, d.ID); err != nil {
-		t.Fatal(err)
+	v, err = c.deliver(ctx, d.ID)
+	if err != nil || v.kind != snooze || v.wait != 4*time.Second {
+		t.Errorf("an early re-run = %+v, %v; want a snooze until the retry is due", v, err)
 	}
 	if after := deliveryOf(t, c, id); after.Attempts != 1 || r.count() != 1 {
-		t.Errorf("a re-run before the retry was due: %+v, %d requests", after, r.count())
+		t.Errorf("an early re-run: %+v, %d requests", after, r.count())
 	}
 
-	// Two runs that both read the delivery before either records: one attempt is kept.
-	clock.Advance(5 * time.Second)
+	// Two runs that both read the delivery before either records: one attempt is kept,
+	// and the run that lost looks again rather than ending the job.
+	clock.Advance(4 * time.Second)
 	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{ID: d.ID, Now: c.clock()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	res := webhooks.Result{Outcome: webhooks.Failed, Status: 500, Err: &webhooks.StatusError{Status: 500}}
-	a := attempt{delivery: d.ID, endpoint: row.EndpointID, n: row.Attempts + 1, started: row.Now, res: res}
-	for range 2 {
-		if _, err := c.record(ctx, d.ID, row.Attempts, func(tx pgx.Tx, now time.Time) (error, error) {
-			return c.settle(ctx, tx, a, now)
-		}); err != nil {
-			t.Fatal(err)
-		}
+	a := attempt{delivery: d.ID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: row.Attempts + 1, started: row.Now, res: res}
+	won, err := c.recordAttempt(ctx, a, row.Attempts)
+	if err != nil || won.kind != retry {
+		t.Fatalf("the first record = %+v, %v", won, err)
+	}
+	lost, err := c.recordAttempt(ctx, a, row.Attempts)
+	if err != nil || lost.kind != snooze || lost.wait != 0 {
+		t.Errorf("the second record = %+v, %v; want a snooze to look again", lost, err)
 	}
 	var attempts int
 	if err := pool(t).QueryRow(ctx, "SELECT count(*) FROM "+c.Schema()+".attempt").Scan(&attempts); err != nil || attempts != 2 {
@@ -722,13 +723,215 @@ func TestCancelledAttemptRecordsNothing(t *testing.T) {
 	t.Cleanup(slow.Close)
 	createAt(t, c, "t", slow.URL, AllEvents)
 	id := publish(t, c, "t", "a", nil)
-	settle, err := c.deliver(ctx, deliveryOf(t, c, id).ID)
-	if err != nil || settle == nil {
-		t.Fatalf("deliver = %v, %v; want a snooze", settle, err)
+	d := deliveryOf(t, c, id)
+	if _, err := c.deliver(ctx, d.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("deliver: err = %v, want the cancellation", err)
 	}
-	if d := deliveryOf(t, c, id); d.Attempts != 0 || d.Status != "queued" {
-		t.Errorf("delivery = %+v, want nothing recorded", d)
+	if got := deliveryOf(t, c, id); got.Attempts != 0 || got.Status != "queued" {
+		t.Errorf("delivery = %+v, want nothing recorded", got)
 	}
+}
+
+func TestRecordOutlivesTheHandler(t *testing.T) {
+	t.Parallel()
+	c, _ := newDeliveryClient(t, Config{})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	d := deliveryOf(t, c, id)
+	row, err := c.queries.DeliveryToAttempt(t.Context(), c.conn(), dbsqlc.DeliveryToAttemptParams{ID: d.ID, Now: c.clock()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // shutdown, just after the endpoint answered
+	a := attempt{delivery: d.ID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: 1, started: row.Now,
+		res: webhooks.Result{Outcome: webhooks.Delivered, Status: 200}}
+	if v, err := c.recordAttempt(ctx, a, 0); err != nil || v.kind != done {
+		t.Fatalf("recordAttempt = %+v, %v", v, err)
+	}
+	if got := deliveryOf(t, c, id); got.Status != "delivered" {
+		t.Errorf("delivery = %+v, want the answer recorded", got)
+	}
+}
+
+func TestHandleSettles(t *testing.T) {
+	t.Parallel()
+	broken := errors.New("key ring unavailable")
+	c, _ := newDeliveryClient(t, Config{Sealer: testSealer{failOpen: broken}})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	d := deliveryOf(t, c, publish(t, c, "t", "a", nil))
+	j := &drover.Job[job]{Data: job{Delivery: d.ID}, Attempt: 1}
+
+	if err := c.handle(t.Context(), j); errors.Is(err, broken) {
+		t.Errorf("herald's own error at first: %v, want a snooze that counts nothing", err)
+	}
+	j.Attempt = maxUncounted + 2
+	if err := c.handle(t.Context(), j); !errors.Is(err, broken) {
+		t.Errorf("after %d uncounted snoozes: %v, want the error, counted", maxUncounted, err)
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(drover.ErrTimeLimit)
+	if err := c.handle(ctx, j); !errors.Is(err, drover.ErrTimeLimit) {
+		t.Errorf("past the time limit: %v, want it counted", err)
+	}
+}
+
+func TestAbandonedJobsFailTheirDelivery(t *testing.T) {
+	t.Parallel()
+	c, _ := newDeliveryClient(t, Config{})
+	q, err := c.drover.Queue(t.Context(), c.queue)
+	if err != nil || q.Config.DeadLetter != c.abandonedQueue() {
+		t.Fatalf("queue = %+v, %v; want its dead letters in %s", q, err, c.abandonedQueue())
+	}
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	d := deliveryOf(t, c, id)
+	if _, err := c.drover.Send(t.Context(), c.abandonedQueue(), job{Delivery: d.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool(t).Exec(t.Context(), "DELETE FROM "+c.drover.Schema()+".job WHERE queue = $1", c.queue); err != nil {
+		t.Fatal(err)
+	}
+	work(t, c)
+	eventually(t, "the delivery to fail", func() bool { return deliveryOf(t, c, id).Status == "failed" })
+	if got := deliveryOf(t, c, id); *got.Failure != "abandoned" {
+		t.Errorf("delivery = %+v", got)
+	}
+}
+
+func TestFailureClockRestartsAfterAQuietSpell(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newDeliveryClient(t, Config{DisableAfter: 5 * 24 * time.Hour})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	// It failed for three days, a week ago.
+	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".endpoint SET failing_since = $1, last_failed_at = $2",
+		clock.Now().Add(-10*24*time.Hour), clock.Now().Add(-7*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	work(t, c)
+	id := publish(t, c, "t", "a", nil)
+	eventually(t, "an attempt", func() bool { return deliveryOf(t, c, id).Attempts == 1 })
+	got, _ := c.GetEndpoint(ctx, "t", e.ID)
+	if got.State != EndpointEnabled || !got.FailingSince.Equal(clock.Now()) {
+		t.Errorf("endpoint = %+v, want its clock restarted, not disabled", got)
+	}
+	if d := deliveryOf(t, c, id); d.Status != "queued" {
+		t.Errorf("delivery = %+v, want it retried", d)
+	}
+}
+
+func TestOutcomesForAnOldURLDontCount(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	var log disabledLog
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{OnDisabled: log.hook}})
+	fresh := newReceiver(t, always(http.StatusOK))
+	var e Endpoint
+	var moved atomic.Bool
+	old := newReceiver(t, func(int) (int, string) {
+		// The application moves the endpoint while the old URL is answering.
+		if _, err := c.UpdateEndpoint(context.WithoutCancel(ctx), "t", e.ID, EndpointInput{URL: fresh.URL, EventTypes: []EventType{AllEvents}}); err != nil {
+			t.Error(err)
+		}
+		moved.Store(true)
+		return http.StatusGone, ""
+	})
+	e, _ = createAt(t, c, "t", old.URL, AllEvents)
+	work(t, c)
+	id := publish(t, c, "t", "a", nil)
+	eventually(t, "the first attempt", func() bool { return deliveryOf(t, c, id).Attempts == 1 })
+	rescheduled(t, c, id)
+	got, _ := c.GetEndpoint(ctx, "t", e.ID)
+	if !moved.Load() || got.State != EndpointEnabled || len(log.told()) != 0 {
+		t.Fatalf("an old URL's 410 disabled the endpoint at its new one: %+v", got)
+	}
+	clock.Advance(5 * time.Second)
+	eventually(t, "delivery to the new URL", func() bool { return deliveryOf(t, c, id).Status == "delivered" })
+	if fresh.count() != 1 {
+		t.Errorf("the new URL got %d requests", fresh.count())
+	}
+}
+
+func TestDeleteEndpointWaitsForARecord(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	d := deliveryOf(t, c, publish(t, c, "t", "a", nil))
+	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{ID: d.ID, Now: c.clock()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A record holds the delivery while the endpoint is deleted, then touches the endpoint.
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if _, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: d.ID, Now: c.clock()}); err != nil {
+		t.Fatal(err)
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- c.DeleteEndpoint(context.WithoutCancel(ctx), "t", e.ID) }()
+	awaitLockWait(t, c)
+	if _, err := c.queries.EndpointFailing(ctx, c.on(tx), dbsqlc.EndpointFailingParams{
+		ID: row.EndpointID, Seen: row.EndpointRevision, Now: row.Now, Quiet: time.Hour,
+	}); err != nil {
+		t.Fatalf("the record: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deleted; err != nil {
+		t.Errorf("DeleteEndpoint: %v", err)
+	}
+}
+
+func TestPublishHoldsOffADelete(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	deleted := make(chan error, 1)
+	id, err := c.With(tx).Publish(ctx, "t", "a", func() (any, error) {
+		go func() { deleted <- c.DeleteEndpoint(context.WithoutCancel(ctx), "t", e.ID) }()
+		awaitLockWait(t, c)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("Publish while the endpoint was being deleted: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deleted; err != nil {
+		t.Errorf("DeleteEndpoint: %v", err)
+	}
+	if got := deliveriesOf(t, c, id); len(got) != 0 {
+		t.Errorf("%d deliveries outlived their endpoint", len(got))
+	}
+}
+
+// awaitLockWait returns once a session is waiting on a lock in a statement on c's schema.
+func awaitLockWait(t testing.TB, c *Client) {
+	t.Helper()
+	eventually(t, "a lock wait", func() bool {
+		var waiting bool
+		if err := pool(t).QueryRow(context.Background(), `SELECT EXISTS (
+			SELECT FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0
+		)`, c.Schema()).Scan(&waiting); err != nil {
+			t.Error(err)
+			return true
+		}
+		return waiting
+	})
 }
 
 func TestDeclareQueueLeavesHeraldTheSchedule(t *testing.T) {

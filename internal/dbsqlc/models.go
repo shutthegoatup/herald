@@ -64,6 +64,7 @@ const (
 	DeliveryFailureRefused          DeliveryFailure = "refused"
 	DeliveryFailureGone             DeliveryFailure = "gone"
 	DeliveryFailureEndpointDisabled DeliveryFailure = "endpoint_disabled"
+	DeliveryFailureAbandoned        DeliveryFailure = "abandoned"
 )
 
 func (e *DeliveryFailure) Scan(src interface{}) error {
@@ -222,6 +223,8 @@ type Endpoint struct {
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 	FailingSince   *time.Time
+	LastFailedAt   *time.Time
+	Revision       int64
 }
 
 type EndpointSecret struct {

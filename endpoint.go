@@ -262,21 +262,29 @@ func (c *Client) EnableEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 	}))
 }
 
-// DeleteEndpoint deletes the endpoint and its secrets, or returns ErrNotFound.
+// DeleteEndpoint deletes the endpoint with its secrets and deliveries, or returns
+// ErrNotFound.
 func (c *Client) DeleteEndpoint(ctx context.Context, tenant Tenant, id EndpointID) error {
 	if !tenant.valid() {
 		return ErrNotFound
 	}
-	n, err := c.queries.DeleteEndpoint(ctx, c.conn(), dbsqlc.DeleteEndpointParams{
-		ID: uuid.UUID(id), Tenant: string(tenant),
+	return c.inTx(ctx, func(tx pgx.Tx) error {
+		if err := c.queries.LockEndpointDeliveries(ctx, c.on(tx), dbsqlc.LockEndpointDeliveriesParams{
+			ID: uuid.UUID(id), Tenant: string(tenant),
+		}); err != nil {
+			return err
+		}
+		n, err := c.queries.DeleteEndpoint(ctx, c.on(tx), dbsqlc.DeleteEndpointParams{
+			ID: uuid.UUID(id), Tenant: string(tenant),
+		})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 func found(row dbsqlc.Endpoint, err error) (Endpoint, error) {

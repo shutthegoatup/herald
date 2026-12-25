@@ -13,9 +13,13 @@
   queues a delivery to each enabled subscriber in the caller's transaction, building the
   payload only when someone subscribes. `Register` has the application's drover worker
   make the attempts: signed when made, posted outside any transaction, and recorded once
-  each, even if a lease is lost. Failed attempts follow `Config.Retry`; 410 Gone disables
-  the endpoint, and so does failing every attempt for `Config.DisableAfter` (5 days), with
-  `Hooks.OnDisabled` told. Enabling an endpoint clears its failures.
+  each, even if a lease is lost or the worker shuts down as the endpoint answers. Failed
+  attempts follow `Config.Retry`; 410 Gone disables the endpoint, and so does failing every
+  attempt for `Config.DisableAfter` (5 days; the clock restarts after a quiet spell longer
+  than any retry wait), with `Hooks.OnDisabled` told. An outcome counts against an endpoint
+  only if the endpoint hasn't changed since the attempt read it. Enabling an endpoint
+  clears its failures. A delivery whose job drover gives up on fails as `abandoned`,
+  through a dead-letter queue.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,
   once per secret for rotation; `Sender` posts only to public addresses, follows no redirect,

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -113,10 +114,13 @@ type Client struct {
 	sender       *webhooks.Sender
 	retry        webhooks.Retry
 	disableAfter *time.Duration
-	hooks        Hooks
-	overlap      time.Duration
-	logger       *slog.Logger
-	now          func() time.Time
+	// quiet is how long an endpoint must go without failing for its failure clock to
+	// restart: longer than any wait between retries, so a run of retries never restarts it.
+	quiet   time.Duration
+	hooks   Hooks
+	overlap time.Duration
+	logger  *slog.Logger
+	now     func() time.Time
 }
 
 var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
@@ -176,11 +180,23 @@ func New(db DB, cfg Config) (*Client, error) {
 		sender:       cfg.Sender,
 		retry:        retry,
 		disableAfter: disableAfter,
+		quiet:        quietFor(retry, cfg.DisableAfter),
 		hooks:        cfg.Hooks,
 		overlap:      cfg.RotationOverlap,
 		logger:       cfg.Logger,
 		now:          cfg.Now,
 	}, nil
+}
+
+func quietFor(r webhooks.Retry, disableAfter time.Duration) time.Duration {
+	schedule := r.Schedule
+	if schedule == nil {
+		schedule = webhooks.SpecSchedule()
+	}
+	if len(schedule) == 0 {
+		return max(disableAfter, defaultDisableAfter)
+	}
+	return slices.Max(schedule)
 }
 
 // With returns a Client that runs its statements on db, typically the caller's

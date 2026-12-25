@@ -12,6 +12,25 @@ import (
 	"uuid"
 )
 
+const abandonDelivery = `-- name: AbandonDelivery :exec
+WITH clock AS (
+    SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
+FROM clock AS c
+WHERE d.id = $1 AND d.status = 'queued'
+`
+
+type AbandonDeliveryParams struct {
+	ID  uuid.UUID
+	Now *time.Time
+}
+
+func (q *Queries) AbandonDelivery(ctx context.Context, db DBTX, arg AbandonDeliveryParams) error {
+	_, err := db.Exec(ctx, abandonDelivery, arg.ID, arg.Now)
+	return err
+}
+
 const deliveryDelivered = `-- name: DeliveryDelivered :exec
 UPDATE /* TEMPLATE: schema */delivery SET
     status = 'delivered', attempts = $1, delivered_at = $2, updated_at = $2
@@ -81,7 +100,7 @@ WITH clock AS (
 )
 SELECT
     d.status, d.attempts, d.next_attempt_at,
-    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state,
+    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
     m.id AS message_id, m.body,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
@@ -97,16 +116,17 @@ type DeliveryToAttemptParams struct {
 }
 
 type DeliveryToAttemptRow struct {
-	Status        DeliveryStatus
-	Attempts      int32
-	NextAttemptAt time.Time
-	EndpointID    uuid.UUID
-	Tenant        string
-	Url           string
-	EndpointState EndpointState
-	MessageID     string
-	Body          []byte
-	Now           time.Time
+	Status           DeliveryStatus
+	Attempts         int32
+	NextAttemptAt    time.Time
+	EndpointID       uuid.UUID
+	Tenant           string
+	Url              string
+	EndpointState    EndpointState
+	EndpointRevision int64
+	MessageID        string
+	Body             []byte
+	Now              time.Time
 }
 
 // What an attempt needs, read without locks: the POST happens outside any transaction.
@@ -121,6 +141,7 @@ func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryTo
 		&i.Tenant,
 		&i.Url,
 		&i.EndpointState,
+		&i.EndpointRevision,
 		&i.MessageID,
 		&i.Body,
 		&i.Now,
@@ -130,20 +151,26 @@ func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryTo
 
 const disableEndpointFor = `-- name: DisableEndpointFor :one
 UPDATE /* TEMPLATE: schema */endpoint SET
-    state = $1, state_changed_at = $2, updated_at = $2
-WHERE id = $3 AND state = 'enabled'
-RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since
+    state = $1, state_changed_at = $2, updated_at = $2, revision = revision + 1
+WHERE id = $3 AND revision = $4 AND state = 'enabled'
+RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision
 `
 
 type DisableEndpointForParams struct {
 	State EndpointState
 	Now   time.Time
 	ID    uuid.UUID
+	Seen  int64
 }
 
-// herald's own disabling, of an endpoint still enabled; null if it wasn't.
+// herald's own disabling, of an endpoint still enabled and unchanged; no row otherwise.
 func (q *Queries) DisableEndpointFor(ctx context.Context, db DBTX, arg DisableEndpointForParams) (Endpoint, error) {
-	row := db.QueryRow(ctx, disableEndpointFor, arg.State, arg.Now, arg.ID)
+	row := db.QueryRow(ctx, disableEndpointFor,
+		arg.State,
+		arg.Now,
+		arg.ID,
+		arg.Seen,
+	)
 	var i Endpoint
 	err := row.Scan(
 		&i.ID,
@@ -156,41 +183,65 @@ func (q *Queries) DisableEndpointFor(ctx context.Context, db DBTX, arg DisableEn
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.FailingSince,
+		&i.LastFailedAt,
+		&i.Revision,
 	)
 	return i, err
 }
 
 const endpointFailing = `-- name: EndpointFailing :one
-UPDATE /* TEMPLATE: schema */endpoint AS e
-SET failing_since = coalesce(e.failing_since, $1::timestamptz)
-WHERE e.id = $2
+UPDATE /* TEMPLATE: schema */endpoint AS e SET
+    failing_since = CASE
+        WHEN e.failing_since IS NULL OR e.last_failed_at < $1::timestamptz - $2::interval
+        THEN $1::timestamptz
+        ELSE e.failing_since
+    END,
+    last_failed_at = $1::timestamptz
+WHERE e.id = $3 AND e.revision = $4
 RETURNING coalesce(
-    e.failing_since <= $1::timestamptz - $3::interval, false
+    e.failing_since <= $1::timestamptz - $5::interval, false
 )::boolean AS overdue
 `
 
 type EndpointFailingParams struct {
 	Now          time.Time
+	Quiet        time.Duration
 	ID           uuid.UUID
+	Seen         int64
 	DisableAfter *time.Duration
 }
 
-// Starts the endpoint's failure clock if it isn't running, and says whether it has run for
-// disable_after; a null disable_after never disables.
+// Starts the endpoint's failure clock, or restarts it if the endpoint went quiet for
+// longer than quiet since it last failed, and says whether it has run for disable_after;
+// a null disable_after never disables.
 func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFailingParams) (bool, error) {
-	row := db.QueryRow(ctx, endpointFailing, arg.Now, arg.ID, arg.DisableAfter)
+	row := db.QueryRow(ctx, endpointFailing,
+		arg.Now,
+		arg.Quiet,
+		arg.ID,
+		arg.Seen,
+		arg.DisableAfter,
+	)
 	var overdue bool
 	err := row.Scan(&overdue)
 	return overdue, err
 }
 
 const endpointSucceeded = `-- name: EndpointSucceeded :exec
+
 UPDATE /* TEMPLATE: schema */endpoint SET failing_since = NULL
-WHERE id = $1 AND failing_since IS NOT NULL
+WHERE id = $1 AND revision = $2 AND failing_since IS NOT NULL
 `
 
-func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, id uuid.UUID) error {
-	_, err := db.Exec(ctx, endpointSucceeded, id)
+type EndpointSucceededParams struct {
+	ID   uuid.UUID
+	Seen int64
+}
+
+// An attempt's outcome counts against its endpoint only if the endpoint hasn't changed
+// since the attempt read it (revision = seen): a new URL starts afresh.
+func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSucceededParams) error {
+	_, err := db.Exec(ctx, endpointSucceeded, arg.ID, arg.Seen)
 	return err
 }
 
@@ -270,6 +321,19 @@ func (q *Queries) InsertMessage(ctx context.Context, db DBTX, arg InsertMessageP
 	return err
 }
 
+const lockEndpointState = `-- name: LockEndpointState :one
+SELECT state FROM /* TEMPLATE: schema */endpoint WHERE id = $1 FOR NO KEY UPDATE
+`
+
+// Holds the endpoint for the rest of a record, so its state can't change under it. The
+// lock doesn't conflict with Publish's key-share lock.
+func (q *Queries) LockEndpointState(ctx context.Context, db DBTX, id uuid.UUID) (EndpointState, error) {
+	row := db.QueryRow(ctx, lockEndpointState, id)
+	var state EndpointState
+	err := row.Scan(&state)
+	return state, err
+}
+
 const lockQueuedDelivery = `-- name: LockQueuedDelivery :one
 WITH clock AS (
     SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
@@ -308,6 +372,7 @@ SELECT e.id, e.state, c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */endpoint AS e, clock AS c
 WHERE e.tenant = $1 AND e.event_types && ARRAY[$2::text, '*']
 ORDER BY e.id
+FOR KEY SHARE OF e
 `
 
 type SubscribedEndpointsParams struct {
@@ -323,7 +388,8 @@ type SubscribedEndpointsRow struct {
 }
 
 // Every endpoint of the tenant subscribed to the type, whatever its state, with the time
-// to publish at.
+// to publish at. The key-share lock keeps each from being deleted before the deliveries
+// to it are inserted; one deleted already isn't returned.
 func (q *Queries) SubscribedEndpoints(ctx context.Context, db DBTX, arg SubscribedEndpointsParams) ([]SubscribedEndpointsRow, error) {
 	rows, err := db.Query(ctx, subscribedEndpoints, arg.Tenant, arg.EventType, arg.Now)
 	if err != nil {

@@ -1,5 +1,12 @@
--- When the endpoint's current run of failures began; null while its last attempt succeeded.
-ALTER TABLE /* TEMPLATE: schema */endpoint ADD COLUMN failing_since timestamptz;
+-- When the endpoint's current run of failures began, null while its last attempt
+-- succeeded, and when it last failed: a run ends when it goes quiet for longer than any
+-- wait between retries.
+-- revision counts the endpoint's changes, so an attempt's outcome can count against it
+-- only if it is still the endpoint the attempt was made to.
+ALTER TABLE /* TEMPLATE: schema */endpoint
+    ADD COLUMN failing_since timestamptz,
+    ADD COLUMN last_failed_at timestamptz,
+    ADD COLUMN revision bigint NOT NULL DEFAULT 0;
 
 -- A message is kept whoever it reached, so it can be sent again within retention.
 CREATE TABLE /* TEMPLATE: schema */message (
@@ -19,7 +26,9 @@ CREATE TYPE /* TEMPLATE: schema */delivery_failure AS ENUM (
     'exhausted',
     'refused',
     'gone',
-    'endpoint_disabled'
+    'endpoint_disabled',
+    -- drover gave up on its job: attempts that never reported back, or herald's own errors.
+    'abandoned'
 );
 
 CREATE TABLE /* TEMPLATE: schema */delivery (
