@@ -388,9 +388,7 @@ func givingUpAbandonsTheDelivery(t *testing.T, h Harness) {
 	if got := s.delivery(id); *got.Failure != "abandoned" {
 		t.Errorf("delivery = %+v", got)
 	}
-	if run := s.run(id); run.State != GivenUp {
-		t.Errorf("run %v, want given up", run.State)
-	}
+	Eventually(t, "the queue to give up the run", func() bool { return s.run(id).State == GivenUp })
 }
 
 func failureClockRestartsAfterAQuietSpell(t *testing.T, h Harness) {

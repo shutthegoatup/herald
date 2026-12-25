@@ -12,7 +12,9 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
   on the application's queue workers, retried on the spec's schedule; an endpoint that
   answers 410 or keeps failing is disabled. Every call is scoped to a tenant. It imports no
   queue: a `Queue` runs its attempts.
-- `heralddrover` runs herald's attempts on [drover](https://github.com/shutthegoatup/drover).
+- `heralddrover` runs herald's attempts on [drover](https://github.com/shutthegoatup/drover),
+  and `heraldriver` on [River](https://riverqueue.com). Both pass the same conformance suite,
+  `internal/heraldtest`.
 - `webhooks` signs and sends webhooks as [Standard Webhooks](https://www.standardwebhooks.com/)
   describes: signed with the official library's symmetric (v1) scheme, posted only to public
   addresses, with the spec's status handling and retry schedule.

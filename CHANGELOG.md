@@ -24,6 +24,9 @@
 - `heralddrover`: herald's attempts on drover. `Declare` sizes drover's retries to catch
   only lost runs, herald keeping the schedule; `Register` has a drover worker run them.
   What drover gives up on goes through a dead-letter queue to `Abandon`.
+- `heraldriver`: herald's attempts on River. Retries are snoozes, so River counts only
+  herald's own faults and lost runs. A run that fails its last attempt abandons its
+  delivery, and `SweepJob` abandons what River's rescuer discarded or someone cancelled.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,
   once per secret for rotation; `Sender` posts only to public addresses, follows no redirect,
