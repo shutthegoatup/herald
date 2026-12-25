@@ -88,14 +88,15 @@ func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
 		t.Fatal(err)
 	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{
-		Schema:            q.schema,
-		Logger:            heraldtest.Quiet,
-		Queues:            map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}},
-		Workers:           workers,
-		PeriodicJobs:      []*river.PeriodicJob{q.SweepJob()},
-		FetchCooldown:     time.Millisecond,
-		FetchPollInterval: 2 * time.Millisecond,
-		Test:              river.TestConfig{Time: stubTime{q.now}},
+		Schema:               q.schema,
+		Logger:               heraldtest.Quiet,
+		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}},
+		Workers:              workers,
+		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob()},
+		FetchCooldown:        time.Millisecond,
+		RescueStuckJobsAfter: Config{}.RescueAfter(),
+		FetchPollInterval:    2 * time.Millisecond,
+		Test:                 river.TestConfig{Time: stubTime{q.now}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -145,6 +146,17 @@ func (q *testQueue) Runs(t testing.TB) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// Lose leaves the run running, taken longer ago than River rescues after. River's rescuer
+// reads the wall clock, not the test's.
+func (q *testQueue) Lose(t testing.TB, r herald.RunID) {
+	t.Helper()
+	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.schema+`.river_job
+		SET state = 'running', attempt = attempt + 1, attempted_at = now() - $1::interval, attempted_by = '{gone}'
+		WHERE kind = $2 AND args->>'run' = $3`, Config{}.RescueAfter()+time.Minute, attemptArgs{}.Kind(), r.String()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // GiveUp leaves the run one attempt short of its limit.

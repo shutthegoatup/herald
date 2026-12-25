@@ -48,6 +48,9 @@ type Queue interface {
 	// GiveUp makes the run's next failure the queue's last, so the queue
 	// gives up on it.
 	GiveUp(t testing.TB, r herald.RunID)
+	// Lose leaves the run as a worker that died mid-attempt leaves it: taken, and never
+	// to report back, for the queue's own rescue to find.
+	Lose(t testing.TB, r herald.RunID)
 }
 
 // Status is where a delivery's run is, as the queue holds it.
