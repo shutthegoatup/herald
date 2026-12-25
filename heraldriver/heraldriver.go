@@ -101,15 +101,16 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 	return err
 }
 
-// Register adds the workers that run the client's attempts and its sweep. Every River
+// Register adds the workers that run d's attempts and the sweep. d is a *herald.Client, or
+// herald.Via one in another process. Every River
 // client that is started on herald's database must have them, and SweepJob among its
 // periodic jobs: River's rescuer and periodic jobs run on whichever client is elected
 // leader, and its rescuer discards a stuck job whose kind the leader can't work.
-func (q *Queue) Register(workers *river.Workers, c *herald.Client) error {
-	if err := river.AddWorkerSafely(workers, &attemptWorker{client: c, timeout: q.timeout, logger: q.logger, now: q.now}); err != nil {
+func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
+	if err := river.AddWorkerSafely(workers, &attemptWorker{client: d, timeout: q.timeout, logger: q.logger, now: q.now}); err != nil {
 		return err
 	}
-	return river.AddWorkerSafely(workers, &sweepWorker{queue: q, client: c})
+	return river.AddWorkerSafely(workers, &sweepWorker{queue: q, client: d})
 }
 
 // SweepJob is the periodic job that hands River's discarded and cancelled attempts to
@@ -131,7 +132,7 @@ func (q *Queue) SweepJob() *river.PeriodicJob {
 
 type attemptWorker struct {
 	river.WorkerDefaults[attemptArgs]
-	client  *herald.Client
+	client  herald.Deliverer
 	timeout time.Duration
 	logger  *slog.Logger
 	now     func() time.Time
@@ -192,7 +193,7 @@ const abandonTimeout = 15 * time.Second
 type sweepWorker struct {
 	river.WorkerDefaults[sweepArgs]
 	queue  *Queue
-	client *herald.Client
+	client herald.Deliverer
 }
 
 // sweepPage is how many discarded attempts one Abandon is given.

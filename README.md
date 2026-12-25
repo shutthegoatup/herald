@@ -13,7 +13,8 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
   answers 410 or keeps failing is disabled. Deliveries can be resent, an endpoint's
   failures recovered and what it missed replayed, and test messages sent. Every call is
   scoped to a tenant. It imports no
-  queue: a `Queue` runs its attempts.
+  queue: a `Queue` runs its attempts. A worker without the database posts attempts that
+  `Prepare` signed and `Record` records, where the database and the secrets are.
 - `heralddrover` runs herald's attempts on [drover](https://github.com/shutthegoatup/drover),
   and `heraldriver` on [River](https://riverqueue.com). Both pass the same conformance suite,
   `internal/heraldtest`.

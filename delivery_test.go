@@ -275,17 +275,13 @@ func TestRerunAfterALostLease(t *testing.T) {
 	// Two runs that both read the delivery before either records: one attempt is kept,
 	// and the run that lost looks again rather than ending the job.
 	clock.Advance(4 * time.Second)
-	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: d.RunID, Now: c.clock()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := prepared(t, c, d.RunID).Ticket
 	res := webhooks.Result{Outcome: webhooks.Failed, Status: 500, Err: &webhooks.StatusError{Status: 500}}
-	a := attempt{delivery: d.ID, run: RunID(d.RunID), endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: row.Attempts + 1, started: row.Now, res: res}
-	won, err := c.recordAttempt(ctx, a, row.Attempts)
+	won, err := c.Record(ctx, ticket, res)
 	if err != nil || won.Kind != Retry {
 		t.Fatalf("the first record = %+v, %v", won, err)
 	}
-	lost, err := c.recordAttempt(ctx, a, row.Attempts)
+	lost, err := c.Record(ctx, ticket, res)
 	if err != nil || lost.Kind != Wait || lost.After != 0 {
 		t.Errorf("the second record = %+v, %v; want a snooze to look again", lost, err)
 	}
@@ -325,16 +321,11 @@ func TestRecordOutlivesTheHandler(t *testing.T) {
 	createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	d := deliveryOf(t, c, id)
-	row, err := c.queries.DeliveryToAttempt(t.Context(), c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: d.RunID, Now: c.clock()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := prepared(t, c, d.RunID).Ticket
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // shutdown, just after the endpoint answered
-	a := attempt{delivery: d.ID, run: RunID(d.RunID), endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: 1, started: row.Now,
-		res: webhooks.Result{Outcome: webhooks.Delivered, Status: 200}}
-	if v, err := c.recordAttempt(ctx, a, 0); err != nil || v.Kind != Done || v.Err != nil {
-		t.Fatalf("recordAttempt = %+v, %v", v, err)
+	if v, err := c.Record(ctx, ticket, webhooks.Result{Outcome: webhooks.Delivered, Status: 200}); err != nil || v.Kind != Done || v.Err != nil {
+		t.Fatalf("Record = %+v, %v", v, err)
 	}
 	if got := deliveryOf(t, c, id); got.Status != "delivered" {
 		t.Errorf("delivery = %+v, want the answer recorded", got)
@@ -347,24 +338,22 @@ func TestDeleteEndpointWaitsForARecord(t *testing.T) {
 	c, _ := newDeliveryClient(t, Config{})
 	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
 	d := deliveryOf(t, c, publish(t, c, "t", "a", nil))
-	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: d.RunID, Now: c.clock()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	seen := prepared(t, c, d.RunID).Ticket.endpointSeen
 	// A record holds the delivery while the endpoint is deleted, then touches the endpoint.
 	tx, err := pool(t).Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if _, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: d.ID, RunID: d.RunID, Now: c.clock()}); err != nil {
+	row, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{RunID: d.RunID, Now: c.clock()})
+	if err != nil {
 		t.Fatal(err)
 	}
 	deleted := make(chan error, 1)
 	go func() { deleted <- c.DeleteEndpoint(context.WithoutCancel(ctx), "t", e.ID) }()
 	awaitLockWait(t, c)
 	if _, err := c.queries.EndpointFailing(ctx, c.on(tx), dbsqlc.EndpointFailingParams{
-		ID: row.EndpointID, Seen: row.EndpointRevision, Now: row.Now, Quiet: time.Hour,
+		ID: row.EndpointID, Seen: seen, Now: row.Now, Quiet: time.Hour,
 	}); err != nil {
 		t.Fatalf("the record: %v", err)
 	}
@@ -486,4 +475,17 @@ func TestMaxAttemptsIsTheScheduleAndOne(t *testing.T) {
 			t.Errorf("MaxAttempts with %+v = %d, want %d", tt.retry, got, tt.want)
 		}
 	}
+}
+
+// prepared prepares the run's attempt, failing the test unless there is one to post.
+func prepared(t testing.TB, c *Client, run uuid.UUID) Request {
+	t.Helper()
+	p, err := c.Prepare(t.Context(), RunID(run))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Kind != Post {
+		t.Fatalf("Prepare = %+v, want an attempt to post", p)
+	}
+	return p.Request
 }

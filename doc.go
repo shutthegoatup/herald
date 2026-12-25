@@ -17,6 +17,11 @@
 // [Client.RecoverFailed] and [Client.ReplayMissing] send what it should have had, and
 // [Client.SendTest] sends it a test message.
 //
+// A worker with no database or secrets can make attempts too. [Client.Prepare] signs an
+// attempt and [Client.Record] records its result, in a process that has them; the worker
+// reaches the two through a [Remote], such as an internal API, and posts in between with
+// [Via]. Everything that crosses has a JSON form.
+//
 // The protocol itself is [github.com/shutthegoatup/herald/webhooks], which signs and sends
 // Standard Webhooks and keeps no state.
 package herald

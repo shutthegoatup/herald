@@ -24,7 +24,11 @@ import (
 
 func TestConformance(t *testing.T) { heraldtest.Run(t, harness{}) }
 
-type harness struct{}
+func TestConformanceRemote(t *testing.T) { heraldtest.Run(t, harness{remote: true}) }
+
+// harness runs the suite with herald's client in the workers, or, remote, with workers that
+// reach herald's halves of each attempt through JSON.
+type harness struct{ remote bool }
 
 // stubTime is River's clock in a test: the suite's.
 type stubTime struct{ now func() time.Time }
@@ -42,9 +46,10 @@ type testQueue struct {
 	pool   *pgxpool.Pool
 	schema string
 	now    func() time.Time
+	remote bool
 }
 
-func (harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
+func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
 	t.Helper()
 	schema := heraldtest.Schema(t, "herald_river")
 	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
@@ -67,7 +72,7 @@ func (harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) her
 	}
 	q := New(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond})
 	q.now = now
-	return &testQueue{Queue: q, pool: pool, schema: schema, now: now}
+	return &testQueue{Queue: q, pool: pool, schema: schema, now: now, remote: h.remote}
 }
 
 func (q *testQueue) Prepare(testing.TB, *herald.Client) {}
@@ -75,7 +80,11 @@ func (q *testQueue) Prepare(testing.TB, *herald.Client) {}
 func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
 	t.Helper()
 	workers := river.NewWorkers()
-	if err := q.Register(workers, c); err != nil {
+	var d herald.Deliverer = c
+	if q.remote {
+		d = heraldtest.Remote(t, c)
+	}
+	if err := q.Register(workers, d); err != nil {
 		t.Fatal(err)
 	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{

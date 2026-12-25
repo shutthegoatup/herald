@@ -271,6 +271,8 @@ func newSuite(t *testing.T, h Harness, cfg herald.Config) *suite {
 	if err := c.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	senders.Store(c, cfg.Sender)
+	t.Cleanup(func() { senders.Delete(c) })
 	q.Prepare(t, c)
 	return &suite{t: t, c: c, q: q, clock: clock}
 }
