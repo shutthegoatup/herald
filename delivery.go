@@ -345,7 +345,8 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		Outcome:    attemptOutcome(a.res.Outcome),
 		HttpStatus: int32(a.res.Status), //nolint:gosec // an HTTP status
 		Error:      errorText(a.res.Err),
-		Body:       nonNil(a.res.Body),
+		// A Result from another process may carry more than a Sender keeps.
+		Body: nonNil(a.res.Body[:min(len(a.res.Body), webhooks.MaxKeepBody)]),
 	}); err != nil {
 		return Next{}, err
 	}

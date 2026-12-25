@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 	"uuid"
 
@@ -18,11 +19,11 @@ type DeliveryStatus string
 
 const (
 	// DeliveryQueued is a delivery still to be made, or being made.
-	DeliveryQueued DeliveryStatus = "queued"
+	DeliveryQueued DeliveryStatus = DeliveryStatus(dbsqlc.DeliveryStatusQueued)
 	// DeliveryDelivered is a delivery the endpoint accepted.
-	DeliveryDelivered DeliveryStatus = "delivered"
+	DeliveryDelivered DeliveryStatus = DeliveryStatus(dbsqlc.DeliveryStatusDelivered)
 	// DeliveryFailed is a delivery that ended without being accepted. Its Failure says why.
-	DeliveryFailed DeliveryStatus = "failed"
+	DeliveryFailed DeliveryStatus = DeliveryStatus(dbsqlc.DeliveryStatusFailed)
 )
 
 func (s DeliveryStatus) valid() bool {
@@ -34,17 +35,17 @@ type DeliveryFailure string
 
 const (
 	// FailureExhausted is a delivery whose attempts all failed.
-	FailureExhausted DeliveryFailure = "exhausted"
+	FailureExhausted DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureExhausted)
 	// FailureRefused is a delivery the Sender wouldn't make, such as to a private address.
-	FailureRefused DeliveryFailure = "refused"
+	FailureRefused DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureRefused)
 	// FailureGone is a delivery the endpoint answered 410 Gone.
-	FailureGone DeliveryFailure = "gone"
+	FailureGone DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureGone)
 	// FailureEndpointDisabled is a delivery to an endpoint disabled before it was made.
-	FailureEndpointDisabled DeliveryFailure = "endpoint_disabled"
+	FailureEndpointDisabled DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureEndpointDisabled)
 	// FailureAbandoned is a delivery its queue gave up on.
-	FailureAbandoned DeliveryFailure = "abandoned"
+	FailureAbandoned DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureAbandoned)
 	// FailureUnwanted is a delivery Hooks.StillWanted said was no longer wanted.
-	FailureUnwanted DeliveryFailure = "unwanted"
+	FailureUnwanted DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureUnwanted)
 )
 
 // Delivery is a message's delivery to one endpoint.
@@ -96,44 +97,67 @@ type DeliveryQuery struct {
 	Limit int
 }
 
+// AttemptQuery selects a page of a delivery's attempts, newest first.
+type AttemptQuery struct {
+	// Before is the last attempt's N of the previous page; 0 for the first.
+	Before int
+	// Limit is the most returned; 0 is 50.
+	Limit int
+}
+
 // ErrInvalidStatus is the error of a DeliveryQuery whose Status is none of herald's.
 var ErrInvalidStatus = errors.New("herald: not a delivery status")
 
-// ListDeliveries returns a page of the tenant's endpoint's deliveries, newest first. An
-// endpoint the tenant has none of returns none.
+// ListDeliveries returns a page of the tenant's endpoint's deliveries, newest first, each
+// with its latest attempt.
 func (c *Client) ListDeliveries(ctx context.Context, tenant Tenant, endpoint EndpointID, q DeliveryQuery) ([]Delivery, error) {
 	if !tenant.valid() {
-		return nil, ErrInvalidTenant
+		return nil, ErrNotFound
 	}
 	limit, err := batchSize(q.Limit)
 	if err != nil {
 		return nil, err
 	}
-	var status *dbsqlc.DeliveryStatus
-	if q.Status != "" {
-		if !q.Status.valid() {
-			return nil, ErrInvalidStatus
+	most := int32(limit) //nolint:gosec // at most maxListLimit
+	var rows []dbsqlc.GetDeliveryRow
+	switch {
+	case q.Status == "":
+		got, err := c.queries.ListDeliveries(ctx, c.conn(), dbsqlc.ListDeliveriesParams{
+			EndpointID: uuid.UUID(endpoint), Tenant: string(tenant), Before: string(q.Before), Max: most,
+		})
+		if err != nil {
+			return nil, err
 		}
-		s := dbsqlc.DeliveryStatus(q.Status)
-		status = &s
+		for _, r := range got {
+			rows = append(rows, dbsqlc.GetDeliveryRow(r))
+		}
+	case q.Status.valid():
+		got, err := c.queries.ListDeliveriesOf(ctx, c.conn(), dbsqlc.ListDeliveriesOfParams{
+			EndpointID: uuid.UUID(endpoint), Tenant: string(tenant), Status: dbsqlc.DeliveryStatus(q.Status),
+			Before: string(q.Before), Max: most,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range got {
+			rows = append(rows, dbsqlc.GetDeliveryRow(r))
+		}
+	default:
+		return nil, ErrInvalidStatus
 	}
-	rows, err := c.queries.ListDeliveries(ctx, c.conn(), dbsqlc.ListDeliveriesParams{
-		EndpointID: uuid.UUID(endpoint), Tenant: string(tenant), Before: string(q.Before), Status: status,
-		Max: int32(limit), //nolint:gosec // at most maxListLimit
-	})
-	if err != nil {
-		return nil, err
+	if len(rows) == 0 {
+		// None, or no such endpoint: say which.
+		return nil, c.endpointExists(ctx, tenant, endpoint)
 	}
 	out := make([]Delivery, len(rows))
-	ids := make([]uuid.UUID, len(rows))
 	for i, r := range rows {
-		ids[i] = r.ID
-		out[i] = deliveryFrom(dbsqlc.GetDeliveryRow(r))
+		out[i] = deliveryFrom(r)
 	}
-	return out, c.withLast(ctx, ids, out)
+	return out, nil
 }
 
-// GetDelivery returns the tenant's message's delivery to the endpoint.
+// GetDelivery returns the tenant's message's delivery to the endpoint, with its latest
+// attempt.
 func (c *Client) GetDelivery(ctx context.Context, tenant Tenant, endpoint EndpointID, message MessageID) (Delivery, error) {
 	if !tenant.valid() {
 		return Delivery{}, ErrNotFound
@@ -147,24 +171,22 @@ func (c *Client) GetDelivery(ctx context.Context, tenant Tenant, endpoint Endpoi
 	if err != nil {
 		return Delivery{}, err
 	}
-	out := []Delivery{deliveryFrom(row)}
-	return out[0], c.withLast(ctx, []uuid.UUID{row.ID}, out)
+	return deliveryFrom(row), nil
 }
 
-// ListAttempts returns up to limit of the delivery's attempts numbered below before, newest
-// first: 0 for the latest, then the last N returned. A limit of 0 is 50.
-func (c *Client) ListAttempts(ctx context.Context, tenant Tenant, endpoint EndpointID, message MessageID, before, limit int) ([]Attempt, error) {
+// ListAttempts returns a page of the delivery's attempts, newest first.
+func (c *Client) ListAttempts(ctx context.Context, tenant Tenant, endpoint EndpointID, message MessageID, q AttemptQuery) ([]Attempt, error) {
 	if !tenant.valid() {
 		return nil, ErrNotFound
 	}
-	limit, err := batchSize(limit)
+	limit, err := batchSize(q.Limit)
 	if err != nil {
 		return nil, err
 	}
-	if before < 0 {
-		return nil, fmt.Errorf("herald: attempts before %d", before)
+	if q.Before < 0 || q.Before > math.MaxInt32 {
+		return nil, fmt.Errorf("herald: attempts before %d", q.Before)
 	}
-	d, err := c.queries.GetDelivery(ctx, c.conn(), dbsqlc.GetDeliveryParams{
+	id, err := c.queries.DeliveryOfTenant(ctx, c.conn(), dbsqlc.DeliveryOfTenantParams{
 		EndpointID: uuid.UUID(endpoint), MessageID: string(message), Tenant: string(tenant),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -174,35 +196,29 @@ func (c *Client) ListAttempts(ctx context.Context, tenant Tenant, endpoint Endpo
 		return nil, err
 	}
 	rows, err := c.queries.ListAttempts(ctx, c.conn(), dbsqlc.ListAttemptsParams{
-		DeliveryID: d.ID, Before: int32(before), //nolint:gosec // an attempt number
-		Max: int32(limit), //nolint:gosec // at most maxListLimit
+		DeliveryID: id, Before: int32(q.Before), Max: int32(limit), //nolint:gosec // both bounded above
 	})
 	if err != nil {
 		return nil, err
 	}
 	out := make([]Attempt, len(rows))
 	for i, r := range rows {
-		out[i] = attemptFrom(dbsqlc.Attempt{N: r.N, StartedAt: r.StartedAt, Duration: r.Duration, Outcome: r.Outcome, HttpStatus: r.HttpStatus, Error: r.Error, Body: r.Body})
+		out[i] = Attempt{
+			N: int(r.N), StartedAt: r.StartedAt, Duration: r.Duration, Outcome: outcomeOf(r.Outcome),
+			Status: int(r.HttpStatus), Error: r.Error, Body: bodyOrNil(r.Body),
+		}
 	}
 	return out, nil
 }
 
-// withLast sets each delivery's latest attempt; ids are the deliveries' own, in order.
-func (c *Client) withLast(ctx context.Context, ids []uuid.UUID, ds []Delivery) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	rows, err := c.queries.LastAttempts(ctx, c.conn(), ids)
+// endpointExists is nil if the tenant has the endpoint, else ErrNotFound.
+func (c *Client) endpointExists(ctx context.Context, tenant Tenant, endpoint EndpointID) error {
+	ok, err := c.queries.EndpointOfTenant(ctx, c.conn(), dbsqlc.EndpointOfTenantParams{ID: uuid.UUID(endpoint), Tenant: string(tenant)})
 	if err != nil {
 		return err
 	}
-	last := make(map[uuid.UUID]*Attempt, len(rows))
-	for _, r := range rows {
-		a := attemptFrom(r)
-		last[r.DeliveryID] = &a
-	}
-	for i, id := range ids {
-		ds[i].Last = last[id]
+	if !ok {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -221,18 +237,21 @@ func deliveryFrom(r dbsqlc.GetDeliveryRow) Delivery {
 	if r.DeliveredAt != nil {
 		d.DeliveredAt = *r.DeliveredAt
 	}
+	if r.LastN > 0 {
+		d.Last = &Attempt{
+			N: int(r.LastN), StartedAt: r.LastStartedAt, Duration: r.LastDuration, Outcome: outcomeOf(r.LastOutcome),
+			Status: int(r.LastHttpStatus), Error: r.LastError, Body: bodyOrNil(r.LastBody),
+		}
+	}
 	return d
 }
 
-func attemptFrom(r dbsqlc.Attempt) Attempt {
-	a := Attempt{
-		N: int(r.N), StartedAt: r.StartedAt, Duration: r.Duration, Outcome: outcomeOf(r.Outcome),
-		Status: int(r.HttpStatus), Error: r.Error,
+// bodyOrNil is nil for an answer with no body kept.
+func bodyOrNil(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
 	}
-	if len(r.Body) > 0 {
-		a.Body = r.Body
-	}
-	return a
+	return b
 }
 
 func outcomeOf(o dbsqlc.AttemptOutcome) webhooks.Outcome {

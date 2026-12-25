@@ -119,8 +119,8 @@ type Options struct {
 	DialTimeout time.Duration
 	// UserAgent is sent as the User-Agent header. "" sends none.
 	UserAgent string
-	// KeepBody is how many bytes of an answer's body Result.Body keeps, at most 64 KiB.
-	// 0 keeps none.
+	// KeepBody is how many bytes of an answer's body Result.Body keeps, at most
+	// MaxKeepBody. 0 keeps none.
 	KeepBody int
 }
 
@@ -131,8 +131,11 @@ const (
 	maxIdleConns    = 100
 	idleConnTimeout = 90 * time.Second
 	// maxDrain is how much of an answer's body is read, so its connection can be reused.
-	maxDrain = 64 << 10
+	maxDrain = MaxKeepBody
 )
+
+// MaxKeepBody is the most of an answer's body a Result keeps.
+const MaxKeepBody = 64 << 10
 
 // Sender posts webhooks. It is safe for concurrent use.
 type Sender struct {
@@ -242,7 +245,7 @@ func (s *Sender) Post(ctx context.Context, rawURL string, h http.Header, body []
 	// The status is the answer; a body cut short changes nothing about it.
 	var kept bytes.Buffer
 	_, _ = io.CopyN(&kept, res.Body, int64(min(s.opts.KeepBody, maxDrain)))
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxDrain))
+	_, _ = io.CopyN(io.Discard, res.Body, int64(maxDrain-kept.Len()))
 	res.Body.Close()
 	result := Result{Status: res.StatusCode, Duration: time.Since(started), Outcome: outcomeOf(res.StatusCode)}
 	if kept.Len() > 0 {

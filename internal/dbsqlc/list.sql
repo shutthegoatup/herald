@@ -1,32 +1,99 @@
 -- name: ListDeliveries :many
 -- Up to max of the tenant's endpoint's deliveries before the message given, newest first,
--- of the status given or of any.
-SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at,
-    d.delivered_at, d.created_at, m.event_type, m.body, m.test
-FROM /* TEMPLATE: schema */delivery AS d
-JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
-JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
-WHERE d.endpoint_id = sqlc.arg('endpoint_id') AND e.tenant = sqlc.arg('tenant')
-    AND (sqlc.arg('before')::text = '' OR d.message_id < sqlc.arg('before')::text)
-    AND (sqlc.narg('status')::/* TEMPLATE: schema */delivery_status IS NULL
-        OR d.status = sqlc.narg('status')::/* TEMPLATE: schema */delivery_status)
-ORDER BY d.message_id DESC
-LIMIT sqlc.arg('max');
+-- each with its latest attempt.
+-- The page is picked from the endpoint's deliveries before joining their messages, so a page
+-- deep in the history reads no newer messages.
+SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
+    p.delivered_at, p.created_at, m.event_type, m.body, m.test,
+    -- No attempt yet reads as attempt 0: attempts are numbered from 1.
+    coalesce(a.n, 0)::int AS last_n, coalesce(a.started_at, 'epoch')::timestamptz AS last_started_at,
+    coalesce(a.duration, '0')::interval AS last_duration,
+    coalesce(a.outcome, 'failed')::/* TEMPLATE: schema */attempt_outcome AS last_outcome,
+    coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
+    coalesce(a.body, '')::bytea AS last_body
+FROM (
+    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
+    FROM /* TEMPLATE: schema */delivery AS d
+    WHERE d.endpoint_id = @endpoint_id
+        AND (@before::text = '' OR d.message_id < @before::text)
+        AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = @endpoint_id AND e.tenant = @tenant)
+    ORDER BY d.message_id DESC
+    LIMIT @max
+) AS p
+JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
+LEFT JOIN LATERAL (
+    SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
+    FROM /* TEMPLATE: schema */attempt AS x
+    WHERE x.delivery_id = p.id
+    ORDER BY x.n DESC
+    LIMIT 1
+) AS a ON true
+ORDER BY p.message_id DESC;
+
+-- name: ListDeliveriesOf :many
+-- ListDeliveries, of one status.
+-- The page is picked from the endpoint's deliveries before joining their messages, so a page
+-- deep in the history reads no newer messages.
+SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
+    p.delivered_at, p.created_at, m.event_type, m.body, m.test,
+    -- No attempt yet reads as attempt 0: attempts are numbered from 1.
+    coalesce(a.n, 0)::int AS last_n, coalesce(a.started_at, 'epoch')::timestamptz AS last_started_at,
+    coalesce(a.duration, '0')::interval AS last_duration,
+    coalesce(a.outcome, 'failed')::/* TEMPLATE: schema */attempt_outcome AS last_outcome,
+    coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
+    coalesce(a.body, '')::bytea AS last_body
+FROM (
+    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
+    FROM /* TEMPLATE: schema */delivery AS d
+    WHERE d.endpoint_id = @endpoint_id
+        AND d.status = @status
+        AND (@before::text = '' OR d.message_id < @before::text)
+        AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = @endpoint_id AND e.tenant = @tenant)
+    ORDER BY d.message_id DESC
+    LIMIT @max
+) AS p
+JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
+LEFT JOIN LATERAL (
+    SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
+    FROM /* TEMPLATE: schema */attempt AS x
+    WHERE x.delivery_id = p.id
+    ORDER BY x.n DESC
+    LIMIT 1
+) AS a ON true
+ORDER BY p.message_id DESC;
 
 -- name: GetDelivery :one
-SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at,
-    d.delivered_at, d.created_at, m.event_type, m.body, m.test
+SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
+    p.delivered_at, p.created_at, m.event_type, m.body, m.test,
+    -- No attempt yet reads as attempt 0: attempts are numbered from 1.
+    coalesce(a.n, 0)::int AS last_n, coalesce(a.started_at, 'epoch')::timestamptz AS last_started_at,
+    coalesce(a.duration, '0')::interval AS last_duration,
+    coalesce(a.outcome, 'failed')::/* TEMPLATE: schema */attempt_outcome AS last_outcome,
+    coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
+    coalesce(a.body, '')::bytea AS last_body
+FROM (
+    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
+    FROM /* TEMPLATE: schema */delivery AS d
+    JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
+    WHERE d.endpoint_id = @endpoint_id AND d.message_id = @message_id AND e.tenant = @tenant
+) AS p
+JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
+LEFT JOIN LATERAL (
+    SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
+    FROM /* TEMPLATE: schema */attempt AS x
+    WHERE x.delivery_id = p.id
+    ORDER BY x.n DESC
+    LIMIT 1
+) AS a ON true;
+
+-- name: DeliveryOfTenant :one
+SELECT d.id
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
-JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
 WHERE d.endpoint_id = @endpoint_id AND d.message_id = @message_id AND e.tenant = @tenant;
 
--- name: LastAttempts :many
--- Each delivery's latest attempt, of those that have one.
-SELECT DISTINCT ON (delivery_id) delivery_id, n, started_at, duration, outcome, http_status, error, body
-FROM /* TEMPLATE: schema */attempt
-WHERE delivery_id = ANY(@delivery_ids::uuid[])
-ORDER BY delivery_id, n DESC;
+-- name: EndpointOfTenant :one
+SELECT EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant);
 
 -- name: ListAttempts :many
 -- Up to max of the delivery's attempts before the one numbered before, newest first; 0

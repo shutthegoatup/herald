@@ -12,13 +12,65 @@ import (
 	"uuid"
 )
 
-const getDelivery = `-- name: GetDelivery :one
-SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at,
-    d.delivered_at, d.created_at, m.event_type, m.body, m.test
+const deliveryOfTenant = `-- name: DeliveryOfTenant :one
+SELECT d.id
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
-JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
 WHERE d.endpoint_id = $1 AND d.message_id = $2 AND e.tenant = $3
+`
+
+type DeliveryOfTenantParams struct {
+	EndpointID uuid.UUID
+	MessageID  string
+	Tenant     string
+}
+
+func (q *Queries) DeliveryOfTenant(ctx context.Context, db DBTX, arg DeliveryOfTenantParams) (uuid.UUID, error) {
+	row := db.QueryRow(ctx, deliveryOfTenant, arg.EndpointID, arg.MessageID, arg.Tenant)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const endpointOfTenant = `-- name: EndpointOfTenant :one
+SELECT EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2)
+`
+
+type EndpointOfTenantParams struct {
+	ID     uuid.UUID
+	Tenant string
+}
+
+func (q *Queries) EndpointOfTenant(ctx context.Context, db DBTX, arg EndpointOfTenantParams) (bool, error) {
+	row := db.QueryRow(ctx, endpointOfTenant, arg.ID, arg.Tenant)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const getDelivery = `-- name: GetDelivery :one
+SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
+    p.delivered_at, p.created_at, m.event_type, m.body, m.test,
+    -- No attempt yet reads as attempt 0: attempts are numbered from 1.
+    coalesce(a.n, 0)::int AS last_n, coalesce(a.started_at, 'epoch')::timestamptz AS last_started_at,
+    coalesce(a.duration, '0')::interval AS last_duration,
+    coalesce(a.outcome, 'failed')::/* TEMPLATE: schema */attempt_outcome AS last_outcome,
+    coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
+    coalesce(a.body, '')::bytea AS last_body
+FROM (
+    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
+    FROM /* TEMPLATE: schema */delivery AS d
+    JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
+    WHERE d.endpoint_id = $1 AND d.message_id = $2 AND e.tenant = $3
+) AS p
+JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
+LEFT JOIN LATERAL (
+    SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
+    FROM /* TEMPLATE: schema */attempt AS x
+    WHERE x.delivery_id = p.id
+    ORDER BY x.n DESC
+    LIMIT 1
+) AS a ON true
 `
 
 type GetDeliveryParams struct {
@@ -28,18 +80,25 @@ type GetDeliveryParams struct {
 }
 
 type GetDeliveryRow struct {
-	ID            uuid.UUID
-	MessageID     string
-	EndpointID    uuid.UUID
-	Status        DeliveryStatus
-	Failure       *DeliveryFailure
-	Attempts      int32
-	NextAttemptAt time.Time
-	DeliveredAt   *time.Time
-	CreatedAt     time.Time
-	EventType     string
-	Body          []byte
-	Test          bool
+	ID             uuid.UUID
+	MessageID      string
+	EndpointID     uuid.UUID
+	Status         DeliveryStatus
+	Failure        *DeliveryFailure
+	Attempts       int32
+	NextAttemptAt  time.Time
+	DeliveredAt    *time.Time
+	CreatedAt      time.Time
+	EventType      string
+	Body           []byte
+	Test           bool
+	LastN          int32
+	LastStartedAt  time.Time
+	LastDuration   time.Duration
+	LastOutcome    AttemptOutcome
+	LastHttpStatus int32
+	LastError      string
+	LastBody       []byte
 }
 
 func (q *Queries) GetDelivery(ctx context.Context, db DBTX, arg GetDeliveryParams) (GetDeliveryRow, error) {
@@ -58,45 +117,15 @@ func (q *Queries) GetDelivery(ctx context.Context, db DBTX, arg GetDeliveryParam
 		&i.EventType,
 		&i.Body,
 		&i.Test,
+		&i.LastN,
+		&i.LastStartedAt,
+		&i.LastDuration,
+		&i.LastOutcome,
+		&i.LastHttpStatus,
+		&i.LastError,
+		&i.LastBody,
 	)
 	return i, err
-}
-
-const lastAttempts = `-- name: LastAttempts :many
-SELECT DISTINCT ON (delivery_id) delivery_id, n, started_at, duration, outcome, http_status, error, body
-FROM /* TEMPLATE: schema */attempt
-WHERE delivery_id = ANY($1::uuid[])
-ORDER BY delivery_id, n DESC
-`
-
-// Each delivery's latest attempt, of those that have one.
-func (q *Queries) LastAttempts(ctx context.Context, db DBTX, deliveryIds []uuid.UUID) ([]Attempt, error) {
-	rows, err := db.Query(ctx, lastAttempts, deliveryIds)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Attempt
-	for rows.Next() {
-		var i Attempt
-		if err := rows.Scan(
-			&i.DeliveryID,
-			&i.N,
-			&i.StartedAt,
-			&i.Duration,
-			&i.Outcome,
-			&i.HttpStatus,
-			&i.Error,
-			&i.Body,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const listAttempts = `-- name: ListAttempts :many
@@ -154,50 +183,72 @@ func (q *Queries) ListAttempts(ctx context.Context, db DBTX, arg ListAttemptsPar
 }
 
 const listDeliveries = `-- name: ListDeliveries :many
-SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at,
-    d.delivered_at, d.created_at, m.event_type, m.body, m.test
-FROM /* TEMPLATE: schema */delivery AS d
-JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
-JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
-WHERE d.endpoint_id = $1 AND e.tenant = $2
-    AND ($3::text = '' OR d.message_id < $3::text)
-    AND ($4::/* TEMPLATE: schema */delivery_status IS NULL
-        OR d.status = $4::/* TEMPLATE: schema */delivery_status)
-ORDER BY d.message_id DESC
-LIMIT $5
+SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
+    p.delivered_at, p.created_at, m.event_type, m.body, m.test,
+    -- No attempt yet reads as attempt 0: attempts are numbered from 1.
+    coalesce(a.n, 0)::int AS last_n, coalesce(a.started_at, 'epoch')::timestamptz AS last_started_at,
+    coalesce(a.duration, '0')::interval AS last_duration,
+    coalesce(a.outcome, 'failed')::/* TEMPLATE: schema */attempt_outcome AS last_outcome,
+    coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
+    coalesce(a.body, '')::bytea AS last_body
+FROM (
+    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
+    FROM /* TEMPLATE: schema */delivery AS d
+    WHERE d.endpoint_id = $1
+        AND ($2::text = '' OR d.message_id < $2::text)
+        AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $3)
+    ORDER BY d.message_id DESC
+    LIMIT $4
+) AS p
+JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
+LEFT JOIN LATERAL (
+    SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
+    FROM /* TEMPLATE: schema */attempt AS x
+    WHERE x.delivery_id = p.id
+    ORDER BY x.n DESC
+    LIMIT 1
+) AS a ON true
+ORDER BY p.message_id DESC
 `
 
 type ListDeliveriesParams struct {
 	EndpointID uuid.UUID
-	Tenant     string
 	Before     string
-	Status     *DeliveryStatus
+	Tenant     string
 	Max        int32
 }
 
 type ListDeliveriesRow struct {
-	ID            uuid.UUID
-	MessageID     string
-	EndpointID    uuid.UUID
-	Status        DeliveryStatus
-	Failure       *DeliveryFailure
-	Attempts      int32
-	NextAttemptAt time.Time
-	DeliveredAt   *time.Time
-	CreatedAt     time.Time
-	EventType     string
-	Body          []byte
-	Test          bool
+	ID             uuid.UUID
+	MessageID      string
+	EndpointID     uuid.UUID
+	Status         DeliveryStatus
+	Failure        *DeliveryFailure
+	Attempts       int32
+	NextAttemptAt  time.Time
+	DeliveredAt    *time.Time
+	CreatedAt      time.Time
+	EventType      string
+	Body           []byte
+	Test           bool
+	LastN          int32
+	LastStartedAt  time.Time
+	LastDuration   time.Duration
+	LastOutcome    AttemptOutcome
+	LastHttpStatus int32
+	LastError      string
+	LastBody       []byte
 }
 
 // Up to max of the tenant's endpoint's deliveries before the message given, newest first,
-// of the status given or of any.
+// each with its latest attempt.
+// The page is picked from the endpoint's deliveries before joining their messages, so a page
+// deep in the history reads no newer messages.
 func (q *Queries) ListDeliveries(ctx context.Context, db DBTX, arg ListDeliveriesParams) ([]ListDeliveriesRow, error) {
 	rows, err := db.Query(ctx, listDeliveries,
 		arg.EndpointID,
-		arg.Tenant,
 		arg.Before,
-		arg.Status,
+		arg.Tenant,
 		arg.Max,
 	)
 	if err != nil {
@@ -220,6 +271,122 @@ func (q *Queries) ListDeliveries(ctx context.Context, db DBTX, arg ListDeliverie
 			&i.EventType,
 			&i.Body,
 			&i.Test,
+			&i.LastN,
+			&i.LastStartedAt,
+			&i.LastDuration,
+			&i.LastOutcome,
+			&i.LastHttpStatus,
+			&i.LastError,
+			&i.LastBody,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDeliveriesOf = `-- name: ListDeliveriesOf :many
+SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
+    p.delivered_at, p.created_at, m.event_type, m.body, m.test,
+    -- No attempt yet reads as attempt 0: attempts are numbered from 1.
+    coalesce(a.n, 0)::int AS last_n, coalesce(a.started_at, 'epoch')::timestamptz AS last_started_at,
+    coalesce(a.duration, '0')::interval AS last_duration,
+    coalesce(a.outcome, 'failed')::/* TEMPLATE: schema */attempt_outcome AS last_outcome,
+    coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
+    coalesce(a.body, '')::bytea AS last_body
+FROM (
+    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
+    FROM /* TEMPLATE: schema */delivery AS d
+    WHERE d.endpoint_id = $1
+        AND d.status = $2
+        AND ($3::text = '' OR d.message_id < $3::text)
+        AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $4)
+    ORDER BY d.message_id DESC
+    LIMIT $5
+) AS p
+JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
+LEFT JOIN LATERAL (
+    SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
+    FROM /* TEMPLATE: schema */attempt AS x
+    WHERE x.delivery_id = p.id
+    ORDER BY x.n DESC
+    LIMIT 1
+) AS a ON true
+ORDER BY p.message_id DESC
+`
+
+type ListDeliveriesOfParams struct {
+	EndpointID uuid.UUID
+	Status     DeliveryStatus
+	Before     string
+	Tenant     string
+	Max        int32
+}
+
+type ListDeliveriesOfRow struct {
+	ID             uuid.UUID
+	MessageID      string
+	EndpointID     uuid.UUID
+	Status         DeliveryStatus
+	Failure        *DeliveryFailure
+	Attempts       int32
+	NextAttemptAt  time.Time
+	DeliveredAt    *time.Time
+	CreatedAt      time.Time
+	EventType      string
+	Body           []byte
+	Test           bool
+	LastN          int32
+	LastStartedAt  time.Time
+	LastDuration   time.Duration
+	LastOutcome    AttemptOutcome
+	LastHttpStatus int32
+	LastError      string
+	LastBody       []byte
+}
+
+// ListDeliveries, of one status.
+// The page is picked from the endpoint's deliveries before joining their messages, so a page
+// deep in the history reads no newer messages.
+func (q *Queries) ListDeliveriesOf(ctx context.Context, db DBTX, arg ListDeliveriesOfParams) ([]ListDeliveriesOfRow, error) {
+	rows, err := db.Query(ctx, listDeliveriesOf,
+		arg.EndpointID,
+		arg.Status,
+		arg.Before,
+		arg.Tenant,
+		arg.Max,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDeliveriesOfRow
+	for rows.Next() {
+		var i ListDeliveriesOfRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.MessageID,
+			&i.EndpointID,
+			&i.Status,
+			&i.Failure,
+			&i.Attempts,
+			&i.NextAttemptAt,
+			&i.DeliveredAt,
+			&i.CreatedAt,
+			&i.EventType,
+			&i.Body,
+			&i.Test,
+			&i.LastN,
+			&i.LastStartedAt,
+			&i.LastDuration,
+			&i.LastOutcome,
+			&i.LastHttpStatus,
+			&i.LastError,
+			&i.LastBody,
 		); err != nil {
 			return nil, err
 		}
