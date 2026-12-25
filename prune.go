@@ -13,7 +13,8 @@ import (
 type Pruned struct {
 	// Messages counts the messages deleted, each with its deliveries and attempts.
 	Messages int
-	// More says the batch was full: call again for the next.
+	// More says the batch was full and some of it deleted: call again for the next. A batch
+	// whose messages are all in use elsewhere says no more, so a loop on it doesn't spin.
 	More bool
 }
 
@@ -35,19 +36,21 @@ func (c *Client) Prune(ctx context.Context, limit int) (Pruned, error) {
 		if err != nil || len(ids) == 0 {
 			return err
 		}
-		out.More = len(ids) == limit
-		// Deliveries first, as every lock order has them; then the messages, which stops
-		// new deliveries of them; then, in a fresh snapshot, what is still safe to delete.
-		locked, err := c.queries.LockDeliveriesOfMessages(ctx, q, ids)
-		if err != nil {
-			return err
-		}
+		// Every lock skips what others hold, so Prune waits on no one and the order can't
+		// deadlock. Messages first, so Prunes running at once divide the work by message.
 		held, err := c.queries.LockMessages(ctx, q, ids)
 		if err != nil || len(held) == 0 {
 			return err
 		}
+		locked, err := c.queries.LockDeliveriesOfMessages(ctx, q, held)
+		if err != nil {
+			return err
+		}
+		// A fresh snapshot: a delivery queued or inserted since the candidates were read
+		// keeps its message.
 		n, err := c.queries.DeleteMessages(ctx, q, dbsqlc.DeleteMessagesParams{Ids: held, Locked: nonNilIDs(locked)})
 		out.Messages = int(n)
+		out.More = n > 0 && len(ids) == limit
 		return err
 	})
 	return out, err

@@ -13,18 +13,17 @@ WHERE m.created_at < c.now - sqlc.arg('retention')::interval
 ORDER BY m.created_at, m.id
 LIMIT sqlc.arg('max');
 
--- name: LockDeliveriesOfMessages :many
--- The messages' deliveries that no one else holds, such as a resend or a record. Lock
--- order: delivery, then message.
-SELECT id FROM /* TEMPLATE: schema */delivery
-WHERE message_id = ANY(@message_ids::text[])
-FOR UPDATE SKIP LOCKED;
-
 -- name: LockMessages :many
--- The messages no one else holds, such as a replay inserting a delivery of one. Held, they
--- take no new deliveries: an insert's foreign key check waits for them.
+-- The messages no one else holds, such as a replay inserting a delivery of one or another
+-- Prune. Held, they take no new deliveries: an insert's foreign key check waits for them.
 SELECT id FROM /* TEMPLATE: schema */message
 WHERE id = ANY(@ids::text[])
+FOR UPDATE SKIP LOCKED;
+
+-- name: LockDeliveriesOfMessages :many
+-- The messages' deliveries that no one else holds, such as a resend or a record.
+SELECT id FROM /* TEMPLATE: schema */delivery
+WHERE message_id = ANY(@message_ids::text[])
 FOR UPDATE SKIP LOCKED;
 
 -- name: DeleteMessages :execrows

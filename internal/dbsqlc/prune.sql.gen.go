@@ -43,8 +43,7 @@ WHERE message_id = ANY($1::text[])
 FOR UPDATE SKIP LOCKED
 `
 
-// The messages' deliveries that no one else holds, such as a resend or a record. Lock
-// order: delivery, then message.
+// The messages' deliveries that no one else holds, such as a resend or a record.
 func (q *Queries) LockDeliveriesOfMessages(ctx context.Context, db DBTX, messageIds []string) ([]uuid.UUID, error) {
 	rows, err := db.Query(ctx, lockDeliveriesOfMessages, messageIds)
 	if err != nil {
@@ -71,8 +70,8 @@ WHERE id = ANY($1::text[])
 FOR UPDATE SKIP LOCKED
 `
 
-// The messages no one else holds, such as a replay inserting a delivery of one. Held, they
-// take no new deliveries: an insert's foreign key check waits for them.
+// The messages no one else holds, such as a replay inserting a delivery of one or another
+// Prune. Held, they take no new deliveries: an insert's foreign key check waits for them.
 func (q *Queries) LockMessages(ctx context.Context, db DBTX, ids []string) ([]string, error) {
 	rows, err := db.Query(ctx, lockMessages, ids)
 	if err != nil {
