@@ -362,14 +362,15 @@ func aSlowFaultWaitsFaultWaitFromItsEnd(t *testing.T, h Harness) {
 	var clock *Clock
 	s := newSuite(t, h, herald.Config{Sealer: Sealer{
 		FailOpen: errors.New("key ring unavailable"),
-		Opening:  func() { clock.Advance(time.Minute) }, // it took a minute to fail
+		// It took 20s to fail: within a queue's lease, which a clock jumping past would end.
+		Opening: func() { clock.Advance(20 * time.Second) },
 	}})
 	clock = s.clock
 	s.create("https://example.com/a", herald.AllEvents)
 	s.work()
 	id := s.publish("a", nil)
 	run := s.waiting(id)
-	if want := s.clock.Now().Add(herald.FaultWait); run.At.Before(want) || run.At.After(want.Add(time.Minute)) {
+	if want := s.clock.Now().Add(herald.FaultWait); run.At.Before(want) || run.At.After(want.Add(time.Second)) {
 		t.Errorf("runs at %v, want about %v: FaultWait from when the fault came back", run.At, want)
 	}
 }
