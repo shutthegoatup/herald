@@ -58,3 +58,6 @@
   and reads the answer by the spec's status table, `Retry-After` included, telling the
   caller's own cancellation apart from an endpoint's failure; `Retry` follows the spec's
   three-day schedule with jitter.
+- `herald`: `Prune` deletes, in batches, messages older than `Config.Retention` (90 days;
+  negative keeps them) with their deliveries and attempts, keeping any with a delivery still
+  queued. A message being resent or replayed as it runs is kept for a later call.
