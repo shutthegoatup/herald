@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 (2026-12-25)
 
 - `herald`: endpoints on Postgres. `New` and `Migrate` (or `Migrations`, for hosts with their
   own tooling) keep herald's tables in one schema. Endpoints are created, listed, updated,

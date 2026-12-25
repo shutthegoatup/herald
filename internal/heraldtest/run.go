@@ -42,6 +42,9 @@ func Run(t *testing.T, h Harness) {
 		{"OutcomesForAnOldURLDontCount", outcomesForAnOldURLDontCount},
 		{"ResendRunsAgain", resendRunsAgain},
 		{"SendTestRunsOnce", sendTestRunsOnce},
+		{"RecoverFailedRunsTheFailedAgain", recoverFailedRunsTheFailedAgain},
+		{"ReplayMissingDeliversWhatWasMissed", replayMissingDeliversWhatWasMissed},
+		{"UnwantedMessagesAreNotSent", unwantedMessagesAreNotSent},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -518,5 +521,74 @@ func sendTestRunsOnce(t *testing.T, h Harness) {
 	Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
 	if r.count() != 1 || !s.endpoint(e.ID).FailingSince.IsZero() {
 		t.Errorf("%d requests, endpoint %+v: want one, uncounted", r.count(), s.endpoint(e.ID))
+	}
+}
+
+func recoverFailedRunsTheFailedAgain(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{Retry: &webhooks.Retry{Schedule: []time.Duration{}}})
+	var failing atomic.Bool
+	failing.Store(true)
+	r := newReceiver(t, func(int) (int, string) {
+		if failing.Load() {
+			return http.StatusInternalServerError, ""
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	ids := []herald.MessageID{s.publish("a", nil), s.publish("a", nil)}
+	for _, id := range ids {
+		Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+		Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
+	}
+	failing.Store(false)
+	got, err := s.c.RecoverFailed(t.Context(), "t", e.ID, time.Time{}, "", 0)
+	if err != nil || got.Queued != 2 {
+		t.Fatalf("RecoverFailed = %+v, %v", got, err)
+	}
+	for _, id := range ids {
+		Eventually(t, "the recovered delivery", func() bool { return s.delivery(id).Status == "delivered" })
+	}
+	if r.count() != 4 {
+		t.Errorf("%d requests, want two each", r.count())
+	}
+}
+
+func replayMissingDeliversWhatWasMissed(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	first := newReceiver(t, always(http.StatusOK))
+	s.create(first.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the first endpoint's delivery", func() bool { return s.delivery(id).Status == "delivered" })
+	late := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(late.URL, herald.AllEvents)
+	got, err := s.c.ReplayMissing(t.Context(), "t", e.ID, time.Time{}, "", 0)
+	if err != nil || got.Queued != 1 {
+		t.Fatalf("ReplayMissing = %+v, %v", got, err)
+	}
+	Eventually(t, "the replayed delivery", func() bool { return late.count() == 1 })
+	Eventually(t, "both delivered", func() bool {
+		ds := s.deliveries(id)
+		return len(ds) == 2 && ds[0].Status == "delivered" && ds[1].Status == "delivered"
+	})
+	if first.count() != 1 {
+		t.Errorf("the first endpoint got %d requests, want one", first.count())
+	}
+}
+
+func unwantedMessagesAreNotSent(t *testing.T, h Harness) {
+	var asked atomic.Int32
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{StillWanted: func(context.Context, herald.Wanted) (bool, error) {
+		asked.Add(1)
+		return false, nil
+	}}})
+	r := newReceiver(t, always(http.StatusOK))
+	s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	if d := s.delivery(id); d.Failure == nil || *d.Failure != "unwanted" || r.count() != 0 || asked.Load() == 0 {
+		t.Errorf("%+v, %d requests, asked %d times: want it failed unwanted, unsent", d, r.count(), asked.Load())
 	}
 }

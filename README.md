@@ -1,8 +1,8 @@
 # herald
 
-Webhooks, email and in-app notifications for Go applications, on Postgres.
+Webhooks for Go applications, on Postgres.
 
-Status: in development, before v0.1.0. Nothing here is stable yet.
+Status: v0.x. The API may change in a minor release until v1.
 
 ## Packages
 
@@ -23,7 +23,7 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
   describes: signed with the official library's symmetric (v1) scheme, posted only to public
   addresses, with the spec's status handling and retry schedule.
 
-Email and in-app notifications follow.
+Email and in-app notifications are planned, and not here yet.
 
 ## Install
 
