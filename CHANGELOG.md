@@ -14,7 +14,8 @@
   fault too. It is sent again further apart each time, from `FaultWait` doubling to an
   hour, rather than every `FaultWait` for ever, and abandoned past `FaultLimit`. A fault
   that is the run's own deadline, such as a hung Sealer, still counts, and what herald
-  writes for it outlives the run. Migration 006 adds the three columns this keeps.
+  writes for it outlives the run; a run stopped, cancelled without a deadline, is no fault.
+  A `Remote` should pass on the worker's deadline rather than cancel. Migration 006 adds the three columns this keeps.
 - `herald`: an endpoint's failure clock restarts only after it goes without failing for as
   long again as `FaultLimit`, so herald holding its deliveries up doesn't restart it.
 - `herald`: `Hooks.OnAbandoned` is told, in the transaction that fails it, of each delivery

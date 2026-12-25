@@ -110,10 +110,11 @@ type Config struct {
 	// FaultLimit is how long herald's own faults, such as its Sealer, StillWanted or
 	// database failing, may hold a delivery up before herald abandons it, from the first
 	// until an attempt is recorded. An attempt that was sent and never recorded is one, and
-	// is sent again further apart the longer that goes on, from FaultWait to an hour. Until
+	// is sent again further apart each time, from FaultWait doubling to an hour. Until
 	// then its queue waits FaultWait between runs and counts nothing, so an outage shorter
 	// than this delivers late, not never; past it, the delivery is abandoned at its next run.
-	// An outage that keeps herald from reading the delivery at all starts no clock. Writes
+	// An outage that keeps herald from reading the delivery at all starts no clock, unless
+	// an attempt was in flight as it began. Writes
 	// herald makes in an application's transaction, through With, go with it if it rolls
 	// back. Default 24 hours. Negative never abandons one.
 	FaultLimit time.Duration
@@ -250,7 +251,9 @@ func New(db DB, cfg Config) (*Client, error) {
 
 // quietFor is how long an endpoint must go without failing for its failure clock to
 // restart: twice the longest wait between retries, jittered at its longest, an hour more
-// for an attempt that ran late, and as long as herald's own faults may hold one up. A run of retries, however
+// for an attempt that ran late, and FaultLimit, as long as herald's own faults may hold one
+// up before it is abandoned. A FaultLimit that never abandons adds nothing: faults that
+// last longer than the rest restart the clock. A run of retries, however
 // slow, doesn't restart it; an endpoint nobody sent to for that long does.
 func quietFor(r webhooks.Retry, faultLimit time.Duration) time.Duration {
 	schedule := r.Schedule

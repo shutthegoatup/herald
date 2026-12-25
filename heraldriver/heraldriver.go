@@ -153,7 +153,7 @@ type attemptWorker struct {
 
 func (w *attemptWorker) Timeout(*river.Job[attemptArgs]) time.Duration { return w.timeout }
 
-// NextRetry follows an error, herald's own or a lost run's: FaultWait from now. It must not
+// NextRetry follows a lost or rescued run, or a panic: FaultWait from now. It must not
 // be in the past, or River applies its own backoff, which grows without bound. The run's
 // start, which the database stamped, covers a host clock behind the database's.
 func (w *attemptWorker) NextRetry(j *river.Job[attemptArgs]) time.Time {

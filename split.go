@@ -199,7 +199,9 @@ func (t *Ticket) UnmarshalText(text []byte) error {
 }
 
 // Remote reaches a Client's halves of an attempt, and Abandon, from a worker in another
-// process. A *Client is one, in its own process.
+// process. A *Client is one, in its own process. A Remote should give the Client the
+// worker's deadline, not end the call as cancelled when it passes: herald counts a fault
+// at the run's deadline towards Config.FaultLimit, and a cancelled run as stopped.
 type Remote interface {
 	Prepare(ctx context.Context, run RunID) (Prepared, error)
 	Record(ctx context.Context, t Ticket, res webhooks.Result) (Next, error)

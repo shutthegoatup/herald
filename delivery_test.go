@@ -835,3 +835,155 @@ func TestARecordedAttemptStopsTheFaultClock(t *testing.T) {
 		t.Errorf("one fault after a recorded attempt a day ago: %+v, want still queued", d)
 	}
 }
+
+func faultingSince(t testing.TB, c *Client, id MessageID) *time.Time {
+	t.Helper()
+	var since *time.Time
+	if err := pool(t).QueryRow(t.Context(), "SELECT faulting_since FROM "+c.Schema()+".delivery WHERE message_id = $1", string(id)).Scan(&since); err != nil {
+		t.Fatal(err)
+	}
+	return since
+}
+
+// A run stopped mid-fault, as a worker shutting down, is no fault: it starts no clock and
+// abandons nothing, even past FaultLimit.
+func TestAStoppedRunIsNoFault(t *testing.T) {
+	t.Parallel()
+	var hang atomic.Bool
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ Wanted) (bool, error) {
+		if hang.Load() {
+			<-ctx.Done()
+			return false, ctx.Err()
+		}
+		return false, errors.New("store unavailable")
+	}}})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	run := RunID(deliveryOf(t, c, id).RunID)
+	stopped := func() {
+		ctx, stop := context.WithCancel(t.Context())
+		time.AfterFunc(10*time.Millisecond, stop)
+		if _, err := c.Attempt(ctx, run); err == nil {
+			t.Fatal("a stopped run: no error")
+		}
+	}
+	hang.Store(true)
+	stopped()
+	if since := faultingSince(t, c, id); since != nil {
+		t.Errorf("a stopped run started the fault clock at %v", since)
+	}
+	hang.Store(false)
+	if _, err := c.Attempt(t.Context(), run); err == nil {
+		t.Fatal("a faulted run: no error")
+	}
+	clock.Advance(defaultFaultLimit + time.Minute)
+	hang.Store(true)
+	stopped()
+	if d := deliveryOf(t, c, id); d.Status != "queued" {
+		t.Errorf("a run stopped past FaultLimit: %+v, want still queued", d)
+	}
+}
+
+// Failing to record a delivery as unwanted, as at the run's deadline, is a fault, held to
+// FaultLimit like any other.
+func TestFailingToRecordUnwantedIsAFault(t *testing.T) {
+	t.Parallel()
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ Wanted) (bool, error) {
+		<-ctx.Done()
+		return false, nil
+	}}})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	run := RunID(deliveryOf(t, c, id).RunID)
+	attempt := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		_, err := c.Attempt(ctx, run)
+		return err
+	}
+	if err := attempt(); err == nil {
+		t.Fatal("recording unwanted past the deadline: no error")
+	}
+	clock.Advance(defaultFaultLimit + time.Minute)
+	if err := attempt(); err != nil {
+		t.Fatalf("the run past FaultLimit: %v, want the delivery abandoned", err)
+	}
+	if d := deliveryOf(t, c, id); d.Status != "failed" || *d.Failure != "abandoned" {
+		t.Errorf("delivery %+v, want abandoned", d)
+	}
+}
+
+// A run superseded while it prepares, its delivery abandoned and resent, sends nothing and
+// leaves no mark on the resent run.
+func TestASupersededRunMarksNothing(t *testing.T) {
+	t.Parallel()
+	var c *Client
+	var once sync.Once
+	var e Endpoint
+	var id MessageID
+	c, _ = newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ Wanted) (bool, error) {
+		var err error
+		once.Do(func() {
+			if err = c.Abandon(ctx, RunID(deliveryOf(t, c, id).RunID)); err == nil {
+				err = c.Resend(ctx, "t", e.ID, id)
+			}
+		})
+		return true, err
+	}}})
+	e, _ = createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id = publish(t, c, "t", "a", nil)
+	old := RunID(deliveryOf(t, c, id).RunID)
+	if p, err := c.Prepare(t.Context(), old); err != nil || p.Kind != Settled {
+		t.Fatalf("the superseded run: %+v, %v; want nothing to send", p, err)
+	}
+	if p, err := c.Prepare(t.Context(), RunID(deliveryOf(t, c, id).RunID)); err != nil || p.Kind != Post {
+		t.Errorf("the resent run: %+v, %v; want a request", p, err)
+	}
+}
+
+// A recorded attempt starts the count of unrecorded sends afresh: one dropped after it is
+// sent again after FaultWait.
+func TestARecordedAttemptResetsUnrecordedSends(t *testing.T) {
+	t.Parallel()
+	c, clock := newDeliveryClient(t, Config{})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	createAt(t, c, "t", r.URL, AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	run := RunID(deliveryOf(t, c, id).RunID)
+	drop := func() {
+		t.Helper()
+		for {
+			p, err := c.Prepare(t.Context(), run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Kind == Post {
+				return
+			}
+			clock.Advance(max(p.Next.After, time.Second))
+		}
+	}
+	for range 3 {
+		drop()
+	}
+	clock.Advance(maxUnrecordedWait)
+	if v, err := attemptOnce(t.Context(), c, run); err != nil || v.Kind != Retry {
+		t.Fatalf("the recorded attempt: %+v, %v; want a retry", v, err)
+	}
+	clock.Advance(time.Hour)
+	drop()
+	if p, err := c.Prepare(t.Context(), run); err != nil || p.Next.Kind != Wait || p.Next.After != FaultWait {
+		t.Errorf("after one dropped send since a recorded attempt: %+v, %v; want to wait %v", p, err, FaultWait)
+	}
+}
+
+func TestQuietForAllowsForFaultLimit(t *testing.T) {
+	t.Parallel()
+	r := webhooks.Retry{Schedule: []time.Duration{time.Hour}}
+	if got, want := quietFor(r, 24*time.Hour), 2*time.Hour+time.Hour+24*time.Hour; got != want {
+		t.Errorf("quietFor = %v, want %v", got, want)
+	}
+	if got, want := quietFor(r, -1), 3*time.Hour; got != want {
+		t.Errorf("quietFor never abandoning = %v, want %v", got, want)
+	}
+}

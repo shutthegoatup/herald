@@ -81,8 +81,9 @@ func (c *Client) Publish(ctx context.Context, tenant Tenant, eventType EventType
 }
 
 const (
-	// recordTimeout bounds recording an attempt that was made. It doesn't end with the
-	// run's context: a record lost to shutdown would post the message again.
+	// recordTimeout bounds recording an attempt that was made, and what a fault writes. It
+	// doesn't end with the run's context: a record lost to shutdown would post the message
+	// again, and a fault at the run's deadline would never count.
 	recordTimeout = 15 * time.Second
 	recordTries   = 3
 )
@@ -211,7 +212,8 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	// abandoned.
 	since := cmp.Or(d.FaultingSince, d.PostedAt)
 	pastLimit := since != nil && c.faultLimit >= 0 && d.Now.Sub(*since) > c.faultLimit
-	// A fault may be the run's deadline, so what it writes outlives the run, as Record does.
+	// A fault may be the run's deadline, so what it writes outlives the run. A run stopped,
+	// cancelled without a deadline, is no fault, and writes nothing.
 	abandon := func(cause error) (Prepared, error) {
 		ctx, cancel := outlive(ctx)
 		defer cancel()
@@ -228,6 +230,9 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return settled(next)
 	}
 	fault := func(cause error) (Prepared, error) {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return Prepared{}, cause
+		}
 		if pastLimit {
 			return abandon(cause)
 		}
