@@ -46,6 +46,12 @@
   or what `Via` returns.
 - `herald`: `Hooks.StillWanted` is asked before each attempt whether the message is still
   wanted; one that isn't fails its delivery as `unwanted`, unposted and uncounted.
+- `herald`: `ListDeliveries` lists an endpoint's deliveries newest first, of one status or
+  any, each with its latest attempt; `GetDelivery` returns one; `ListAttempts` lists a
+  delivery's attempts newest first. Each attempt keeps the start of the endpoint's answer,
+  1 KiB with the default Sender.
+- `webhooks`: `Options.KeepBody` keeps the start of an answer's body in `Result.Body`,
+  which crosses in its JSON form too.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,
   once per secret for rotation; `Sender` posts only to public addresses, follows no redirect,

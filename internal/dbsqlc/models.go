@@ -198,6 +198,7 @@ type Attempt struct {
 	Outcome    AttemptOutcome
 	HttpStatus int32
 	Error      string
+	Body       []byte
 }
 
 type Delivery struct {

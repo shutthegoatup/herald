@@ -1,6 +1,7 @@
 package webhooks_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -243,5 +244,42 @@ func TestOutcomeString(t *testing.T) {
 		if o.String() != want {
 			t.Errorf("%d: %q", int(o), o.String())
 		}
+	}
+}
+
+func TestSendKeepsTheStartOfTheAnswer(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "accepted, thanks")
+	}))
+	t.Cleanup(srv.Close)
+	for _, tt := range []struct {
+		keep int
+		want string
+	}{{0, ""}, {-1, ""}, {8, "accepted"}, {1 << 20, "accepted, thanks"}} {
+		s := webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true, KeepBody: tt.keep})
+		res := s.Post(t.Context(), srv.URL, http.Header{}, []byte("{}"))
+		if res.Outcome != webhooks.Delivered || string(res.Body) != tt.want || (tt.want == "" && res.Body != nil) {
+			t.Errorf("keeping %d: %+v, body %q", tt.keep, res, res.Body)
+		}
+	}
+}
+
+// An answer longer than MaxKeepBody keeps that much, however much KeepBody asks for.
+func TestSendKeepsNoMoreThanMaxKeepBody(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chunk := bytes.Repeat([]byte("x"), 4<<10)
+		for range 64 { // 256 KiB
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	s := webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true, KeepBody: 1 << 30})
+	res := s.Post(t.Context(), srv.URL, http.Header{}, []byte("{}"))
+	if res.Outcome != webhooks.Delivered || len(res.Body) != webhooks.MaxKeepBody {
+		t.Errorf("kept %d bytes: %+v", len(res.Body), res.Outcome)
 	}
 }

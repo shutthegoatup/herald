@@ -91,8 +91,8 @@ type Config struct {
 	// slog.Default().
 	Logger *slog.Logger
 
-	// Sender decides which URLs an endpoint may have. Default webhooks.NewSender with the
-	// zero Options: https and public addresses only.
+	// Sender decides which URLs an endpoint may have. Default webhooks.NewSender with
+	// https and public addresses only, keeping the first KiB of each answer.
 	Sender *webhooks.Sender
 
 	Hooks Hooks
@@ -133,6 +133,10 @@ type Client struct {
 	key     *ticketKey
 }
 
+// defaultKeepBody is how much of each answer the default Sender keeps, for an attempt's
+// Body.
+const defaultKeepBody = 1 << 10
+
 var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
 // New returns a Client that runs its statements on db, usually a *pgxpool.Pool.
@@ -168,7 +172,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("herald: schema %q is not a lower-case SQL identifier", cfg.Schema)
 	}
 	if cfg.Sender == nil {
-		cfg.Sender = webhooks.NewSender(webhooks.Options{})
+		cfg.Sender = webhooks.NewSender(webhooks.Options{KeepBody: defaultKeepBody})
 	}
 	switch {
 	case cfg.RotationOverlap == 0:
