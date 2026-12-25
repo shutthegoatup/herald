@@ -123,6 +123,16 @@ func (q *testQueue) GiveUp(t testing.TB, r herald.RunID) {
 	}
 }
 
+// Lose leaves the run running on a lease that has just run out.
+func (q *testQueue) Lose(t testing.TB, r herald.RunID) {
+	t.Helper()
+	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.drover.Schema()+`.job
+		SET state = 'running', attempt = attempt + 1, attempted_at = $1, lease_expires_at = $1
+		WHERE queue = $2 AND data->>'run' = $3`, q.now(), q.name, r.String()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newQueue(t *testing.T, cfg herald.Config) (*testQueue, *herald.Client) {
 	t.Helper()
 	clock := heraldtest.NewClock()

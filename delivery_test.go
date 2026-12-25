@@ -489,3 +489,22 @@ func prepared(t testing.TB, c *Client, run uuid.UUID) Request {
 	}
 	return p.Request
 }
+
+func TestDetachKeepsTheDeadlineNotTheCancellation(t *testing.T) {
+	t.Parallel()
+	parent, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, stop := detach(parent, time.Hour)
+	defer stop()
+	cancel()
+	if ctx.Err() != nil {
+		t.Errorf("cancelled with its parent: %v", ctx.Err())
+	}
+	if got, _ := ctx.Deadline(); got.After(time.Now().Add(time.Second)) {
+		t.Errorf("deadline %v: want the parent's, within a second", got)
+	}
+	ctx, stop = detach(context.Background(), time.Minute)
+	defer stop()
+	if got, ok := ctx.Deadline(); !ok || got.After(time.Now().Add(time.Minute)) {
+		t.Errorf("deadline %v, %v: want at most a minute", got, ok)
+	}
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `heraldriver`: `Config.RescueAfter` is what to set River's `RescueStuckJobsAfter` to. River
+  rescues a run whose worker died after an hour by default, leaving its delivery that long.
+- The conformance suite proves both queues against a worker that dies mid-attempt, rescued
+  by the queue itself, and the database going away after an endpoint answers: the message
+  is posted again with the same `webhook-id`, and neither counts against the endpoint.
+
 ## v0.1.0 (2026-12-25)
 
 - `herald`: endpoints on Postgres. `New` and `Migrate` (or `Migrations`, for hosts with their

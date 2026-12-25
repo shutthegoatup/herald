@@ -27,14 +27,17 @@ func Example() {
 	// The application owns River, migrated with rivermigrate: herald borrows its client
 	// and its workers.
 	workers := river.NewWorkers()
+	cfg := heraldriver.Config{}
 	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
 		Queues:  map[string]river.QueueConfig{"herald": {MaxWorkers: 10}},
 		Workers: workers,
+		// Without it, a worker that dies mid-attempt leaves its delivery for an hour.
+		RescueStuckJobsAfter: cfg.RescueAfter(),
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
-	queue := heraldriver.New(rc, heraldriver.Config{})
+	queue := heraldriver.New(rc, cfg)
 	c, err := herald.New(pool, herald.Config{Sealer: keyRing{}, Queue: queue})
 	if err != nil {
 		log.Fatal(err)

@@ -45,6 +45,8 @@ func Run(t *testing.T, h Harness) {
 		{"RecoverFailedRunsTheFailedAgain", recoverFailedRunsTheFailedAgain},
 		{"ReplayMissingDeliversWhatWasMissed", replayMissingDeliversWhatWasMissed},
 		{"UnwantedMessagesAreNotSent", unwantedMessagesAreNotSent},
+		{"AWorkerLostMidAttemptIsRunAgain", aWorkerLostMidAttemptIsRunAgain},
+		{"ARecordLostWithTheDatabaseIsMadeAgain", aRecordLostWithTheDatabaseIsMadeAgain},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -590,5 +592,86 @@ func unwantedMessagesAreNotSent(t *testing.T, h Harness) {
 	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
 	if d := s.delivery(id); d.Failure == nil || *d.Failure != "unwanted" || r.count() != 0 || asked.Load() == 0 {
 		t.Errorf("%+v, %d requests, asked %d times: want it failed unwanted, unsent", d, r.count(), asked.Load())
+	}
+}
+
+// delivered waits for the message's delivery, moving the clock on to each wait.
+func (s *suite) delivered(id herald.MessageID) {
+	s.t.Helper()
+	Eventually(s.t, "the delivery", func() bool {
+		if s.delivery(id).Status == "delivered" {
+			return true
+		}
+		if run := s.run(id); run.State == Waiting {
+			s.clock.Advance(run.At.Sub(s.clock.Now()))
+		}
+		return false
+	})
+}
+
+// sameMessage says the receiver's requests all carry one webhook-id, as retries of one
+// message must, so the endpoint can tell them apart from new messages.
+func sameMessage(t *testing.T, r *receiver, n int) {
+	t.Helper()
+	if r.count() != n {
+		t.Fatalf("%d requests, want %d", r.count(), n)
+	}
+	first := r.request(0).header.Get("webhook-id")
+	for i := range n {
+		if got := r.request(i).header.Get("webhook-id"); got == "" || got != first {
+			t.Errorf("request %d's webhook-id is %q, the first's %q", i, got, first)
+		}
+	}
+}
+
+// A worker that posts and dies before recording leaves its run to the queue's rescue: the
+// message is posted again, and the lost attempt counts against no one.
+func aWorkerLostMidAttemptIsRunAgain(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	r := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	id := s.publish("a", nil)
+	run := herald.RunID(s.delivery(id).RunID)
+	// The worker's half, until it died.
+	p, err := s.c.Prepare(t.Context(), run)
+	if err != nil || p.Kind != herald.Post {
+		t.Fatalf("Prepare = %+v, %v", p, err)
+	}
+	if res := p.Request.Post(t.Context(), localSender); res.Outcome != webhooks.Delivered {
+		t.Fatalf("the lost worker's post: %+v", res)
+	}
+	s.q.Lose(t, run)
+	s.work()
+	s.delivered(id)
+	sameMessage(t, r, 2)
+	if d := s.delivery(id); d.Attempts != 1 || !s.endpoint(e.ID).FailingSince.IsZero() {
+		t.Errorf("%+v, endpoint %+v: want the one attempt recorded, nothing failing", d, s.endpoint(e.ID))
+	}
+	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+}
+
+// The database going away after the endpoint answers loses the record: the attempt is
+// made again once it is back, as herald's fault, not the endpoint's.
+func aRecordLostWithTheDatabaseIsMadeAgain(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	schema := s.c.Schema()
+	// Every try at recording the first attempt fails, as with the database unreachable.
+	s.exec(`CREATE SEQUENCE ` + schema + `.lost_records`)
+	s.exec(`CREATE FUNCTION ` + schema + `.lose_records() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('` + schema + `.lost_records') <= 3 THEN
+				RAISE EXCEPTION 'the database went away';
+			END IF;
+			RETURN NEW;
+		END $$`)
+	s.exec(`CREATE TRIGGER lose_records BEFORE INSERT ON ` + schema + `.attempt FOR EACH ROW EXECUTE FUNCTION ` + schema + `.lose_records()`)
+	r := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	s.delivered(id)
+	sameMessage(t, r, 2)
+	if d := s.delivery(id); d.Attempts != 1 || !s.endpoint(e.ID).FailingSince.IsZero() {
+		t.Errorf("%+v, endpoint %+v: want the one attempt recorded, nothing failing", d, s.endpoint(e.ID))
 	}
 }
