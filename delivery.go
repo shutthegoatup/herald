@@ -110,7 +110,7 @@ func runIDs(ids []uuid.UUID) []RunID {
 // Attempt makes the run's attempt at its delivery, if it is due and still wanted, records
 // it, and says what the queue does next. An error is herald's own: see FaultWait.
 func (c *Client) Attempt(ctx context.Context, run RunID) (Next, error) {
-	return c.deliver(ctx, uuid.UUID(run))
+	return c.deliver(ctx, run)
 }
 
 // Abandon fails the runs' deliveries as abandoned, those still queued on those runs: their
@@ -128,7 +128,8 @@ func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 	return c.queries.AbandonDeliveries(ctx, c.conn(), dbsqlc.AbandonDeliveriesParams{RunIds: ids, Now: c.clock()})
 }
 
-// MaxAttempts is the most attempts herald makes at a delivery: the first and its retries.
+// MaxAttempts is the most attempts one run of a delivery makes: the first and its retries.
+// A delivery sent again starts a new run.
 func (c *Client) MaxAttempts() int {
 	if c.retry.Schedule == nil {
 		return len(webhooks.SpecSchedule()) + 1
@@ -138,8 +139,8 @@ func (c *Client) MaxAttempts() int {
 
 // deliver makes the run's attempt at its delivery and says what the run does next, or
 // returns an error if herald couldn't tell.
-func (c *Client) deliver(ctx context.Context, run uuid.UUID) (Next, error) {
-	d, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: run, Now: c.clock()})
+func (c *Client) deliver(ctx context.Context, run RunID) (Next, error) {
+	d, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: uuid.UUID(run), Now: c.clock()})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Next{Kind: Done}, nil // sent again since, or deleted with its endpoint or message
 	}
@@ -202,10 +203,10 @@ func (c *Client) recordAttempt(ctx context.Context, a attempt, seen int32) (Next
 // with seen attempts, with its endpoint's state now. If it isn't, another run got there first, and
 // this one runs again to see what that left: ending it here could strand a delivery the
 // other run left queued.
-func (c *Client) record(ctx context.Context, id, run uuid.UUID, seen int32, fn func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error)) (Next, error) {
+func (c *Client) record(ctx context.Context, id uuid.UUID, run RunID, seen int32, fn func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error)) (Next, error) {
 	v := Next{Kind: Wait}
 	err := c.inTx(ctx, func(tx pgx.Tx) error {
-		locked, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: id, RunID: run, Attempts: seen, Now: c.clock()})
+		locked, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: id, RunID: uuid.UUID(run), Attempts: seen, Now: c.clock()})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -227,7 +228,8 @@ func (c *Client) record(ctx context.Context, id, run uuid.UUID, seen int32, fn f
 
 // attempt is one POST of a delivery, made and waiting to be recorded.
 type attempt struct {
-	delivery, run, endpoint uuid.UUID
+	delivery, endpoint uuid.UUID
+	run                RunID
 	// endpointSeen is the endpoint's revision when the attempt read it.
 	endpointSeen int64
 	n            int32

@@ -126,7 +126,7 @@ func TestMigrationsUpgradeAFilledSchema(t *testing.T) {
 	if err := p.QueryRow(ctx, "SELECT run_id::text FROM "+s+".delivery").Scan(&run); err != nil || run != "019b0000-0000-7000-8000-000000000002" {
 		t.Errorf("a delivery from before has run %q, %v; want its own id", run, err)
 	}
-	if err := c.Resend(ctx, "t", DeliveryID(uuid.MustParse("019b0000-0000-7000-8000-000000000002"))); err != nil {
+	if err := c.Resend(ctx, "t", EndpointID(uuid.MustParse("019b0000-0000-7000-8000-000000000001")), "msg_1"); err != nil {
 		t.Errorf("Resend of a delivery from before: %v", err)
 	}
 }

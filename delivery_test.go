@@ -280,7 +280,7 @@ func TestRerunAfterALostLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := webhooks.Result{Outcome: webhooks.Failed, Status: 500, Err: &webhooks.StatusError{Status: 500}}
-	a := attempt{delivery: d.ID, run: d.RunID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: row.Attempts + 1, started: row.Now, res: res}
+	a := attempt{delivery: d.ID, run: RunID(d.RunID), endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: row.Attempts + 1, started: row.Now, res: res}
 	won, err := c.recordAttempt(ctx, a, row.Attempts)
 	if err != nil || won.Kind != Retry {
 		t.Fatalf("the first record = %+v, %v", won, err)
@@ -331,7 +331,7 @@ func TestRecordOutlivesTheHandler(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // shutdown, just after the endpoint answered
-	a := attempt{delivery: d.ID, run: d.RunID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: 1, started: row.Now,
+	a := attempt{delivery: d.ID, run: RunID(d.RunID), endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: 1, started: row.Now,
 		res: webhooks.Result{Outcome: webhooks.Delivered, Status: 200}}
 	if v, err := c.recordAttempt(ctx, a, 0); err != nil || v.Kind != Done || v.Err != nil {
 		t.Fatalf("recordAttempt = %+v, %v", v, err)

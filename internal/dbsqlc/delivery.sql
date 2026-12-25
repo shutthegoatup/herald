@@ -115,27 +115,34 @@ WHERE d.run_id = ANY(@run_ids::uuid[]) AND d.status = 'queued';
 -- Sending a delivery again: lock order delivery, then endpoint, as a record takes them.
 
 -- name: LockDeliveryOfTenant :one
-SELECT d.status, d.endpoint_id, m.test
+SELECT d.id, d.status, m.test
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
-WHERE d.id = @id AND m.tenant = @tenant
+WHERE d.message_id = @message_id AND d.endpoint_id = @endpoint_id AND m.tenant = @tenant
 FOR UPDATE OF d;
 
 -- name: LockFailedDeliveries :many
--- Up to max of the endpoint's failed deliveries since the time given, oldest first,
--- test messages aside.
-SELECT d.id
+-- Up to max of the endpoint's failed deliveries of messages published since the time
+-- given, after the message given, in message order; test messages aside.
+SELECT d.id, d.message_id
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
-WHERE d.endpoint_id = @endpoint_id AND d.status = 'failed' AND d.created_at >= @since AND NOT m.test
+WHERE d.endpoint_id = @endpoint_id AND d.status = 'failed' AND d.message_id > @after
+    AND m.created_at >= @since AND NOT m.test
     AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = @endpoint_id AND e.tenant = @tenant)
-ORDER BY d.id
+ORDER BY d.message_id
 LIMIT @max
 FOR UPDATE OF d;
 
 -- name: EndpointStateShared :one
--- The endpoint's state, held from deletion for the rest of the transaction.
-SELECT state FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant FOR KEY SHARE;
+-- The endpoint's state, held from deletion for the rest of the transaction, and the time.
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+SELECT e.state, c.now::timestamptz AS now
+FROM /* TEMPLATE: schema */endpoint AS e, clock AS c
+WHERE e.id = @id AND e.tenant = @tenant
+FOR KEY SHARE OF e;
 
 -- name: RequeueDeliveries :exec
 -- Starts a new run of each delivery: due now, with a fresh schedule.
@@ -150,18 +157,18 @@ FROM (SELECT unnest(@ids::uuid[]) AS id, unnest(@run_ids::uuid[]) AS run_id) AS 
 WHERE d.id = r.id;
 
 -- name: MissingMessages :many
--- Up to max of the tenant's messages since the time given, oldest first, of a type the
--- endpoint subscribes to, that it has no delivery of; test messages aside. Each is held
--- from deletion until the deliveries are in.
-SELECT m.id, m.created_at
+-- Up to max of the tenant's messages published since the time given, after the message
+-- given, in order, of a type the endpoint subscribes to, that it has no delivery of; test
+-- messages aside. Each is held from deletion until the deliveries are in.
+SELECT m.id
 FROM /* TEMPLATE: schema */message AS m
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = @endpoint_id AND e.tenant = m.tenant
-WHERE m.tenant = @tenant AND m.created_at >= @since AND NOT m.test
+WHERE m.tenant = @tenant AND m.id > @after AND m.created_at >= @since AND NOT m.test
     AND e.event_types && ARRAY[m.event_type, '*']
     AND NOT EXISTS (
         SELECT FROM /* TEMPLATE: schema */delivery AS d WHERE d.message_id = m.id AND d.endpoint_id = e.id
     )
-ORDER BY m.created_at, m.id
+ORDER BY m.id
 LIMIT @max
 FOR KEY SHARE OF m;
 

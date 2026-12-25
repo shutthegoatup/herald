@@ -234,20 +234,32 @@ func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFail
 }
 
 const endpointStateShared = `-- name: EndpointStateShared :one
-SELECT state FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2 FOR KEY SHARE
+WITH clock AS (
+    SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
+)
+SELECT e.state, c.now::timestamptz AS now
+FROM /* TEMPLATE: schema */endpoint AS e, clock AS c
+WHERE e.id = $1 AND e.tenant = $2
+FOR KEY SHARE OF e
 `
 
 type EndpointStateSharedParams struct {
 	ID     uuid.UUID
 	Tenant string
+	Now    *time.Time
 }
 
-// The endpoint's state, held from deletion for the rest of the transaction.
-func (q *Queries) EndpointStateShared(ctx context.Context, db DBTX, arg EndpointStateSharedParams) (EndpointState, error) {
-	row := db.QueryRow(ctx, endpointStateShared, arg.ID, arg.Tenant)
-	var state EndpointState
-	err := row.Scan(&state)
-	return state, err
+type EndpointStateSharedRow struct {
+	State EndpointState
+	Now   time.Time
+}
+
+// The endpoint's state, held from deletion for the rest of the transaction, and the time.
+func (q *Queries) EndpointStateShared(ctx context.Context, db DBTX, arg EndpointStateSharedParams) (EndpointStateSharedRow, error) {
+	row := db.QueryRow(ctx, endpointStateShared, arg.ID, arg.Tenant, arg.Now)
+	var i EndpointStateSharedRow
+	err := row.Scan(&i.State, &i.Now)
+	return i, err
 }
 
 const endpointSucceeded = `-- name: EndpointSucceeded :exec
@@ -400,29 +412,30 @@ func (q *Queries) InsertMissingDeliveries(ctx context.Context, db DBTX, arg Inse
 
 const lockDeliveryOfTenant = `-- name: LockDeliveryOfTenant :one
 
-SELECT d.status, d.endpoint_id, m.test
+SELECT d.id, d.status, m.test
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
-WHERE d.id = $1 AND m.tenant = $2
+WHERE d.message_id = $1 AND d.endpoint_id = $2 AND m.tenant = $3
 FOR UPDATE OF d
 `
 
 type LockDeliveryOfTenantParams struct {
-	ID     uuid.UUID
-	Tenant string
+	MessageID  string
+	EndpointID uuid.UUID
+	Tenant     string
 }
 
 type LockDeliveryOfTenantRow struct {
-	Status     DeliveryStatus
-	EndpointID uuid.UUID
-	Test       bool
+	ID     uuid.UUID
+	Status DeliveryStatus
+	Test   bool
 }
 
 // Sending a delivery again: lock order delivery, then endpoint, as a record takes them.
 func (q *Queries) LockDeliveryOfTenant(ctx context.Context, db DBTX, arg LockDeliveryOfTenantParams) (LockDeliveryOfTenantRow, error) {
-	row := db.QueryRow(ctx, lockDeliveryOfTenant, arg.ID, arg.Tenant)
+	row := db.QueryRow(ctx, lockDeliveryOfTenant, arg.MessageID, arg.EndpointID, arg.Tenant)
 	var i LockDeliveryOfTenantRow
-	err := row.Scan(&i.Status, &i.EndpointID, &i.Test)
+	err := row.Scan(&i.ID, &i.Status, &i.Test)
 	return i, err
 }
 
@@ -440,28 +453,36 @@ func (q *Queries) LockEndpointState(ctx context.Context, db DBTX, id uuid.UUID) 
 }
 
 const lockFailedDeliveries = `-- name: LockFailedDeliveries :many
-SELECT d.id
+SELECT d.id, d.message_id
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
-WHERE d.endpoint_id = $1 AND d.status = 'failed' AND d.created_at >= $2 AND NOT m.test
-    AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $3)
-ORDER BY d.id
-LIMIT $4
+WHERE d.endpoint_id = $1 AND d.status = 'failed' AND d.message_id > $2
+    AND m.created_at >= $3 AND NOT m.test
+    AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $4)
+ORDER BY d.message_id
+LIMIT $5
 FOR UPDATE OF d
 `
 
 type LockFailedDeliveriesParams struct {
 	EndpointID uuid.UUID
+	After      string
 	Since      time.Time
 	Tenant     string
 	Max        int32
 }
 
-// Up to max of the endpoint's failed deliveries since the time given, oldest first,
-// test messages aside.
-func (q *Queries) LockFailedDeliveries(ctx context.Context, db DBTX, arg LockFailedDeliveriesParams) ([]uuid.UUID, error) {
+type LockFailedDeliveriesRow struct {
+	ID        uuid.UUID
+	MessageID string
+}
+
+// Up to max of the endpoint's failed deliveries of messages published since the time
+// given, after the message given, in message order; test messages aside.
+func (q *Queries) LockFailedDeliveries(ctx context.Context, db DBTX, arg LockFailedDeliveriesParams) ([]LockFailedDeliveriesRow, error) {
 	rows, err := db.Query(ctx, lockFailedDeliveries,
 		arg.EndpointID,
+		arg.After,
 		arg.Since,
 		arg.Tenant,
 		arg.Max,
@@ -470,13 +491,13 @@ func (q *Queries) LockFailedDeliveries(ctx context.Context, db DBTX, arg LockFai
 		return nil, err
 	}
 	defer rows.Close()
-	var items []uuid.UUID
+	var items []LockFailedDeliveriesRow
 	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
+		var i LockFailedDeliveriesRow
+		if err := rows.Scan(&i.ID, &i.MessageID); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -522,38 +543,35 @@ func (q *Queries) LockQueuedDelivery(ctx context.Context, db DBTX, arg LockQueue
 }
 
 const missingMessages = `-- name: MissingMessages :many
-SELECT m.id, m.created_at
+SELECT m.id
 FROM /* TEMPLATE: schema */message AS m
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = $1 AND e.tenant = m.tenant
-WHERE m.tenant = $2 AND m.created_at >= $3 AND NOT m.test
+WHERE m.tenant = $2 AND m.id > $3 AND m.created_at >= $4 AND NOT m.test
     AND e.event_types && ARRAY[m.event_type, '*']
     AND NOT EXISTS (
         SELECT FROM /* TEMPLATE: schema */delivery AS d WHERE d.message_id = m.id AND d.endpoint_id = e.id
     )
-ORDER BY m.created_at, m.id
-LIMIT $4
+ORDER BY m.id
+LIMIT $5
 FOR KEY SHARE OF m
 `
 
 type MissingMessagesParams struct {
 	EndpointID uuid.UUID
 	Tenant     string
+	After      string
 	Since      time.Time
 	Max        int32
 }
 
-type MissingMessagesRow struct {
-	ID        string
-	CreatedAt time.Time
-}
-
-// Up to max of the tenant's messages since the time given, oldest first, of a type the
-// endpoint subscribes to, that it has no delivery of; test messages aside. Each is held
-// from deletion until the deliveries are in.
-func (q *Queries) MissingMessages(ctx context.Context, db DBTX, arg MissingMessagesParams) ([]MissingMessagesRow, error) {
+// Up to max of the tenant's messages published since the time given, after the message
+// given, in order, of a type the endpoint subscribes to, that it has no delivery of; test
+// messages aside. Each is held from deletion until the deliveries are in.
+func (q *Queries) MissingMessages(ctx context.Context, db DBTX, arg MissingMessagesParams) ([]string, error) {
 	rows, err := db.Query(ctx, missingMessages,
 		arg.EndpointID,
 		arg.Tenant,
+		arg.After,
 		arg.Since,
 		arg.Max,
 	)
@@ -561,13 +579,13 @@ func (q *Queries) MissingMessages(ctx context.Context, db DBTX, arg MissingMessa
 		return nil, err
 	}
 	defer rows.Close()
-	var items []MissingMessagesRow
+	var items []string
 	for rows.Next() {
-		var i MissingMessagesRow
-		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		items = append(items, i)
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

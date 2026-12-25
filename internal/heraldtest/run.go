@@ -485,14 +485,14 @@ func resendRunsAgain(t *testing.T, h Harness) {
 		}
 		return http.StatusOK, ""
 	})
-	s.create(r.URL, herald.AllEvents)
+	e, _ := s.create(r.URL, herald.AllEvents)
 	s.work()
 	id := s.publish("a", nil)
 	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
 	first := s.delivery(id)
 	Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
 	failing.Store(false)
-	if err := s.c.Resend(t.Context(), "t", herald.DeliveryID(first.ID)); err != nil {
+	if err := s.c.Resend(t.Context(), "t", e.ID, id); err != nil {
 		t.Fatal(err)
 	}
 	Eventually(t, "the delivery again", func() bool { return s.delivery(id).Status == "delivered" })

@@ -9,6 +9,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/shutthegoatup/herald/internal/dbsqlc"
 	"github.com/shutthegoatup/herald/webhooks"
 )
 
@@ -34,13 +35,13 @@ func TestResendStartsANewRun(t *testing.T) {
 	ctx := t.Context()
 	c, _ := newDeliveryClient(t, Config{Retry: &webhooks.Retry{Schedule: []time.Duration{time.Minute}}, DisableAfter: -1})
 	r, answer := status(t)
-	createAt(t, c, "t", r.URL, AllEvents)
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	first := deliveryOf(t, c, id)
 	if next := attemptRun(t, c, first.RunID); next.Kind != Retry {
 		t.Fatalf("first attempt: %+v", next)
 	}
-	if err := c.Resend(ctx, "t", DeliveryID(first.ID)); !errors.Is(err, ErrDeliveryQueued) {
+	if err := c.Resend(ctx, "t", e.ID, id); !errors.Is(err, ErrDeliveryQueued) {
 		t.Errorf("Resend of a queued delivery: %v, want ErrDeliveryQueued", err)
 	}
 	c.now = func() time.Time { return first.NextAttemptAt.Add(time.Minute) }
@@ -49,7 +50,7 @@ func TestResendStartsANewRun(t *testing.T) {
 	}
 
 	answer.Store(http.StatusServiceUnavailable)
-	if err := c.Resend(ctx, "t", DeliveryID(first.ID)); err != nil {
+	if err := c.Resend(ctx, "t", e.ID, id); err != nil {
 		t.Fatal(err)
 	}
 	again := deliveryOf(t, c, id)
@@ -86,7 +87,7 @@ func TestResendStartsANewRun(t *testing.T) {
 		t.Fatalf("delivered: %+v", next)
 	}
 	// A delivered one can be sent again too.
-	if err := c.Resend(ctx, "t", DeliveryID(first.ID)); err != nil {
+	if err := c.Resend(ctx, "t", e.ID, id); err != nil {
 		t.Errorf("Resend of a delivered one: %v", err)
 	}
 }
@@ -96,20 +97,23 @@ func TestResendRefuses(t *testing.T) {
 	ctx := t.Context()
 	c, _ := newDeliveryClient(t, Config{})
 	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
-	d := deliveryOf(t, c, publish(t, c, "t", "a", nil))
+	id := publish(t, c, "t", "a", nil)
 	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".delivery SET status = 'failed', failure = 'exhausted'"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Resend(ctx, "someone else", DeliveryID(d.ID)); !errors.Is(err, ErrNotFound) {
+	if err := c.Resend(ctx, "someone else", e.ID, id); !errors.Is(err, ErrNotFound) {
 		t.Errorf("another tenant's: %v", err)
 	}
-	if err := c.Resend(ctx, "t", DeliveryID(uuid.NewV7())); !errors.Is(err, ErrNotFound) {
-		t.Errorf("an unknown one: %v", err)
+	if err := c.Resend(ctx, "t", EndpointID(uuid.NewV7()), id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another endpoint: %v", err)
+	}
+	if err := c.Resend(ctx, "t", e.ID, "msg_unknown"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("an unknown message: %v", err)
 	}
 	if _, err := c.DisableEndpoint(ctx, "t", e.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Resend(ctx, "t", DeliveryID(d.ID)); !errors.Is(err, ErrEndpointNotEnabled) {
+	if err := c.Resend(ctx, "t", e.ID, id); !errors.Is(err, ErrEndpointNotEnabled) {
 		t.Errorf("to a disabled endpoint: %v", err)
 	}
 }
@@ -151,10 +155,10 @@ func TestSendTestIgnoresStateAndCountsNothing(t *testing.T) {
 	if _, err := c.EnableEndpoint(ctx, "t", e.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := c.RecoverFailed(ctx, "t", e.ID, time.Time{}, 0); err != nil || got.Queued != 0 {
+	if got, err := c.RecoverFailed(ctx, "t", e.ID, time.Time{}, "", 0); err != nil || got.Queued != 0 {
 		t.Errorf("RecoverFailed queued tests: %+v, %v", got, err)
 	}
-	if got, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, 0); err != nil || got.Queued != 0 {
+	if got, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, "", 0); err != nil || got.Queued != 0 {
 		t.Errorf("ReplayMissing queued tests: %+v, %v", got, err)
 	}
 	if _, err := c.SendTest(ctx, "someone else", e.ID, "a", nil); !errors.Is(err, ErrNotFound) {
@@ -181,10 +185,13 @@ func TestRecoverFailedInBatches(t *testing.T) {
 	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".delivery SET status = 'delivered', delivered_at = now() WHERE message_id = $1", string(delivered)); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []Recovered{{Queued: 2, More: true}, {Queued: 1}, {}} {
-		if got, err := c.RecoverFailed(ctx, "t", e.ID, since, 2); err != nil || got != want {
+	var after MessageID
+	for _, want := range []Recovered{{Queued: 2, Next: recent[1]}, {Queued: 1}} {
+		got, err := c.RecoverFailed(ctx, "t", e.ID, since, after, 2)
+		if err != nil || got != want {
 			t.Fatalf("RecoverFailed = %+v, %v; want %+v", got, err, want)
 		}
+		after = got.Next
 	}
 	for _, id := range recent {
 		if d := deliveryOf(t, c, id); d.Status != "queued" {
@@ -194,16 +201,16 @@ func TestRecoverFailedInBatches(t *testing.T) {
 	if d := deliveryOf(t, c, old); d.Status != "failed" {
 		t.Errorf("one from before since: %+v", d)
 	}
-	if _, err := c.RecoverFailed(ctx, "someone else", e.ID, since, 0); !errors.Is(err, ErrNotFound) {
+	if _, err := c.RecoverFailed(ctx, "someone else", e.ID, since, "", 0); !errors.Is(err, ErrNotFound) {
 		t.Errorf("another tenant's endpoint: %v", err)
 	}
-	if _, err := c.RecoverFailed(ctx, "t", e.ID, since, maxListLimit+1); !errors.Is(err, ErrInvalidLimit) {
+	if _, err := c.RecoverFailed(ctx, "t", e.ID, since, "", maxListLimit+1); !errors.Is(err, ErrInvalidLimit) {
 		t.Errorf("too big a batch: %v", err)
 	}
 	if _, err := c.DisableEndpoint(ctx, "t", e.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.RecoverFailed(ctx, "t", e.ID, time.Time{}, 0); !errors.Is(err, ErrEndpointNotEnabled) {
+	if _, err := c.RecoverFailed(ctx, "t", e.ID, time.Time{}, "", 0); !errors.Is(err, ErrEndpointNotEnabled) {
 		t.Errorf("a disabled endpoint: %v", err)
 	}
 }
@@ -211,15 +218,18 @@ func TestRecoverFailedInBatches(t *testing.T) {
 func TestReplayMissingSendsWhatWasNeverSent(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	c, _ := newDeliveryClient(t, Config{})
+	c, clock := newDeliveryClient(t, Config{})
 	e, _ := createAt(t, c, "t", "https://example.com/a", "a")
 	sent := publish(t, c, "t", "a", nil)
 	if _, err := c.DisableEndpoint(ctx, "t", e.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, 0); !errors.Is(err, ErrEndpointNotEnabled) {
+	if _, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, "", 0); !errors.Is(err, ErrEndpointNotEnabled) {
 		t.Errorf("a disabled endpoint: %v", err)
 	}
+	early := publish(t, c, "t", "a", nil)
+	clock.Advance(time.Hour)
+	since := clock.Now()
 	missed := []MessageID{publish(t, c, "t", "a", nil), publish(t, c, "t", "a", nil)}
 	createAt(t, c, "t", "https://example.com/b", "b")
 	other := publish(t, c, "t", "b", nil)
@@ -227,10 +237,13 @@ func TestReplayMissingSendsWhatWasNeverSent(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(c.queue.(*fakeQueue).queued())
-	for _, want := range []Recovered{{Queued: 1, More: true}, {Queued: 1}, {}} {
-		if got, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, 1); err != nil || got != want {
+	var after MessageID
+	for _, want := range []Recovered{{Queued: 1, Next: missed[0]}, {Queued: 1}} {
+		got, err := c.ReplayMissing(ctx, "t", e.ID, since, after, 1)
+		if err != nil || got != want {
 			t.Fatalf("ReplayMissing = %+v, %v; want %+v", got, err, want)
 		}
+		after = got.Next
 	}
 	for _, id := range missed {
 		if d := deliveryOf(t, c, id); d.Status != "queued" {
@@ -240,12 +253,90 @@ func TestReplayMissingSendsWhatWasNeverSent(t *testing.T) {
 	if n := len(c.queue.(*fakeQueue).queued()) - before; n != 2 {
 		t.Errorf("%d runs queued, want 2", n)
 	}
+	if len(deliveriesOf(t, c, early)) != 0 {
+		t.Error("replayed a message from before since")
+	}
 	if len(deliveriesOf(t, c, sent)) != 1 || len(deliveriesOf(t, c, other)) != 1 {
 		t.Error("replayed what was sent, or what the endpoint doesn't subscribe to")
 	}
+	if got, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, "", 0); err != nil || got != (Recovered{Queued: 1}) {
+		t.Errorf("replaying from the start = %+v, %v; want only the early one", got, err)
+	}
 }
 
-// A recovery holds the deliveries it queues, so deleting their endpoint waits for it.
+// A test message sent to one endpoint is never replayed to another.
+func TestReplayMissingLeavesTestMessages(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	a, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	b, _ := createAt(t, c, "t", "https://example.com/b", AllEvents)
+	if _, err := c.SendTest(ctx, "t", a.ID, "a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.ReplayMissing(ctx, "t", b.ID, time.Time{}, "", 0); err != nil || got.Queued != 0 {
+		t.Errorf("ReplayMissing = %+v, %v; want nothing", got, err)
+	}
+}
+
+// A run abandoned while it was still posting, its delivery then sent again, can't record
+// its attempt over the new run's.
+func TestAnOldRunCantRecord(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	old := deliveryOf(t, c, id)
+	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: old.RunID, Now: c.clock()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Abandon(ctx, RunID(old.RunID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Resend(ctx, "t", e.ID, id); err != nil {
+		t.Fatal(err)
+	}
+	a := attempt{delivery: old.ID, run: RunID(old.RunID), endpoint: row.EndpointID, endpointSeen: row.EndpointRevision,
+		n: row.Attempts + 1, started: row.Now, res: webhooks.Result{Outcome: webhooks.Delivered, Status: 200}}
+	if next, err := c.recordAttempt(ctx, a, row.Attempts); err != nil || next.Kind != Wait {
+		t.Errorf("the old run's record = %+v, %v; want nothing recorded, and a look again", next, err)
+	}
+	if d := deliveryOf(t, c, id); d.Status != "queued" || d.Attempts != 0 {
+		t.Errorf("delivery = %+v, want the new run's, untouched", d)
+	}
+}
+
+// A test message's 410 leaves an enabled endpoint enabled, and a resent test still sends
+// to a disabled one.
+func TestTestMessagesNeverDisable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	r := newReceiver(t, always(http.StatusGone))
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	id, err := c.SendTest(ctx, "t", e.ID, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attemptRun(t, c, deliveryOf(t, c, id).RunID)
+	if got, _ := c.GetEndpoint(ctx, "t", e.ID); got.State != EndpointEnabled || !got.FailingSince.IsZero() {
+		t.Errorf("a test's 410 changed the endpoint: %+v", got)
+	}
+	if _, err := c.DisableEndpoint(ctx, "t", e.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Resend(ctx, "t", e.ID, id); err != nil {
+		t.Fatalf("Resend of a test to a disabled endpoint: %v", err)
+	}
+	attemptRun(t, c, deliveryOf(t, c, id).RunID)
+	if d := deliveryOf(t, c, id); d.Attempts != 2 || *d.Failure != "gone" || r.count() != 2 {
+		t.Errorf("the resent test: %+v after %d requests", d, r.count())
+	}
+}
+
+// Deleting an endpoint waits for a recovery of its deliveries to commit.
 func TestDeleteEndpointWaitsForARecovery(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -260,7 +351,7 @@ func TestDeleteEndpointWaitsForARecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if got, err := c.With(tx).RecoverFailed(ctx, "t", e.ID, time.Time{}, 0); err != nil || got.Queued != 1 {
+	if got, err := c.With(tx).RecoverFailed(ctx, "t", e.ID, time.Time{}, "", 0); err != nil || got.Queued != 1 {
 		t.Fatalf("RecoverFailed = %+v, %v", got, err)
 	}
 	deleted := make(chan error, 1)

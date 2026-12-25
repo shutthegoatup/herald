@@ -15,9 +15,14 @@ ALTER TABLE /* TEMPLATE: schema */delivery
 
 CREATE UNIQUE INDEX delivery_run ON /* TEMPLATE: schema */delivery (run_id);
 
--- Newest first per endpoint, for recovering failed deliveries.
-CREATE INDEX delivery_endpoint_id ON /* TEMPLATE: schema */delivery (endpoint_id, id);
+-- An endpoint's failed deliveries in message order, for recovering them in batches.
+CREATE INDEX delivery_endpoint_failed ON /* TEMPLATE: schema */delivery (endpoint_id, message_id)
+    WHERE status = 'failed';
 
 -- A test message goes to one endpoint, whatever its state or subscriptions, once: it
 -- never retries, counts against the endpoint, or is recovered or replayed.
 ALTER TABLE /* TEMPLATE: schema */message ADD COLUMN test boolean NOT NULL DEFAULT false;
+
+-- A tenant's messages in id order, which is the order they were published in, for
+-- replaying them in batches.
+CREATE INDEX message_tenant_id ON /* TEMPLATE: schema */message (tenant, id);
