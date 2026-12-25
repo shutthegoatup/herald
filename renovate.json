@@ -4,5 +4,17 @@
     "config:recommended",
     "helpers:pinGitHubActionDigests",
     "customManagers:githubActionsVersions"
+  ],
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "packageRules": [
+    {
+      "description": "herald requires drover's oldest supported release; CI tests the latest",
+      "matchPackageNames": [
+        "github.com/shutthegoatup/drover"
+      ],
+      "enabled": false
+    }
   ]
 }
