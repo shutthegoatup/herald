@@ -262,7 +262,7 @@ func TestTimeoutCountsAndStopDoesnt(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := &attemptWorker{client: c, timeout: time.Minute, logger: heraldtest.Quiet}
-	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: herald.MaxFaults + crashAllowance}, Args: attemptArgs{Run: d}}
+	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: crashAllowance}, Args: attemptArgs{Run: d}}
 
 	stop, stopped := context.WithCancelCause(ctx)
 	cancel = func() { stopped(errors.New("River is stopping")) }
@@ -277,7 +277,8 @@ func TestTimeoutCountsAndStopDoesnt(t *testing.T) {
 	}
 }
 
-// A run that fails its last attempt hands its delivery over at once, without the sweep.
+// A run that times out on its last attempt hands its delivery over at once, without the
+// sweep. herald's own fault, even then, is waited out.
 func TestLastFailedAttemptAbandons(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -311,14 +312,21 @@ func TestLastFailedAttemptAbandons(t *testing.T) {
 		}
 		return s
 	}
-	max := herald.MaxFaults + crashAllowance
+	max := crashAllowance
+	last := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: max, MaxAttempts: max}, Args: attemptArgs{Run: d}}
+	var snoozed *river.JobSnoozeError
+	if err := w.Work(ctx, last); !errors.As(err, &snoozed) || snoozed.Duration != herald.FaultWait || status() != "queued" {
+		t.Errorf("herald's fault on the last attempt: %v, %s; want a FaultWait snooze, still queued", err, status())
+	}
+	timedOut, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
 	for _, tt := range []struct {
 		attempt int
 		want    string
 	}{{max - 1, "queued"}, {max, "failed"}} {
 		j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: tt.attempt, MaxAttempts: max}, Args: attemptArgs{Run: d}}
-		if err := w.Work(ctx, j); err == nil {
-			t.Errorf("attempt %d: no error, want herald's fault returned", tt.attempt)
+		if err := w.Work(timedOut, j); err == nil || errors.As(err, &snoozed) {
+			t.Errorf("attempt %d timed out: %v, want the error, counted", tt.attempt, err)
 		}
 		if got := status(); got != tt.want {
 			t.Errorf("after attempt %d of %d: %s, want %s", tt.attempt, max, got, tt.want)

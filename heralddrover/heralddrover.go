@@ -122,11 +122,6 @@ func (r runner) attempt(ctx context.Context, j *drover.Job[job]) error {
 	if errors.Is(context.Cause(ctx), drover.ErrShutdown) {
 		return drover.Snooze(0)
 	}
-	// drover counts claims less failures: every time a run was given back uncounted.
-	if j.Attempt-j.Failures > herald.MaxFaults {
-		r.logger.ErrorContext(ctx, "herald: an attempt failed in herald, counting against drover", "run", j.Data.Run, "error", err)
-		return err
-	}
 	r.logger.ErrorContext(ctx, "herald: an attempt will be made again", "run", j.Data.Run, "error", err)
 	return drover.Snooze(herald.FaultWait)
 }

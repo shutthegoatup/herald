@@ -109,7 +109,7 @@ func (q *testQueue) Runs(t testing.TB) int {
 	return n
 }
 
-// GiveUp puts the run one failure from its queue's limit, its uncounted waits spent.
+// GiveUp puts the run one failure from its queue's limit.
 func (q *testQueue) GiveUp(t testing.TB, r herald.RunID) {
 	t.Helper()
 	info, err := q.drover.Queue(t.Context(), q.name)
@@ -118,7 +118,7 @@ func (q *testQueue) GiveUp(t testing.TB, r herald.RunID) {
 	}
 	max := info.Config.MaxAttempts
 	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.drover.Schema()+".job SET failures = $1, attempt = $2 WHERE queue = $3 AND data->>'run' = $4",
-		max-1, max+herald.MaxFaults, q.name, r.String()); err != nil {
+		max-1, max, q.name, r.String()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -184,16 +184,17 @@ func faulting(t *testing.T) (runner, *drover.Job[job]) {
 	return runner{client: c, logger: heraldtest.Quiet}, &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
 }
 
-func TestHeraldsFaultsCountOnceTheyRunOn(t *testing.T) {
+// herald's own faults are waited out, counting nothing however long they last: herald
+// abandons a delivery they hold up for its FaultLimit itself.
+func TestHeraldsFaultsNeverCount(t *testing.T) {
 	t.Parallel()
 	r, j := faulting(t)
-	var snoozed *drover.SnoozeError
-	if err := r.attempt(t.Context(), j); !errors.As(err, &snoozed) || snoozed.Delay != herald.FaultWait {
-		t.Errorf("herald's own error at first: %v, want a %v snooze that counts nothing", err, herald.FaultWait)
-	}
-	j.Attempt = herald.MaxFaults + 2
-	if err := r.attempt(t.Context(), j); err == nil || errors.As(err, &snoozed) {
-		t.Errorf("after %d uncounted snoozes: %v, want the error, counted", herald.MaxFaults, err)
+	for _, attempt := range []int{1, 10000} {
+		j.Attempt = attempt
+		var snoozed *drover.SnoozeError
+		if err := r.attempt(t.Context(), j); !errors.As(err, &snoozed) || snoozed.Delay != herald.FaultWait {
+			t.Errorf("herald's own error on claim %d: %v, want a %v snooze that counts nothing", attempt, err, herald.FaultWait)
+		}
 	}
 }
 

@@ -1,8 +1,8 @@
 // Package heraldriver runs herald's attempts on River workers.
 //
-// herald keeps the retry schedule: a retry is a snooze, so River's attempts count only
-// herald's own faults and runs that never reported back, as when a worker dies
-// mid-attempt. River has no dead-letter queue: a run that fails its last attempt hands its
+// herald keeps the retry schedule: a retry is a snooze, and so is herald's own fault, so
+// River's attempts count only runs that timed out or never reported back, as when a
+// worker dies mid-attempt. River has no dead-letter queue: a run that fails its last attempt hands its
 // delivery to herald's Abandon itself, and since River's rescuer discards a stuck job
 // without telling anyone, a periodic sweep hands every attempt River discarded, or that
 // was cancelled, to Abandon too.
@@ -57,8 +57,8 @@ func (c Config) RescueAfter() time.Duration {
 	return c.Timeout + time.Minute
 }
 
-// crashAllowance is how many runs River may count as failed that herald didn't, such as
-// a worker that died mid-attempt, beyond herald's own faults.
+// crashAllowance is how many runs River may count as failed, such as a worker that died
+// mid-attempt or an attempt past Timeout, before it gives up on one.
 const crashAllowance = 10
 
 // Queue runs herald's attempts as River jobs. It is a herald.Queue.
@@ -108,7 +108,7 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 	for i, r := range runs {
 		jobs[i] = river.InsertManyParams{
 			Args:       attemptArgs{Run: r},
-			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: herald.MaxFaults + crashAllowance},
+			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: crashAllowance},
 		}
 	}
 	_, err := q.river.InsertManyFastTx(ctx, tx, jobs)
@@ -174,6 +174,11 @@ func (w *attemptWorker) Work(ctx context.Context, j *river.Job[attemptArgs]) err
 	// timeout, and counts.
 	if ctx.Err() != nil && !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 		return river.JobSnooze(0)
+	}
+	if ctx.Err() == nil {
+		// herald's own fault: waited out, uncounted, for as long as it lasts.
+		w.logger.ErrorContext(ctx, "herald: an attempt will be made again", "run", j.Args.Run, "error", err)
+		return river.JobSnooze(herald.FaultWait)
 	}
 	if j.Attempt < j.MaxAttempts {
 		w.logger.ErrorContext(ctx, "herald: an attempt failed in herald, and will be made again", "run", j.Args.Run, "error", err)

@@ -512,3 +512,19 @@ func TestDetachKeepsTheDeadlineNotTheCancellation(t *testing.T) {
 		t.Errorf("deadline %v, %v: want at most a minute", got, ok)
 	}
 }
+
+// An OnAbandoned that fails rolls the abandoning back, for the queue to try again.
+func TestOnAbandonedFailureKeepsTheDeliveryQueued(t *testing.T) {
+	t.Parallel()
+	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnAbandoned: func(context.Context, pgx.Tx, Abandoned) error {
+		return errors.New("notices unavailable")
+	}}})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	if err := c.Abandon(t.Context(), RunID(deliveryOf(t, c, id).RunID)); err == nil {
+		t.Error("Abandon with a failing OnAbandoned: no error")
+	}
+	if d := deliveryOf(t, c, id); d.Status != "queued" {
+		t.Errorf("delivery %+v, want still queued", d)
+	}
+}

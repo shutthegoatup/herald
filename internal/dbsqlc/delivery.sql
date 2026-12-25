@@ -106,13 +106,14 @@ UPDATE /* TEMPLATE: schema */endpoint SET
 WHERE id = @id AND revision = @seen AND state = 'enabled'
 RETURNING *;
 
--- name: AbandonDeliveries :exec
+-- name: AbandonDeliveries :many
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
-FROM clock AS c
-WHERE d.run_id = ANY(@run_ids::uuid[]) AND d.status = 'queued';
+FROM clock AS c, /* TEMPLATE: schema */message AS m
+WHERE d.run_id = ANY(@run_ids::uuid[]) AND d.status = 'queued' AND m.id = d.message_id
+RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type;
 
 -- Sending a delivery again: lock order delivery, then endpoint, as a record takes them.
 

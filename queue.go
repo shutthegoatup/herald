@@ -13,8 +13,10 @@ import (
 // on drover and [github.com/shutthegoatup/herald/heraldriver] on River.
 //
 // A queue gives each run it was handed to [Client.Attempt], and again whenever the result
-// says. A run the queue gives up on, as on a worker that keeps dying mid-attempt, goes to
-// [Client.Abandon]: otherwise its delivery would stay queued for ever.
+// says. An error is herald's own: the queue runs it again after FaultWait, counting
+// nothing, for as long as it lasts. A run the queue gives up on, as on a worker that keeps
+// dying mid-attempt, goes to [Client.Abandon]: otherwise its delivery would stay queued
+// for ever.
 type Queue interface {
 	// Enqueue queues the runs, in tx: herald's transaction on its database, so the
 	// deliveries and their runs commit together.
@@ -106,14 +108,8 @@ func (k NextKind) String() string {
 	}
 }
 
-// How a queue handles an error from [Client.Attempt]: herald's own, such as its database
-// or Sealer being unavailable, not the endpoint's.
-const (
-	// FaultWait is how long the run waits before it runs again, so an outage costs the
-	// delivery none of its retries.
-	FaultWait = 30 * time.Second
-	// MaxFaults bounds those waits, about an hour of them. After that the queue counts
-	// herald's errors as failures, so a fault that never clears ends in Abandon rather
-	// than a delivery queued for ever.
-	MaxFaults = 120
-)
+// FaultWait is how long a queue waits to run a run again after an error from
+// [Client.Attempt]: herald's own, such as its database or Sealer being unavailable, not
+// the endpoint's. It counts nothing, so an outage costs the delivery none of its retries;
+// herald abandons a delivery its faults hold up for Config.FaultLimit.
+const FaultWait = 30 * time.Second

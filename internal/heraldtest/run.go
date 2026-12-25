@@ -3,8 +3,10 @@ package heraldtest
 import (
 	"context"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +39,8 @@ func Run(t *testing.T, h Harness) {
 		{"ASlowFaultWaitsFaultWaitFromItsEnd", aSlowFaultWaitsFaultWaitFromItsEnd},
 		{"OnDisabledFailureRetriesTheRecord", onDisabledFailureRetriesTheRecord},
 		{"GivingUpAbandonsTheDelivery", givingUpAbandonsTheDelivery},
+		{"FaultsShorterThanFaultLimitDeliverLate", faultsShorterThanFaultLimitDeliverLate},
+		{"FaultsPastFaultLimitAbandon", faultsPastFaultLimitAbandon},
 		{"FailureClockRestartsAfterAQuietSpell", failureClockRestartsAfterAQuietSpell},
 		{"SlowRetriesDontRestartTheFailureClock", slowRetriesDontRestartTheFailureClock},
 		{"OutcomesForAnOldURLDontCount", outcomesForAnOldURLDontCount},
@@ -407,17 +411,100 @@ func onDisabledFailureRetriesTheRecord(t *testing.T, h Harness) {
 	}
 }
 
+// A worker that dies on the run's last allowed attempt has the queue give up on it, and
+// the delivery is abandoned, the application told.
 func givingUpAbandonsTheDelivery(t *testing.T, h Harness) {
-	s := newSuite(t, h, herald.Config{Sealer: Sealer{FailOpen: errors.New("key ring unavailable")}})
-	s.create("https://example.com/a", herald.AllEvents)
+	var told abandonedLog
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnAbandoned: told.hook}})
+	e, _ := s.create("https://example.com/a", herald.AllEvents)
 	id := s.publish("a", nil)
-	s.q.GiveUp(t, herald.RunID(s.delivery(id).RunID))
+	run := herald.RunID(s.delivery(id).RunID)
+	s.q.GiveUp(t, run)
+	s.q.Lose(t, run)
 	s.work()
-	Eventually(t, "the delivery to be abandoned", func() bool { return s.delivery(id).Status == "failed" })
+	// The clock moves on as it waits, for a queue's periodic sweep to come due.
+	Eventually(t, "the delivery to be abandoned", func() bool {
+		s.clock.Advance(time.Minute)
+		return s.delivery(id).Status == "failed"
+	})
 	if got := s.delivery(id); *got.Failure != "abandoned" {
 		t.Errorf("delivery = %+v", got)
 	}
+	if got := told.list(); len(got) != 1 || got[0].Message != id || got[0].Endpoint != e.ID || got[0].Tenant != "t" || got[0].Err == nil {
+		t.Errorf("OnAbandoned told %+v, want the delivery once, with why", got)
+	}
 	Eventually(t, "the queue to give up the run", func() bool { return s.run(id).State == GivenUp })
+}
+
+// An outage of herald's own shorter than FaultLimit is waited out, counting nothing, and
+// the delivery is made late.
+func faultsShorterThanFaultLimitDeliverLate(t *testing.T, h Harness) {
+	var told abandonedLog
+	var failing atomic.Bool
+	failing.Store(true)
+	s := newSuite(t, h, herald.Config{
+		Sealer: Sealer{FailOpen: errors.New("key ring unavailable"), Failing: &failing},
+		Hooks:  herald.Hooks{OnAbandoned: told.hook},
+	})
+	r := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	s.waiting(id)
+	s.clock.Advance(23 * time.Hour)
+	s.waiting(id) // run again, and faulted again
+	if d := s.delivery(id); d.Status != "queued" || d.Attempts != 0 {
+		t.Fatalf("after 23 hours of faults: %+v; want it waiting, nothing counted", d)
+	}
+	failing.Store(false)
+	s.delivered(id)
+	if len(told.list()) != 0 || !s.endpoint(e.ID).FailingSince.IsZero() || r.count() != 1 {
+		t.Errorf("told %+v, endpoint %+v, %d requests: want it delivered once, uncounted", told.list(), s.endpoint(e.ID), r.count())
+	}
+}
+
+// A fault of herald's own that lasts past FaultLimit abandons the delivery, telling the
+// application, and counts nothing against the endpoint.
+func faultsPastFaultLimitAbandon(t *testing.T, h Harness) {
+	var told abandonedLog
+	s := newSuite(t, h, herald.Config{
+		Sealer: Sealer{FailOpen: errors.New("key ring unavailable")},
+		Hooks:  herald.Hooks{OnAbandoned: told.hook},
+	})
+	e, _ := s.create("https://example.com/a", herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	s.waiting(id)
+	s.clock.Advance(25 * time.Hour)
+	Eventually(t, "the delivery to be abandoned", func() bool { return s.delivery(id).Status == "failed" })
+	if d := s.delivery(id); *d.Failure != "abandoned" || d.Attempts != 0 {
+		t.Errorf("after 25 hours of faults: %+v, want abandoned, unattempted", d)
+	}
+	if got := told.list(); len(got) != 1 || got[0].Message != id || got[0].Endpoint != e.ID {
+		t.Errorf("OnAbandoned told %+v, want the delivery once", got)
+	}
+	if !s.endpoint(e.ID).FailingSince.IsZero() {
+		t.Errorf("endpoint %+v: herald's faults counted against it", s.endpoint(e.ID))
+	}
+	Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
+}
+
+type abandonedLog struct {
+	mu   sync.Mutex
+	seen []herald.Abandoned
+}
+
+func (l *abandonedLog) hook(_ context.Context, _ pgx.Tx, a herald.Abandoned) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.seen = append(l.seen, a)
+	return nil
+}
+
+func (l *abandonedLog) list() []herald.Abandoned {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]herald.Abandoned(nil), l.seen...)
 }
 
 func failureClockRestartsAfterAQuietSpell(t *testing.T, h Harness) {

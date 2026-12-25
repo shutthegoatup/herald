@@ -58,6 +58,23 @@ type Hooks struct {
 	// delivery fails as unwanted, unposted and uncounted against the endpoint. An error is
 	// herald's own, and the attempt is made again later: see FaultWait.
 	StillWanted func(ctx context.Context, m Wanted) (bool, error)
+
+	// OnAbandoned is told, in the transaction that fails it, of a delivery herald gave up
+	// on through no fault of its endpoint's: herald's own faults held it up for
+	// Config.FaultLimit, or its queue gave up on a worker that kept dying. An error rolls
+	// the transaction back and herald tries again later. RecoverFailed sends abandoned
+	// deliveries again.
+	OnAbandoned func(ctx context.Context, tx pgx.Tx, a Abandoned) error
+}
+
+// Abandoned is a delivery OnAbandoned is told of.
+type Abandoned struct {
+	Tenant    Tenant
+	Endpoint  EndpointID
+	Message   MessageID
+	EventType EventType
+	// Err is why.
+	Err error
 }
 
 // Wanted is the message StillWanted is asked about.
@@ -87,6 +104,13 @@ type Config struct {
 	// Svix does. Default 5 days. Negative never disables one.
 	DisableAfter time.Duration
 
+	// FaultLimit is how long herald's own faults, such as its Sealer, StillWanted or
+	// database failing, may hold a delivery up past when it was due before herald abandons
+	// it. Until then its queue waits FaultWait between runs and counts nothing, so an
+	// outage shorter than this delivers late, not never. Default 24 hours. Negative never
+	// abandons one.
+	FaultLimit time.Duration
+
 	// Retention is how long Prune keeps a message, with its deliveries and attempts.
 	// Default 90 days, as Svix keeps them. Negative keeps them for ever.
 	Retention time.Duration
@@ -114,6 +138,7 @@ const (
 	defaultRotationOverlap = 24 * time.Hour
 	defaultDisableAfter    = 5 * 24 * time.Hour
 	defaultRetention       = 90 * 24 * time.Hour
+	defaultFaultLimit      = 24 * time.Hour
 )
 
 // Client stores endpoints, their secrets and the messages sent to them in one schema, and
@@ -138,6 +163,8 @@ type Client struct {
 	key     *ticketKey
 	// retention is negative to keep messages for ever.
 	retention time.Duration
+	// faultLimit is negative never to abandon a delivery for herald's faults.
+	faultLimit time.Duration
 }
 
 // defaultKeepBody is how much of each answer the default Sender keeps, for an attempt's
@@ -172,6 +199,9 @@ func New(db DB, cfg Config) (*Client, error) {
 	if cfg.Retention == 0 {
 		cfg.Retention = defaultRetention
 	}
+	if cfg.FaultLimit == 0 {
+		cfg.FaultLimit = defaultFaultLimit
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -197,6 +227,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		sql:          newSchemaSQL(cfg.Schema),
 		sealer:       cfg.Sealer,
 		queue:        cfg.Queue,
+		faultLimit:   cfg.FaultLimit,
 		retention:    cfg.Retention,
 		key:          &ticketKey{},
 		sender:       cfg.Sender,

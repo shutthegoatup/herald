@@ -12,13 +12,14 @@ import (
 	"uuid"
 )
 
-const abandonDeliveries = `-- name: AbandonDeliveries :exec
+const abandonDeliveries = `-- name: AbandonDeliveries :many
 WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
-FROM clock AS c
-WHERE d.run_id = ANY($1::uuid[]) AND d.status = 'queued'
+FROM clock AS c, /* TEMPLATE: schema */message AS m
+WHERE d.run_id = ANY($1::uuid[]) AND d.status = 'queued' AND m.id = d.message_id
+RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type
 `
 
 type AbandonDeliveriesParams struct {
@@ -26,9 +27,36 @@ type AbandonDeliveriesParams struct {
 	Now    *time.Time
 }
 
-func (q *Queries) AbandonDeliveries(ctx context.Context, db DBTX, arg AbandonDeliveriesParams) error {
-	_, err := db.Exec(ctx, abandonDeliveries, arg.RunIds, arg.Now)
-	return err
+type AbandonDeliveriesRow struct {
+	MessageID  string
+	EndpointID uuid.UUID
+	Tenant     string
+	EventType  string
+}
+
+func (q *Queries) AbandonDeliveries(ctx context.Context, db DBTX, arg AbandonDeliveriesParams) ([]AbandonDeliveriesRow, error) {
+	rows, err := db.Query(ctx, abandonDeliveries, arg.RunIds, arg.Now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AbandonDeliveriesRow
+	for rows.Next() {
+		var i AbandonDeliveriesRow
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.EndpointID,
+			&i.Tenant,
+			&i.EventType,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const deliveryDelivered = `-- name: DeliveryDelivered :exec
