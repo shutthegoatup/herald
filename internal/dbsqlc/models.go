@@ -65,6 +65,7 @@ const (
 	DeliveryFailureGone             DeliveryFailure = "gone"
 	DeliveryFailureEndpointDisabled DeliveryFailure = "endpoint_disabled"
 	DeliveryFailureAbandoned        DeliveryFailure = "abandoned"
+	DeliveryFailureUnwanted         DeliveryFailure = "unwanted"
 )
 
 func (e *DeliveryFailure) Scan(src interface{}) error {
@@ -244,4 +245,9 @@ type Message struct {
 	Body      []byte
 	CreatedAt time.Time
 	Test      bool
+}
+
+type TicketKey struct {
+	One bool
+	Key []byte
 }

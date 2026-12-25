@@ -3,9 +3,12 @@ package herald
 import (
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 	"uuid"
 
@@ -157,6 +160,21 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	if wait := d.NextAttemptAt.Sub(d.Now); wait > 0 {
 		return settled(Next{Kind: Wait, After: wait}) // run early, as after a lost lease
 	}
+	if !d.Test && c.hooks.StillWanted != nil {
+		wanted, err := c.hooks.StillWanted(ctx, Wanted{ID: MessageID(d.MessageID), Tenant: Tenant(d.Tenant), EventType: EventType(d.EventType), Body: d.Body})
+		if err != nil {
+			return Prepared{}, fmt.Errorf("herald: StillWanted: %w", err)
+		}
+		if !wanted {
+			next, err := c.record(ctx, run, d.Attempts, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, _ EndpointState) (Next, error) {
+				return c.failDelivery(ctx, tx, l.ID, d.Attempts, dbsqlc.DeliveryFailureUnwanted, l.Now, errUnwanted)
+			})
+			if err != nil {
+				return Prepared{}, err
+			}
+			return settled(next)
+		}
+	}
 	if EndpointState(d.EndpointState) != EndpointEnabled && !d.Test {
 		next, err := c.record(ctx, run, d.Attempts, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, state EndpointState) (Next, error) {
 			if state == EndpointEnabled {
@@ -174,6 +192,9 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return Prepared{}, err
 	}
 	t := Ticket{run: run, seen: d.Attempts, endpointSeen: d.EndpointRevision, started: d.Now}
+	if t.mac, err = c.ticketMAC(ctx, t); err != nil {
+		return Prepared{}, err
+	}
 	signed := time.Now()
 	h, err := webhooks.Sign(d.MessageID, signed, d.Body, secrets)
 	if err == nil {
@@ -188,13 +209,16 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return settled(next)
 	}
 	return Prepared{Kind: Post, Request: Request{
-		URL: d.Url, Header: h, Body: d.Body, Expires: signed.Add(RequestLifetime), Ticket: t,
+		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: signed.Add(RequestLifetime),
 	}}, nil
 }
 
 func settled(next Next) (Prepared, error) { return Prepared{Kind: Settled, Next: next}, nil }
 
-var errEndpointDisabled = errors.New("herald: the endpoint was disabled")
+var (
+	errEndpointDisabled = errors.New("herald: the endpoint was disabled")
+	errUnwanted         = errors.New("herald: the message is no longer wanted")
+)
 
 // Record records the attempt the ticket's Request made, and says what the run does next.
 // An attempt not made, its Result Cancelled, records nothing and returns an error, so the
@@ -202,7 +226,11 @@ var errEndpointDisabled = errors.New("herald: the endpoint was disabled")
 // the delivery was sent again, records nothing either. An error is herald's own: see
 // FaultWait.
 func (c *Client) Record(ctx context.Context, t Ticket, res webhooks.Result) (Next, error) {
-	if t.run == (RunID{}) {
+	want, err := c.ticketMAC(ctx, t)
+	if err != nil {
+		return Next{}, err
+	}
+	if t.run == (RunID{}) || !hmac.Equal(t.mac, want) {
 		return Next{}, ErrInvalidTicket
 	}
 	switch res.Outcome {
@@ -212,23 +240,45 @@ func (c *Client) Record(ctx context.Context, t Ticket, res webhooks.Result) (Nex
 	default:
 		return Next{}, fmt.Errorf("herald: recording an attempt with outcome %v", res.Outcome)
 	}
-	// An attempt not recorded is made again, so the record tries a few times and outlives
-	// the run's context.
+	// The answer came, so the record outlives the caller's context: an attempt not
+	// recorded is made again. Via tries again if this fails.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
-	for try := 1; ; try++ {
-		v, err := c.record(ctx, t.run, t.seen, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, state EndpointState) (Next, error) {
-			return c.settle(ctx, tx, attempt{Ticket: t, delivery: l.ID, endpoint: l.EndpointID, roundBase: l.RoundBase, test: l.Test, res: res}, state, l.Now)
-		})
-		if err == nil || try == recordTries {
-			return v, err
-		}
-		select {
-		case <-ctx.Done():
-			return Next{}, err
-		case <-time.After(time.Duration(try) * time.Second):
-		}
+	return c.record(ctx, t.run, t.seen, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, state EndpointState) (Next, error) {
+		return c.settle(ctx, tx, attempt{Ticket: t, delivery: l.ID, endpoint: l.EndpointID, roundBase: l.RoundBase, test: l.Test, res: res}, state, l.Now)
+	})
+}
+
+// ticketMAC authenticates the ticket's fields with the schema's ticket key, read once.
+func (c *Client) ticketMAC(ctx context.Context, t Ticket) ([]byte, error) {
+	key, err := c.key.load(ctx, func(ctx context.Context) ([]byte, error) {
+		return c.queries.TicketKey(ctx, c.conn())
+	})
+	if err != nil {
+		return nil, err
 	}
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(t.fields()))
+	return m.Sum(nil), nil
+}
+
+// ticketKey is the schema's ticket key, read the first time it's needed and kept.
+type ticketKey struct {
+	mu  sync.Mutex
+	key []byte
+}
+
+func (k *ticketKey) load(ctx context.Context, read func(context.Context) ([]byte, error)) ([]byte, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.key == nil {
+		key, err := read(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("herald: reading the ticket key: %w", err)
+		}
+		k.key = key
+	}
+	return k.key, nil
 }
 
 var errNotMade = errors.New("herald: cancelled")

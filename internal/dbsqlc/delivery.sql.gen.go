@@ -101,7 +101,7 @@ WITH clock AS (
 SELECT
     d.id, d.status, d.attempts, d.round_base, d.next_attempt_at,
     e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
-    m.id AS message_id, m.body, m.test,
+    m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
@@ -127,6 +127,7 @@ type DeliveryToAttemptRow struct {
 	EndpointState    EndpointState
 	EndpointRevision int64
 	MessageID        string
+	EventType        string
 	Body             []byte
 	Test             bool
 	Now              time.Time
@@ -148,6 +149,7 @@ func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryTo
 		&i.EndpointState,
 		&i.EndpointRevision,
 		&i.MessageID,
+		&i.EventType,
 		&i.Body,
 		&i.Test,
 		&i.Now,
@@ -666,4 +668,15 @@ func (q *Queries) SubscribedEndpoints(ctx context.Context, db DBTX, arg Subscrib
 		return nil, err
 	}
 	return items, nil
+}
+
+const ticketKey = `-- name: TicketKey :one
+SELECT key FROM /* TEMPLATE: schema */ticket_key
+`
+
+func (q *Queries) TicketKey(ctx context.Context, db DBTX) ([]byte, error) {
+	row := db.QueryRow(ctx, ticketKey)
+	var key []byte
+	err := row.Scan(&key)
+	return key, err
 }

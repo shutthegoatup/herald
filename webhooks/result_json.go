@@ -48,6 +48,9 @@ func (r *Result) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
+	if w.Outcome == 0 {
+		return errors.New("webhooks: a result of no outcome")
+	}
 	*r = Result{Outcome: w.Outcome, Status: w.Status, RetryAfter: time.Duration(w.RetryAfter), Duration: time.Duration(w.Duration)}
 	if w.Error != "" {
 		r.Err = errors.New(w.Error)

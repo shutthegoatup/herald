@@ -30,7 +30,7 @@ WITH clock AS (
 SELECT
     d.id, d.status, d.attempts, d.round_base, d.next_attempt_at,
     e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
-    m.id AS message_id, m.body, m.test,
+    m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
@@ -187,3 +187,6 @@ FROM (
 ) AS r, clock AS c
 ON CONFLICT (message_id, endpoint_id) DO NOTHING
 RETURNING run_id;
+
+-- name: TicketKey :one
+SELECT key FROM /* TEMPLATE: schema */ticket_key;

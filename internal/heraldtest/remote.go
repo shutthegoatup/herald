@@ -36,7 +36,11 @@ func (w wire) Prepare(ctx context.Context, run herald.RunID) (herald.Prepared, e
 	return cross(w.t, p), nil
 }
 
+// Record fails on a context that has ended, as a call to another process would.
 func (w wire) Record(ctx context.Context, t herald.Ticket, res webhooks.Result) (herald.Next, error) {
+	if err := ctx.Err(); err != nil {
+		return herald.Next{}, err
+	}
 	next, err := w.c.Record(ctx, cross(w.t, t), cross(w.t, res))
 	if err != nil {
 		return herald.Next{}, err

@@ -52,6 +52,21 @@ type Hooks struct {
 	// which. An error rolls the transaction back and the attempt is made again later, so
 	// keep it to writes in the same database, such as queueing a notice to the tenant.
 	OnDisabled func(ctx context.Context, tx pgx.Tx, e Endpoint) error
+
+	// StillWanted is asked, before each attempt but a test message's, whether the message
+	// is still wanted: say not, such as when what it tells of was deleted, and the
+	// delivery fails as unwanted, unposted and uncounted against the endpoint. An error is
+	// herald's own, and the attempt is made again later: see FaultWait.
+	StillWanted func(ctx context.Context, m Wanted) (bool, error)
+}
+
+// Wanted is the message StillWanted is asked about.
+type Wanted struct {
+	ID        MessageID
+	Tenant    Tenant
+	EventType EventType
+	// Body is the message as endpoints receive it: the spec's envelope, with its data.
+	Body []byte
 }
 
 // Config configures a Client. Sealer and Queue are required.
@@ -115,6 +130,7 @@ type Client struct {
 	overlap time.Duration
 	logger  *slog.Logger
 	now     func() time.Time
+	key     *ticketKey
 }
 
 var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
@@ -167,6 +183,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		sql:          newSchemaSQL(cfg.Schema),
 		sealer:       cfg.Sealer,
 		queue:        cfg.Queue,
+		key:          &ticketKey{},
 		sender:       cfg.Sender,
 		retry:        retry,
 		disableAfter: disableAfter,

@@ -38,10 +38,14 @@
 - `herald`: attempts in two processes. `Prepare` signs a run's attempt, or settles a run
   with nothing to post; `Record` records the result its `Ticket` names. `Via` makes attempts
   with the two either side of a POST, for a worker that reaches them through a `Remote`, and
-  `Attempt` is the same in one process. A prepared `Request` expires after
-  `RequestLifetime` and is never posted late. `Prepared`, `Request`, `Ticket`, `Next` and
+  `Attempt` is the same in one process. A ticket is authenticated with a key in herald's
+  schema, so `Record` refuses one `Prepare` didn't make. A prepared `Request` expires after
+  `RequestLifetime`, carried as the time it has left so the two hosts' clocks never meet,
+  and is never posted late. `Via` records outliving the run's context, and tries again. `Prepared`, `Request`, `Ticket`, `Next` and
   `webhooks.Result` have JSON forms. The drivers' `Register` takes a `Deliverer`: a `Client`
   or what `Via` returns.
+- `herald`: `Hooks.StillWanted` is asked before each attempt whether the message is still
+  wanted; one that isn't fails its delivery as `unwanted`, unposted and uncounted.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,
   once per secret for rotation; `Sender` posts only to public addresses, follows no redirect,
