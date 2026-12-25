@@ -34,7 +34,7 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once committed
+	defer tx.Rollback(ctx) // a no-op once committed
 	endpoint, secret, err := c.With(tx).CreateEndpoint(ctx, "acme", herald.EndpointInput{
 		URL:        "https://example.com/webhooks",
 		EventTypes: []herald.EventType{"invoice.paid"},
