@@ -64,20 +64,29 @@ type Hooks struct {
 	// good, a test message's among them. Its Failure says why: FailureAbandoned is one
 	// herald gave up on through no fault of its endpoint's, as its own faults held it up for
 	// Config.FaultLimit or its queue gave up on a worker that kept dying. An error rolls the
-	// transaction back and herald tries again later. RecoverFailed and Resend send failed
-	// deliveries again.
+	// transaction back and herald tries again later; one that always errors keeps the
+	// delivery queued. RecoverFailed and Resend send failed deliveries again.
 	OnFailed func(ctx context.Context, tx pgx.Tx, f Failed) error
 
 	// OnFailing is told, in the transaction of the attempt, when an endpoint begins
 	// failing: its first failed attempt, or its first since it went quiet long enough for
 	// its failure clock to restart. Its FailingSince is when. It comes once a spell, so an
-	// application can warn the endpoint's owner before Config.DisableAfter disables it. An
-	// error rolls the transaction back, as OnDisabled's does.
+	// application can warn the endpoint's owner before Config.DisableAfter disables it.
+	//
+	// A spell ends untold when the endpoint goes quiet long enough for its clock to
+	// restart, and when the application changes its URL or enables it, so clear what
+	// OnFailing started there too. OnRecovered may come without OnFailing, for a spell
+	// begun before the hook was set.
+	//
+	// An error from OnFailing, OnRecovered or OnDisabled rolls back the attempt's record,
+	// and the attempt is made again: a hook that always errors keeps its endpoint's
+	// deliveries from being recorded, so they are sent again and abandoned after
+	// Config.FaultLimit. Keep them to writes in the same database.
 	OnFailing func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 
 	// OnRecovered is told, in the transaction of the attempt, when an endpoint that was
-	// failing accepts a delivery, ending the spell OnFailing told of. An error rolls the
-	// transaction back, as OnDisabled's does.
+	// failing accepts a delivery, ending the spell OnFailing told of. See OnFailing for its
+	// errors.
 	OnRecovered func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 }
 
@@ -91,7 +100,8 @@ type Failed struct {
 	Test bool
 	// Failure says why it failed.
 	Failure DeliveryFailure
-	// Err is the error behind it, such as the last attempt's.
+	// Err is the error behind it, such as the last attempt's. An attempt made by a worker
+	// in another process, through a Remote, keeps only its text.
 	Err error
 }
 

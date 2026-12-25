@@ -1058,30 +1058,57 @@ func TestTheApplicationIsToldOfFailures(t *testing.T) {
 	}
 }
 
-// OnFailed is told why for each way a delivery fails, a test message's among them.
+// OnFailed is told why a delivery failed, a test message's among them: here unwanted,
+// gone, abandoned and to a disabled endpoint. Exhausted is in
+// TestTheApplicationIsToldOfFailures.
 func TestOnFailedSaysWhy(t *testing.T) {
 	t.Parallel()
 	var failed failedLog
+	var unwanted atomic.Value
 	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{
 		OnFailed:    failed.hook,
-		StillWanted: func(context.Context, Wanted) (bool, error) { return false, nil },
+		StillWanted: func(_ context.Context, m Wanted) (bool, error) { return m.ID != unwanted.Load(), nil },
 	}})
 	r := newReceiver(t, always(http.StatusGone))
 	e, _ := createAt(t, c, "t", r.URL, AllEvents)
-	unwanted := publish(t, c, "t", "a", nil)
-	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, unwanted).RunID)); err != nil {
-		t.Fatal(err)
+	run := func(id MessageID) {
+		t.Helper()
+		if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, id).RunID)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	test, err := c.SendTest(t.Context(), "t", e.ID, "a", nil)
+	u := publish(t, c, "t", "a", nil)
+	unwanted.Store(u)
+	run(u)
+	gone, err := c.SendTest(t.Context(), "t", e.ID, "a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, test).RunID)); err != nil {
+	run(gone)
+	abandoned, err := c.SendTest(t.Context(), "t", e.ID, "a", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	got := failed.list()
-	if len(got) != 2 || got[0].Failure != FailureUnwanted || got[0].Test || got[1].Failure != FailureGone || !got[1].Test || got[1].Message != test {
-		t.Errorf("OnFailed told %+v, want unwanted, then the test message gone", got)
+	if err := c.Abandon(t.Context(), RunID(deliveryOf(t, c, abandoned).RunID)); err != nil {
+		t.Fatal(err)
+	}
+	disabled := publish(t, c, "t", "a", nil)
+	if _, err := c.DisableEndpoint(t.Context(), "t", e.ID); err != nil {
+		t.Fatal(err)
+	}
+	run(disabled)
+	type why struct {
+		message MessageID
+		failure DeliveryFailure
+		test    bool
+	}
+	var got []why
+	for _, f := range failed.list() {
+		got = append(got, why{f.Message, f.Failure, f.Test})
+	}
+	want := []why{{u, FailureUnwanted, false}, {gone, FailureGone, true}, {abandoned, FailureAbandoned, true}, {disabled, FailureEndpointDisabled, false}}
+	if !slices.Equal(got, want) {
+		t.Errorf("OnFailed told %+v, want %+v", got, want)
 	}
 }
 

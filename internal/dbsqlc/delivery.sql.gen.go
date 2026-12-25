@@ -316,6 +316,8 @@ type EndpointFailingRow struct {
 // Starts the endpoint's failure clock, or restarts it if the endpoint went quiet for
 // longer than quiet since it last failed, and says whether it has run for disable_after,
 // and whether this started it; a null disable_after never disables.
+// before is the row as it was, locked so that two statements failing it at once can't
+// both start the clock; herald's callers hold the lock already, through LockEndpointState.
 func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFailingParams) (EndpointFailingRow, error) {
 	row := db.QueryRow(ctx, endpointFailing,
 		arg.Now,

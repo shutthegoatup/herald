@@ -27,8 +27,11 @@
     failure or its first since its failure clock restarted.
   - `Hooks.OnRecovered` of a failing endpoint that accepts a delivery.
 
-  An error from any of them rolls the change back, to be made again later; one that
-  always fails keeps its delivery queued. `Abandon` abandons each run in its own
+  An error from any of them rolls the change back, to be made again later. One from
+  `OnFailed` that always fails keeps its delivery queued; one from `OnFailing` or
+  `OnRecovered`, as from `OnDisabled`, keeps the attempt from being recorded, so it is
+  sent again and abandoned after `FaultLimit`. A spell also ends untold when the
+  application changes the endpoint's URL or enables it. `Abandon` abandons each run in its own
   transaction, so one whose hook fails holds up none of the others.
 - `heralddrover`: `Declare` pins the queue settings herald relies on: no time limit, a
   minute's lease, `FaultWait` between lost runs, and no limit on what runs. Taken from an

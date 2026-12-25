@@ -433,7 +433,7 @@ func givingUpAbandonsTheDelivery(t *testing.T, h Harness) {
 	if got := s.delivery(id); *got.Failure != "abandoned" {
 		t.Errorf("delivery = %+v", got)
 	}
-	if got := told.list(); len(got) != 1 || got[0].Message != id || got[0].Endpoint != e.ID || got[0].Tenant != "t" || got[0].Err == nil {
+	if got := told.list(); len(got) != 1 || got[0].Message != id || got[0].Endpoint != e.ID || got[0].Tenant != "t" || got[0].Failure != herald.FailureAbandoned || got[0].Test || got[0].Err == nil {
 		t.Errorf("OnFailed told %+v, want the delivery once, with why", got)
 	}
 	Eventually(t, "the queue to give up the run", func() bool { return s.run(id).State == GivenUp })

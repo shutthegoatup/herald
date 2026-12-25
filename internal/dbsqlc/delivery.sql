@@ -94,6 +94,8 @@ RETURNING *;
 -- Starts the endpoint's failure clock, or restarts it if the endpoint went quiet for
 -- longer than quiet since it last failed, and says whether it has run for disable_after,
 -- and whether this started it; a null disable_after never disables.
+-- before is the row as it was, locked so that two statements failing it at once can't
+-- both start the clock; herald's callers hold the lock already, through LockEndpointState.
 WITH before AS (
     SELECT b.failing_since, b.last_failed_at FROM /* TEMPLATE: schema */endpoint AS b
     WHERE b.id = sqlc.arg('id') AND b.revision = sqlc.arg('seen')
