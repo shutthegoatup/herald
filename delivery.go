@@ -45,6 +45,9 @@ func (c *Client) Publish(ctx context.Context, tenant Tenant, eventType EventType
 	}
 	var id MessageID
 	err := c.inTx(ctx, func(tx pgx.Tx) error {
+		if err := c.queries.HoldTenantEndpoints(ctx, c.on(tx), string(tenant)); err != nil {
+			return err
+		}
 		subscribed, err := c.queries.SubscribedEndpoints(ctx, c.on(tx), dbsqlc.SubscribedEndpointsParams{
 			Tenant: string(tenant), EventType: string(eventType), Now: c.clock(),
 		})
@@ -196,7 +199,9 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	if t.mac, err = c.ticketMAC(ctx, t); err != nil {
 		return Prepared{}, err
 	}
-	signed := time.Now()
+	// The database's clock, as the envelope's: a receiver checks the time against its own,
+	// and a host's clock may be off.
+	signed := d.Now
 	h, err := webhooks.Sign(d.MessageID, signed, d.Body, secrets)
 	if err == nil {
 		// Checked here too, so a worker's Sender can't post where this client's wouldn't.
@@ -210,7 +215,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return settled(next)
 	}
 	return Prepared{Kind: Post, Request: Request{
-		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: signed.Add(RequestLifetime),
+		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: time.Now().Add(RequestLifetime), // this host's clock, as Post reads
 	}}, nil
 }
 

@@ -188,6 +188,17 @@ func (q *Queries) GetEndpoint(ctx context.Context, db DBTX, arg GetEndpointParam
 	return i, err
 }
 
+const holdTenantEndpoints = `-- name: HoldTenantEndpoints :exec
+SELECT pg_advisory_xact_lock_shared(hashtext('/* TEMPLATE: schema */endpoint'), hashtext($1::text))
+`
+
+// Publish holds the tenant's set of endpoints as it stands, sharing it with other
+// Publishes, until it commits.
+func (q *Queries) HoldTenantEndpoints(ctx context.Context, db DBTX, tenant string) error {
+	_, err := db.Exec(ctx, holdTenantEndpoints, tenant)
+	return err
+}
+
 const listEndpoints = `-- name: ListEndpoints :many
 SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision FROM /* TEMPLATE: schema */endpoint
 WHERE tenant = $1 AND id > $2
@@ -267,6 +278,19 @@ type LockEndpointDeliveriesParams struct {
 // them in, so deleting an endpoint can't deadlock with a record.
 func (q *Queries) LockEndpointDeliveries(ctx context.Context, db DBTX, arg LockEndpointDeliveriesParams) error {
 	_, err := db.Exec(ctx, lockEndpointDeliveries, arg.ID, arg.Tenant)
+	return err
+}
+
+const lockTenantEndpoints = `-- name: LockTenantEndpoints :exec
+SELECT pg_advisory_xact_lock(hashtext('/* TEMPLATE: schema */endpoint'), hashtext($1::text))
+`
+
+// Creating, updating or enabling an endpoint waits for the tenant's Publishes in flight,
+// and holds off new ones, so none that read the endpoints as they were commits after: its
+// message would be out of ReplayMissing's sight. A row lock can't do it, since a Publish
+// locks only the endpoints it matches.
+func (q *Queries) LockTenantEndpoints(ctx context.Context, db DBTX, tenant string) error {
+	_, err := db.Exec(ctx, lockTenantEndpoints, tenant)
 	return err
 }
 

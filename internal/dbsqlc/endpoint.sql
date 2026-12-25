@@ -77,3 +77,15 @@ DELETE FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant;
 
 -- name: LockEndpoint :one
 SELECT id FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant FOR NO KEY UPDATE;
+
+-- name: HoldTenantEndpoints :exec
+-- Publish holds the tenant's set of endpoints as it stands, sharing it with other
+-- Publishes, until it commits.
+SELECT pg_advisory_xact_lock_shared(hashtext('/* TEMPLATE: schema */endpoint'), hashtext(@tenant::text));
+
+-- name: LockTenantEndpoints :exec
+-- Creating, updating or enabling an endpoint waits for the tenant's Publishes in flight,
+-- and holds off new ones, so none that read the endpoints as they were commits after: its
+-- message would be out of ReplayMissing's sight. A row lock can't do it, since a Publish
+-- locks only the endpoints it matches.
+SELECT pg_advisory_xact_lock(hashtext('/* TEMPLATE: schema */endpoint'), hashtext(@tenant::text));

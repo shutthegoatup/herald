@@ -162,6 +162,9 @@ func (c *Client) CreateEndpoint(ctx context.Context, tenant Tenant, in EndpointI
 	}
 	var e Endpoint
 	err = c.inTx(ctx, func(tx pgx.Tx) error {
+		if err := c.lockTenantEndpoints(ctx, tx, tenant); err != nil {
+			return err
+		}
 		row, err := c.queries.CreateEndpoint(ctx, c.on(tx), dbsqlc.CreateEndpointParams{
 			ID:          uuid.UUID(id),
 			Tenant:      string(tenant),
@@ -230,14 +233,16 @@ func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 	if err != nil {
 		return Endpoint{}, err
 	}
-	return found(c.queries.UpdateEndpoint(ctx, c.conn(), dbsqlc.UpdateEndpointParams{
-		ID:          uuid.UUID(id),
-		Tenant:      string(tenant),
-		Url:         in.URL,
-		Description: in.Description,
-		EventTypes:  types,
-		Now:         c.clock(),
-	}))
+	return endpointChange(ctx, c, tenant, func(tx pgx.Tx) (dbsqlc.Endpoint, error) {
+		return c.queries.UpdateEndpoint(ctx, c.on(tx), dbsqlc.UpdateEndpointParams{
+			ID:          uuid.UUID(id),
+			Tenant:      string(tenant),
+			Url:         in.URL,
+			Description: in.Description,
+			EventTypes:  types,
+			Now:         c.clock(),
+		})
+	})
 }
 
 // DisableEndpoint stops sending to an enabled endpoint. One herald disabled already keeps
@@ -257,9 +262,30 @@ func (c *Client) EnableEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 	if !tenant.valid() {
 		return Endpoint{}, ErrNotFound
 	}
-	return found(c.queries.EnableEndpoint(ctx, c.conn(), dbsqlc.EnableEndpointParams{
-		ID: uuid.UUID(id), Tenant: string(tenant), Now: c.clock(),
-	}))
+	return endpointChange(ctx, c, tenant, func(tx pgx.Tx) (dbsqlc.Endpoint, error) {
+		return c.queries.EnableEndpoint(ctx, c.on(tx), dbsqlc.EnableEndpointParams{
+			ID: uuid.UUID(id), Tenant: string(tenant), Now: c.clock(),
+		})
+	})
+}
+
+// endpointChange makes a change that can add the endpoint to a Publish's, holding the
+// tenant's endpoints for it.
+func endpointChange(ctx context.Context, c *Client, tenant Tenant, change func(pgx.Tx) (dbsqlc.Endpoint, error)) (Endpoint, error) {
+	var row dbsqlc.Endpoint
+	err := c.inTx(ctx, func(tx pgx.Tx) error {
+		if err := c.lockTenantEndpoints(ctx, tx, tenant); err != nil {
+			return err
+		}
+		var err error
+		row, err = change(tx)
+		return err
+	})
+	return found(row, err)
+}
+
+func (c *Client) lockTenantEndpoints(ctx context.Context, tx pgx.Tx, tenant Tenant) error {
+	return c.queries.LockTenantEndpoints(ctx, c.on(tx), string(tenant))
 }
 
 // DeleteEndpoint deletes the endpoint with its secrets and deliveries, or returns

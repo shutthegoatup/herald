@@ -239,3 +239,41 @@ func TestResultRefusesAnUnsetNext(t *testing.T) {
 		t.Error("an unset Next settled a job")
 	}
 }
+
+// An application's queue defaults don't reach what herald relies on: a time limit would
+// cut a slow endpoint short as herald's fault, never counted against it.
+func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
+	t.Parallel()
+	pool := heraldtest.Pool(t)
+	d, err := drover.New(pool, drover.Config{
+		Schema:        heraldtest.Schema(t, "herald_drover"),
+		Logger:        heraldtest.Quiet,
+		QueueDefaults: drover.QueueConfig{TimeLimit: 300 * time.Millisecond, MaxAttempts: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c, err := herald.New(pool, herald.Config{Schema: heraldtest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: New(d, Config{}), Logger: heraldtest.Quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	q := New(d, Config{})
+	if err := q.Declare(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	for name, attempts := range map[string]int{q.name: c.MaxAttempts() + crashAllowance, q.abandoned(): crashAllowance} {
+		info, err := d.Queue(t.Context(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Config.TimeLimit > 0 || info.Config.MaxAttempts != attempts {
+			t.Errorf("%s = %+v; want no time limit and %d attempts", name, info.Config, attempts)
+		}
+	}
+}

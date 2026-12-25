@@ -369,3 +369,103 @@ func TestDeleteEndpointWaitsForARecovery(t *testing.T) {
 		t.Errorf("DeleteEndpoint: %v", err)
 	}
 }
+
+// A Publish that read an endpoint as disabled holds off enabling it until it commits, so the
+// message it didn't deliver is there for ReplayMissing to find.
+func TestEnablingWaitsForAPublishThatSawItDisabled(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	if _, err := c.DisableEndpoint(ctx, "t", e.ID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	id, err := c.With(tx).Publish(ctx, "t", "a", func() (any, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := make(chan error, 1)
+	go func() {
+		_, err := c.EnableEndpoint(context.WithoutCancel(ctx), "t", e.ID)
+		enabled <- err
+	}()
+	awaitLockWait(t, c)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-enabled; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, "", 0); err != nil || got.Queued != 1 || len(deliveriesOf(t, c, id)) != 1 {
+		t.Errorf("ReplayMissing = %+v, %v; want the message published as it was enabled", got, err)
+	}
+}
+
+// An update that adds a subscription waits the same way.
+func TestUpdatingWaitsForAPublish(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	createAt(t, c, "t", "https://example.com/subscribed", "a") // so the message is kept
+	e, _ := createAt(t, c, "t", "https://example.com/a", "other")
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if _, err := c.With(tx).Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	updated := make(chan error, 1)
+	go func() {
+		_, err := c.UpdateEndpoint(context.WithoutCancel(ctx), "t", e.ID, EndpointInput{URL: e.URL, EventTypes: []EventType{"a"}})
+		updated <- err
+	}()
+	awaitLockWait(t, c)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, "", 0); err != nil || got.Queued != 1 {
+		t.Errorf("ReplayMissing = %+v, %v", got, err)
+	}
+}
+
+// A new endpoint waits too: the Publish couldn't see it, so ReplayMissing must.
+func TestCreatingWaitsForAPublish(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	createAt(t, c, "t", "https://example.com/subscribed", "a") // so the message is kept
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if _, err := c.With(tx).Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	created := make(chan Endpoint, 1)
+	go func() {
+		e, _, err := c.CreateEndpoint(context.WithoutCancel(ctx), "t", EndpointInput{URL: "https://example.com/a", EventTypes: []EventType{AllEvents}})
+		if err != nil {
+			t.Error(err)
+		}
+		created <- e
+	}()
+	awaitLockWait(t, c)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e := <-created
+	if got, err := c.ReplayMissing(ctx, "t", e.ID, time.Time{}, "", 0); err != nil || got.Queued != 1 {
+		t.Errorf("ReplayMissing = %+v, %v", got, err)
+	}
+}

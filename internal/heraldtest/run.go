@@ -107,8 +107,12 @@ func deliverSignsAndSends(t *testing.T, h Harness) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifier.Verify(got.body, got.header); err != nil {
+	// Signed at the database's time, which here is the suite's clock, years off the host's.
+	if err := verifier.VerifyIgnoringTimestamp(got.body, got.header); err != nil {
 		t.Errorf("the signature doesn't verify: %v", err)
+	}
+	if ts, want := got.header.Get("webhook-timestamp"), strconv.FormatInt(s.clock.Now().Unix(), 10); ts != want {
+		t.Errorf("webhook-timestamp = %s, want the database's time, %s", ts, want)
 	}
 	var outcome string
 	var status int

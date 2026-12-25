@@ -70,12 +70,18 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 // Declare creates the queue and its dead-letter queue, or updates them, for the client's
 // schedule. Run it after migrating drover, and again when the schedule changes.
 func (q *Queue) Declare(ctx context.Context, c *herald.Client) error {
-	if err := q.drover.DeclareQueue(ctx, q.abandoned(), drover.QueueConfig{}); err != nil {
+	// What herald relies on is set here, not left to the application's queue defaults: a
+	// time limit would cut an endpoint short as herald's fault, never the endpoint's.
+	if err := q.drover.DeclareQueue(ctx, q.abandoned(), drover.QueueConfig{
+		MaxAttempts: crashAllowance,
+		TimeLimit:   -1,
+	}); err != nil {
 		return err
 	}
 	return q.drover.DeclareQueue(ctx, q.name, drover.QueueConfig{
 		MaxAttempts: c.MaxAttempts() + crashAllowance,
 		DeadLetter:  q.abandoned(),
+		TimeLimit:   -1,
 	})
 }
 
