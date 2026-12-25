@@ -18,11 +18,18 @@
   A `Remote` should pass on the worker's deadline rather than cancel. Migration 006 adds the three columns this keeps.
 - `herald`: an endpoint's failure clock restarts only after it goes without failing for as
   long again as `FaultLimit`, so herald holding its deliveries up doesn't restart it.
-- `herald`: `Hooks.OnAbandoned` is told, in the transaction that fails it, of each delivery
-  herald abandons, with why and whether it was a test: its faults outlasted `FaultLimit`,
-  or its queue gave up on a worker that kept dying. Its error rolls the abandoning back,
-  and a failing one goes on failing until it succeeds. `Abandon` abandons each run in its
-  own transaction, so one whose hook fails holds up none of the others.
+- `herald`: three hooks, each told in the transaction that makes the change, so an
+  application can tell an endpoint's owner before herald disables it:
+  - `Hooks.OnFailed` of each delivery that fails for good, a test message's among them,
+    with its `DeliveryFailure` and the error behind it. `FailureAbandoned` is one whose
+    faults outlasted `FaultLimit`, or whose queue gave up on a worker that kept dying.
+  - `Hooks.OnFailing` of an endpoint that begins failing: once a spell, at its first
+    failure or its first since its failure clock restarted.
+  - `Hooks.OnRecovered` of a failing endpoint that accepts a delivery.
+
+  An error from any of them rolls the change back, to be made again later; one that
+  always fails keeps its delivery queued. `Abandon` abandons each run in its own
+  transaction, so one whose hook fails holds up none of the others.
 - `heralddrover`: `Declare` pins the queue settings herald relies on: no time limit, a
   minute's lease, `FaultWait` between lost runs, and no limit on what runs. Taken from an
   application's drover queue defaults, a time limit cut slow endpoints short as herald's

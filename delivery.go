@@ -141,13 +141,13 @@ func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 	for _, r := range queued {
 		err := c.inTx(ctx, func(tx pgx.Tx) error {
 			gone, err := c.queries.AbandonDelivery(ctx, c.on(tx), dbsqlc.AbandonDeliveryParams{RunID: r, Now: c.clock()})
-			if err != nil || c.hooks.OnAbandoned == nil {
+			if err != nil || c.hooks.OnFailed == nil {
 				return err
 			}
 			for _, d := range gone {
-				if err := c.hooks.OnAbandoned(ctx, tx, Abandoned{
+				if err := c.hooks.OnFailed(ctx, tx, Failed{
 					Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
-					Err: errQueueGaveUp,
+					Failure: FailureAbandoned, Err: errQueueGaveUp,
 				}); err != nil {
 					return err
 				}
@@ -217,12 +217,9 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	abandon := func(cause error) (Prepared, error) {
 		ctx, cancel := outlive(ctx)
 		defer cancel()
-		a := Abandoned{
-			Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
-			Err: fmt.Errorf("herald: faults held the delivery up for longer than FaultLimit: %w", cause),
-		}
+		why := fmt.Errorf("herald: faults held the delivery up for longer than FaultLimit: %w", cause)
 		next, err := c.record(ctx, run, d.Attempts, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, _ EndpointState) (Next, error) {
-			return c.abandonDelivery(ctx, tx, l.ID, d.Attempts, l.Now, a)
+			return c.failDelivery(ctx, tx, l.ID, d.Attempts, dbsqlc.DeliveryFailureAbandoned, l.Now, why)
 		})
 		if err != nil {
 			return Prepared{}, fmt.Errorf("%w; abandoning it: %w", cause, err)
@@ -470,7 +467,16 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		if err := c.queries.DeliveryDelivered(ctx, q, dbsqlc.DeliveryDeliveredParams{ID: a.delivery, Attempts: a.n(), Now: &now}); err != nil {
 			return Next{}, err
 		}
-		return Next{Kind: Done}, c.queries.EndpointSucceeded(ctx, q, dbsqlc.EndpointSucceededParams{ID: a.endpoint, Seen: a.endpointSeen})
+		recovered, err := c.queries.EndpointSucceeded(ctx, q, dbsqlc.EndpointSucceededParams{ID: a.endpoint, Seen: a.endpointSeen})
+		if err != nil {
+			return Next{}, err
+		}
+		if len(recovered) == 1 && c.hooks.OnRecovered != nil {
+			if err := c.hooks.OnRecovered(ctx, tx, endpointFrom(recovered[0])); err != nil {
+				return Next{}, err
+			}
+		}
+		return Next{Kind: Done}, nil
 	case webhooks.Refused:
 		return c.failDelivery(ctx, tx, a.delivery, a.n(), dbsqlc.DeliveryFailureRefused, now, a.res.Err)
 	}
@@ -490,13 +496,22 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		// which.
 		return c.retryLater(ctx, tx, a, now)
 	}
-	overdue, err := c.queries.EndpointFailing(ctx, q, dbsqlc.EndpointFailingParams{
+	failing, err := c.queries.EndpointFailing(ctx, q, dbsqlc.EndpointFailingParams{
 		ID: a.endpoint, Seen: a.endpointSeen, Now: now, Quiet: c.quiet, DisableAfter: c.disableAfter,
 	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Next{}, err
 	}
-	if overdue {
+	if failing.Started && c.hooks.OnFailing != nil {
+		e, err := c.queries.EndpointByID(ctx, q, a.endpoint)
+		if err != nil {
+			return Next{}, err
+		}
+		if err := c.hooks.OnFailing(ctx, tx, endpointFrom(e)); err != nil {
+			return Next{}, err
+		}
+	}
+	if failing.Overdue {
 		// EndpointFailing found the endpoint unchanged and now holds it, so if this doesn't
 		// disable it, a concurrent attempt has: the delivery fails either way.
 		if _, err := c.disable(ctx, tx, a, EndpointFailed, now); err != nil {
@@ -537,24 +552,19 @@ func (c *Client) settleTest(ctx context.Context, tx pgx.Tx, a attempt, now time.
 }
 
 func (c *Client) failDelivery(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, f dbsqlc.DeliveryFailure, now time.Time, cause error) (Next, error) {
-	if err := c.queries.DeliveryFailed(ctx, c.on(tx), dbsqlc.DeliveryFailedParams{ID: id, Failure: &f, Attempts: attempts, Now: now}); err != nil {
-		return Next{}, err
-	}
-	return Next{Kind: Done, Err: fmt.Errorf("herald: delivery failed (%s): %w", f, cause)}, nil
-}
-
-// abandonDelivery fails the delivery as abandoned and tells OnAbandoned.
-func (c *Client) abandonDelivery(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, a Abandoned) (Next, error) {
-	next, err := c.failDelivery(ctx, tx, id, attempts, dbsqlc.DeliveryFailureAbandoned, now, a.Err)
+	d, err := c.queries.DeliveryFailed(ctx, c.on(tx), dbsqlc.DeliveryFailedParams{ID: id, Failure: &f, Attempts: attempts, Now: now})
 	if err != nil {
 		return Next{}, err
 	}
-	if c.hooks.OnAbandoned != nil {
-		if err := c.hooks.OnAbandoned(ctx, tx, a); err != nil {
+	if c.hooks.OnFailed != nil {
+		if err := c.hooks.OnFailed(ctx, tx, Failed{
+			Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
+			Failure: DeliveryFailure(f), Err: cause,
+		}); err != nil {
 			return Next{}, err
 		}
 	}
-	return next, nil
+	return Next{Kind: Done, Err: fmt.Errorf("herald: delivery failed (%s): %w", f, cause)}, nil
 }
 
 // disable disables the attempt's endpoint for state, and tells OnDisabled, if the endpoint

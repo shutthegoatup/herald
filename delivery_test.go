@@ -514,16 +514,16 @@ func TestDetachKeepsTheDeadlineNotTheCancellation(t *testing.T) {
 	}
 }
 
-// An OnAbandoned that fails rolls the abandoning back, for the queue to try again.
-func TestOnAbandonedFailureKeepsTheDeliveryQueued(t *testing.T) {
+// An OnFailed that fails rolls the abandoning back, for the queue to try again.
+func TestOnFailedFailureKeepsTheDeliveryQueued(t *testing.T) {
 	t.Parallel()
-	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnAbandoned: func(context.Context, pgx.Tx, Abandoned) error {
+	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnFailed: func(context.Context, pgx.Tx, Failed) error {
 		return errors.New("notices unavailable")
 	}}})
 	createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	if err := c.Abandon(t.Context(), RunID(deliveryOf(t, c, id).RunID)); err == nil {
-		t.Error("Abandon with a failing OnAbandoned: no error")
+		t.Error("Abandon with a failing OnFailed: no error")
 	}
 	if d := deliveryOf(t, c, id); d.Status != "queued" {
 		t.Errorf("delivery %+v, want still queued", d)
@@ -553,20 +553,20 @@ func runUntilSettled(t testing.TB, c *Client, clock *testClock, id MessageID) ti
 	return 0
 }
 
-type abandonedLog struct {
+type failedLog struct {
 	mu    sync.Mutex
-	seen  []Abandoned
+	seen  []Failed
 	err   error
 	tried int
 }
 
-func (l *abandonedLog) calls() int {
+func (l *failedLog) calls() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.tried
 }
 
-func (l *abandonedLog) hook(_ context.Context, _ pgx.Tx, a Abandoned) error {
+func (l *failedLog) hook(_ context.Context, _ pgx.Tx, a Failed) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.tried++
@@ -577,7 +577,7 @@ func (l *abandonedLog) hook(_ context.Context, _ pgx.Tx, a Abandoned) error {
 	return nil
 }
 
-func (l *abandonedLog) list() []Abandoned {
+func (l *failedLog) list() []Failed {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return slices.Clone(l.seen)
@@ -595,10 +595,10 @@ func attemptOnce(ctx context.Context, c *Client, run RunID) (Next, error) {
 // further and further apart, and abandoned once that has gone on for FaultLimit.
 func TestAnUnrecordedSendIsSentLessOftenThenAbandoned(t *testing.T) {
 	t.Parallel()
-	var told abandonedLog
+	var told failedLog
 	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{
-		OnDisabled:  func(context.Context, pgx.Tx, Endpoint) error { return errors.New("notices unavailable") },
-		OnAbandoned: told.hook,
+		OnDisabled: func(context.Context, pgx.Tx, Endpoint) error { return errors.New("notices unavailable") },
+		OnFailed:   told.hook,
 	}})
 	r := newReceiver(t, always(http.StatusGone))
 	createAt(t, c, "t", r.URL, AllEvents)
@@ -615,7 +615,7 @@ func TestAnUnrecordedSendIsSentLessOftenThenAbandoned(t *testing.T) {
 		t.Errorf("%d requests in %v, want them further apart the longer it went on", n, took)
 	}
 	if got := told.list(); len(got) != 1 || !errors.Is(got[0].Err, errUnrecorded) {
-		t.Errorf("OnAbandoned told %+v, want it once, as never recorded", got)
+		t.Errorf("OnFailed told %+v, want it once, as never recorded", got)
 	}
 }
 
@@ -683,14 +683,14 @@ func TestAResendStartsTheFaultClockAfresh(t *testing.T) {
 	}
 }
 
-// An OnAbandoned that fails on the way to abandoning a delivery for faults rolls it back,
+// An OnFailed that fails on the way to abandoning a delivery for faults rolls it back,
 // for the queue to try again.
-func TestOnAbandonedFailureOnAFaultKeepsTheDeliveryQueued(t *testing.T) {
+func TestOnFailedFailureOnAFaultKeepsTheDeliveryQueued(t *testing.T) {
 	t.Parallel()
-	told := abandonedLog{err: errors.New("notices unavailable")}
+	told := failedLog{err: errors.New("notices unavailable")}
 	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{
 		StillWanted: func(context.Context, Wanted) (bool, error) { return false, errors.New("store unavailable") },
-		OnAbandoned: told.hook,
+		OnFailed:    told.hook,
 	}})
 	createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
@@ -702,7 +702,7 @@ func TestOnAbandonedFailureOnAFaultKeepsTheDeliveryQueued(t *testing.T) {
 		clock.Advance(defaultFaultLimit + time.Minute)
 	}
 	if d := deliveryOf(t, c, id); d.Status != "queued" || len(told.list()) != 0 || told.calls() != 1 {
-		t.Errorf("delivery %+v, OnAbandoned called %d times; want still queued, the hook tried once", d, told.calls())
+		t.Errorf("delivery %+v, OnFailed called %d times; want still queued, the hook tried once", d, told.calls())
 	}
 }
 
@@ -720,11 +720,11 @@ func TestFaultsThatKeepComingAreAbandoned(t *testing.T) {
 	}
 }
 
-// One run's OnAbandoned failing holds up none of the others Abandon is given.
+// One run's OnFailed failing holds up none of the others Abandon is given.
 func TestAbandonAbandonsEachRunAlone(t *testing.T) {
 	t.Parallel()
 	var poisoned MessageID
-	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnAbandoned: func(_ context.Context, _ pgx.Tx, a Abandoned) error {
+	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnFailed: func(_ context.Context, _ pgx.Tx, a Failed) error {
 		if a.Message == poisoned {
 			return errors.New("no such tenant")
 		}
@@ -753,7 +753,7 @@ func TestAFaultAtTheDeadlineStillCounts(t *testing.T) {
 	id := publish(t, c, "t", "a", nil)
 	run := RunID(deliveryOf(t, c, id).RunID)
 	attempt := func() error {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond) // past reading the delivery, to the hook
 		defer cancel()
 		_, err := c.Attempt(ctx, run)
 		return err
@@ -896,7 +896,7 @@ func TestFailingToRecordUnwantedIsAFault(t *testing.T) {
 	id := publish(t, c, "t", "a", nil)
 	run := RunID(deliveryOf(t, c, id).RunID)
 	attempt := func() error {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond) // past reading the delivery, to the hook
 		defer cancel()
 		_, err := c.Attempt(ctx, run)
 		return err
@@ -985,5 +985,135 @@ func TestQuietForAllowsForFaultLimit(t *testing.T) {
 	}
 	if got, want := quietFor(r, -1), 3*time.Hour; got != want {
 		t.Errorf("quietFor never abandoning = %v, want %v", got, want)
+	}
+}
+
+type endpointLog struct {
+	mu   sync.Mutex
+	seen []Endpoint
+	err  error
+}
+
+func (l *endpointLog) hook(_ context.Context, _ pgx.Tx, e Endpoint) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return l.err
+	}
+	l.seen = append(l.seen, e)
+	return nil
+}
+
+func (l *endpointLog) len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.seen)
+}
+
+// The application is told when an endpoint begins failing, once a spell, of each
+// delivery that fails for good and why, and when the endpoint recovers.
+func TestTheApplicationIsToldOfFailures(t *testing.T) {
+	t.Parallel()
+	var failing, recovered endpointLog
+	var failed failedLog
+	c, clock := newDeliveryClient(t, Config{
+		Retry: &webhooks.Retry{Schedule: []time.Duration{}},
+		Hooks: Hooks{OnFailing: failing.hook, OnRecovered: recovered.hook, OnFailed: failed.hook},
+	})
+	r := newReceiver(t, func(n int) (int, string) {
+		if n <= 3 {
+			return http.StatusInternalServerError, ""
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	send := func() MessageID {
+		t.Helper()
+		id := publish(t, c, "t", "a", nil)
+		if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, id).RunID)); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first := send()
+	send()
+	if failing.len() != 1 || failing.seen[0].ID != e.ID || failing.seen[0].FailingSince.IsZero() {
+		t.Errorf("after two failures, OnFailing told %+v, want the endpoint once, failing", failing.seen)
+	}
+	if got := failed.list(); len(got) != 2 || got[0].Message != first || got[0].Failure != FailureExhausted || got[0].Err == nil {
+		t.Errorf("OnFailed told %+v, want both deliveries, exhausted, with why", got)
+	}
+	clock.Advance(quietFor(c.retry, c.faultLimit) + time.Minute)
+	send()
+	if failing.len() != 2 {
+		t.Errorf("a failure after going quiet: OnFailing told %d times, want a second spell", failing.len())
+	}
+	if recovered.len() != 0 {
+		t.Fatalf("OnRecovered told %+v before any success", recovered.seen)
+	}
+	send()
+	send()
+	if recovered.len() != 1 || recovered.seen[0].ID != e.ID || !recovered.seen[0].FailingSince.IsZero() {
+		t.Errorf("OnRecovered told %+v, want the endpoint once, no longer failing", recovered.seen)
+	}
+}
+
+// OnFailed is told why for each way a delivery fails, a test message's among them.
+func TestOnFailedSaysWhy(t *testing.T) {
+	t.Parallel()
+	var failed failedLog
+	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{
+		OnFailed:    failed.hook,
+		StillWanted: func(context.Context, Wanted) (bool, error) { return false, nil },
+	}})
+	r := newReceiver(t, always(http.StatusGone))
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	unwanted := publish(t, c, "t", "a", nil)
+	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, unwanted).RunID)); err != nil {
+		t.Fatal(err)
+	}
+	test, err := c.SendTest(t.Context(), "t", e.ID, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, test).RunID)); err != nil {
+		t.Fatal(err)
+	}
+	got := failed.list()
+	if len(got) != 2 || got[0].Failure != FailureUnwanted || got[0].Test || got[1].Failure != FailureGone || !got[1].Test || got[1].Message != test {
+		t.Errorf("OnFailed told %+v, want unwanted, then the test message gone", got)
+	}
+}
+
+// OnFailing or OnRecovered failing rolls the attempt's record back, for it to be made again.
+func TestEndpointHookFailuresRollTheRecordBack(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		status int
+		hooks  func(*endpointLog) Hooks
+	}{
+		{"OnFailing", http.StatusInternalServerError, func(l *endpointLog) Hooks { return Hooks{OnFailing: l.hook} }},
+		{"OnRecovered", http.StatusOK, func(l *endpointLog) Hooks { return Hooks{OnRecovered: l.hook} }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			l := &endpointLog{err: errors.New("notices unavailable")}
+			c, _ := newDeliveryClient(t, Config{Hooks: tt.hooks(l)})
+			r := newReceiver(t, always(tt.status))
+			e, _ := createAt(t, c, "t", r.URL, AllEvents)
+			if tt.status == http.StatusOK { // failing, to recover
+				if _, err := pool(t).Exec(t.Context(), "UPDATE "+c.Schema()+".endpoint SET failing_since = now(), last_failed_at = now() WHERE id = $1", e.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := publish(t, c, "t", "a", nil)
+			if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, id).RunID)); err == nil {
+				t.Error("no error from the attempt whose hook failed")
+			}
+			if d := deliveryOf(t, c, id); d.Status != "queued" || d.Attempts != 0 {
+				t.Errorf("delivery %+v, want nothing recorded", d)
+			}
+		})
 	}
 }

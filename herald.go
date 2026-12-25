@@ -60,23 +60,38 @@ type Hooks struct {
 	// herald's own, and the attempt is made again later: see FaultWait.
 	StillWanted func(ctx context.Context, m Wanted) (bool, error)
 
-	// OnAbandoned is told, in the transaction that fails it, of a delivery herald gave up
-	// on through no fault of its endpoint's: herald's own faults held it up for
-	// Config.FaultLimit, or its queue gave up on a worker that kept dying. An error rolls
-	// the transaction back and herald tries again later. RecoverFailed sends abandoned
+	// OnFailed is told, in the transaction that fails it, of each delivery that fails for
+	// good, a test message's among them. Its Failure says why: FailureAbandoned is one
+	// herald gave up on through no fault of its endpoint's, as its own faults held it up for
+	// Config.FaultLimit or its queue gave up on a worker that kept dying. An error rolls the
+	// transaction back and herald tries again later. RecoverFailed and Resend send failed
 	// deliveries again.
-	OnAbandoned func(ctx context.Context, tx pgx.Tx, a Abandoned) error
+	OnFailed func(ctx context.Context, tx pgx.Tx, f Failed) error
+
+	// OnFailing is told, in the transaction of the attempt, when an endpoint begins
+	// failing: its first failed attempt, or its first since it went quiet long enough for
+	// its failure clock to restart. Its FailingSince is when. It comes once a spell, so an
+	// application can warn the endpoint's owner before Config.DisableAfter disables it. An
+	// error rolls the transaction back, as OnDisabled's does.
+	OnFailing func(ctx context.Context, tx pgx.Tx, e Endpoint) error
+
+	// OnRecovered is told, in the transaction of the attempt, when an endpoint that was
+	// failing accepts a delivery, ending the spell OnFailing told of. An error rolls the
+	// transaction back, as OnDisabled's does.
+	OnRecovered func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 }
 
-// Abandoned is a delivery OnAbandoned is told of.
-type Abandoned struct {
+// Failed is a delivery OnFailed is told of.
+type Failed struct {
 	Tenant    Tenant
 	Endpoint  EndpointID
 	Message   MessageID
 	EventType EventType
 	// Test says it was a test message's, sent with SendTest.
 	Test bool
-	// Err is why.
+	// Failure says why it failed.
+	Failure DeliveryFailure
+	// Err is the error behind it, such as the last attempt's.
 	Err error
 }
 

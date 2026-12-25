@@ -80,11 +80,13 @@ func (q *Queries) DeliveryDelivered(ctx context.Context, db DBTX, arg DeliveryDe
 	return err
 }
 
-const deliveryFailed = `-- name: DeliveryFailed :exec
-UPDATE /* TEMPLATE: schema */delivery SET
+const deliveryFailed = `-- name: DeliveryFailed :one
+UPDATE /* TEMPLATE: schema */delivery AS d SET
     status = 'failed', failure = $1, attempts = $2, updated_at = $3,
     posted_at = NULL, unrecorded = 0, faulting_since = NULL
-WHERE id = $4
+FROM /* TEMPLATE: schema */message AS m
+WHERE d.id = $4 AND m.id = d.message_id
+RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type, m.test
 `
 
 type DeliveryFailedParams struct {
@@ -94,14 +96,30 @@ type DeliveryFailedParams struct {
 	ID       uuid.UUID
 }
 
-func (q *Queries) DeliveryFailed(ctx context.Context, db DBTX, arg DeliveryFailedParams) error {
-	_, err := db.Exec(ctx, deliveryFailed,
+type DeliveryFailedRow struct {
+	MessageID  string
+	EndpointID uuid.UUID
+	Tenant     string
+	EventType  string
+	Test       bool
+}
+
+func (q *Queries) DeliveryFailed(ctx context.Context, db DBTX, arg DeliveryFailedParams) (DeliveryFailedRow, error) {
+	row := db.QueryRow(ctx, deliveryFailed,
 		arg.Failure,
 		arg.Attempts,
 		arg.Now,
 		arg.ID,
 	)
-	return err
+	var i DeliveryFailedRow
+	err := row.Scan(
+		&i.MessageID,
+		&i.EndpointID,
+		&i.Tenant,
+		&i.EventType,
+		&i.Test,
+	)
+	return i, err
 }
 
 const deliveryRetrying = `-- name: DeliveryRetrying :exec
@@ -237,7 +255,36 @@ func (q *Queries) DisableEndpointFor(ctx context.Context, db DBTX, arg DisableEn
 	return i, err
 }
 
+const endpointByID = `-- name: EndpointByID :one
+SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision FROM /* TEMPLATE: schema */endpoint WHERE id = $1
+`
+
+func (q *Queries) EndpointByID(ctx context.Context, db DBTX, id uuid.UUID) (Endpoint, error) {
+	row := db.QueryRow(ctx, endpointByID, id)
+	var i Endpoint
+	err := row.Scan(
+		&i.ID,
+		&i.Tenant,
+		&i.Url,
+		&i.Description,
+		&i.EventTypes,
+		&i.State,
+		&i.StateChangedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.FailingSince,
+		&i.LastFailedAt,
+		&i.Revision,
+	)
+	return i, err
+}
+
 const endpointFailing = `-- name: EndpointFailing :one
+WITH before AS (
+    SELECT b.failing_since, b.last_failed_at FROM /* TEMPLATE: schema */endpoint AS b
+    WHERE b.id = $3 AND b.revision = $4
+    FOR NO KEY UPDATE
+)
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     failing_since = CASE
         WHEN e.failing_since IS NULL OR e.last_failed_at < $1::timestamptz - $2::interval
@@ -245,10 +292,12 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
         ELSE e.failing_since
     END,
     last_failed_at = $1::timestamptz
+FROM before AS o
 WHERE e.id = $3 AND e.revision = $4
 RETURNING coalesce(
     e.failing_since <= $1::timestamptz - $5::interval, false
-)::boolean AS overdue
+)::boolean AS overdue,
+coalesce(o.failing_since IS NULL OR o.last_failed_at < $1::timestamptz - $2::interval, false)::boolean AS started
 `
 
 type EndpointFailingParams struct {
@@ -259,10 +308,15 @@ type EndpointFailingParams struct {
 	DisableAfter *time.Duration
 }
 
+type EndpointFailingRow struct {
+	Overdue bool
+	Started bool
+}
+
 // Starts the endpoint's failure clock, or restarts it if the endpoint went quiet for
-// longer than quiet since it last failed, and says whether it has run for disable_after;
-// a null disable_after never disables.
-func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFailingParams) (bool, error) {
+// longer than quiet since it last failed, and says whether it has run for disable_after,
+// and whether this started it; a null disable_after never disables.
+func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFailingParams) (EndpointFailingRow, error) {
 	row := db.QueryRow(ctx, endpointFailing,
 		arg.Now,
 		arg.Quiet,
@@ -270,9 +324,9 @@ func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFail
 		arg.Seen,
 		arg.DisableAfter,
 	)
-	var overdue bool
-	err := row.Scan(&overdue)
-	return overdue, err
+	var i EndpointFailingRow
+	err := row.Scan(&i.Overdue, &i.Started)
+	return i, err
 }
 
 const endpointStateShared = `-- name: EndpointStateShared :one
@@ -304,10 +358,11 @@ func (q *Queries) EndpointStateShared(ctx context.Context, db DBTX, arg Endpoint
 	return i, err
 }
 
-const endpointSucceeded = `-- name: EndpointSucceeded :exec
+const endpointSucceeded = `-- name: EndpointSucceeded :many
 
 UPDATE /* TEMPLATE: schema */endpoint SET failing_since = NULL
 WHERE id = $1 AND revision = $2 AND failing_since IS NOT NULL
+RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision
 `
 
 type EndpointSucceededParams struct {
@@ -317,9 +372,38 @@ type EndpointSucceededParams struct {
 
 // An attempt's outcome counts against its endpoint only if the endpoint hasn't changed
 // since the attempt read it (revision = seen): a new URL starts afresh.
-func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSucceededParams) error {
-	_, err := db.Exec(ctx, endpointSucceeded, arg.ID, arg.Seen)
-	return err
+// Stops the endpoint's failure clock; the endpoint if it was running.
+func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSucceededParams) ([]Endpoint, error) {
+	rows, err := db.Query(ctx, endpointSucceeded, arg.ID, arg.Seen)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Endpoint
+	for rows.Next() {
+		var i Endpoint
+		if err := rows.Scan(
+			&i.ID,
+			&i.Tenant,
+			&i.Url,
+			&i.Description,
+			&i.EventTypes,
+			&i.State,
+			&i.StateChangedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.FailingSince,
+			&i.LastFailedAt,
+			&i.Revision,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const insertAttempt = `-- name: InsertAttempt :exec

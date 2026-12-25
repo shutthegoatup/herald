@@ -73,23 +73,32 @@ UPDATE /* TEMPLATE: schema */delivery SET
     posted_at = NULL, unrecorded = 0, faulting_since = NULL
 WHERE id = @id;
 
--- name: DeliveryFailed :exec
-UPDATE /* TEMPLATE: schema */delivery SET
+-- name: DeliveryFailed :one
+UPDATE /* TEMPLATE: schema */delivery AS d SET
     status = 'failed', failure = @failure, attempts = @attempts, updated_at = @now,
     posted_at = NULL, unrecorded = 0, faulting_since = NULL
-WHERE id = @id;
+FROM /* TEMPLATE: schema */message AS m
+WHERE d.id = @id AND m.id = d.message_id
+RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type, m.test;
 
 -- An attempt's outcome counts against its endpoint only if the endpoint hasn't changed
 -- since the attempt read it (revision = seen): a new URL starts afresh.
 
--- name: EndpointSucceeded :exec
+-- name: EndpointSucceeded :many
+-- Stops the endpoint's failure clock; the endpoint if it was running.
 UPDATE /* TEMPLATE: schema */endpoint SET failing_since = NULL
-WHERE id = @id AND revision = @seen AND failing_since IS NOT NULL;
+WHERE id = @id AND revision = @seen AND failing_since IS NOT NULL
+RETURNING *;
 
 -- name: EndpointFailing :one
 -- Starts the endpoint's failure clock, or restarts it if the endpoint went quiet for
--- longer than quiet since it last failed, and says whether it has run for disable_after;
--- a null disable_after never disables.
+-- longer than quiet since it last failed, and says whether it has run for disable_after,
+-- and whether this started it; a null disable_after never disables.
+WITH before AS (
+    SELECT b.failing_since, b.last_failed_at FROM /* TEMPLATE: schema */endpoint AS b
+    WHERE b.id = sqlc.arg('id') AND b.revision = sqlc.arg('seen')
+    FOR NO KEY UPDATE
+)
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     failing_since = CASE
         WHEN e.failing_since IS NULL OR e.last_failed_at < sqlc.arg('now')::timestamptz - sqlc.arg('quiet')::interval
@@ -97,10 +106,12 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
         ELSE e.failing_since
     END,
     last_failed_at = sqlc.arg('now')::timestamptz
+FROM before AS o
 WHERE e.id = sqlc.arg('id') AND e.revision = sqlc.arg('seen')
 RETURNING coalesce(
     e.failing_since <= sqlc.arg('now')::timestamptz - sqlc.narg('disable_after')::interval, false
-)::boolean AS overdue;
+)::boolean AS overdue,
+coalesce(o.failing_since IS NULL OR o.last_failed_at < sqlc.arg('now')::timestamptz - sqlc.arg('quiet')::interval, false)::boolean AS started;
 
 -- name: DisableEndpointFor :one
 -- herald's own disabling, of an endpoint still enabled and unchanged; no row otherwise.
@@ -213,3 +224,6 @@ WHERE run_id = @run_id AND status = 'queued' AND attempts = @attempts;
 
 -- name: QueuedRuns :many
 SELECT run_id FROM /* TEMPLATE: schema */delivery WHERE run_id = ANY(@run_ids::uuid[]) AND status = 'queued';
+
+-- name: EndpointByID :one
+SELECT * FROM /* TEMPLATE: schema */endpoint WHERE id = @id;
