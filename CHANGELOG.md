@@ -2,14 +2,16 @@
 
 ## Unreleased
 
-- `heralddrover`: `Declare` pins what herald relies on. An application's drover queue defaults
-  could set a time limit, which cut slow endpoints short as herald's fault, never counted
-  against them, until their deliveries were abandoned.
-- `herald`: requests are signed at the database's time, as their envelopes are, so a host
-  whose clock is off doesn't get refused by receivers and counted against them.
-- `herald`: creating, updating or enabling an endpoint waits for the tenant's publishes in
-  flight. One that read the endpoints as they were could commit after, out of sight of a
-  `ReplayMissing` run just after the change.
+- `heralddrover`: `Declare` pins the queue settings herald relies on: no time limit, a
+  minute's lease, `FaultWait` between lost runs, and no limit on what runs. Taken from an
+  application's drover queue defaults, a time limit cut slow endpoints short as herald's
+  fault, never counted against them; a long lease or retry delay left a dead worker's
+  deliveries for as long. The abandon queue still takes a default `DeadLetter`.
+- `herald`: requests are signed at the database's time, as their envelopes are, moved on by
+  the time `Prepare` spent, so a host whose clock is off doesn't get refused by receivers
+  and counted against them.
+- `herald`: enabling an endpoint waits for a publish holding it as disabled. Committing
+  after, its message was out of sight of a `ReplayMissing` run just after enabling.
 - `webhooks`: a name is refused as a private address only if every address it resolves to
   is. One with a public address that failed to answer is that failure, and is retried,
   where it failed the delivery for good.

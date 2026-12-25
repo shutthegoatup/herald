@@ -326,3 +326,18 @@ func TestPrepareSignsAtTheDatabasesTime(t *testing.T) {
 		t.Errorf("webhook-timestamp %s, want %s", got, want)
 	}
 }
+
+// Time spent preparing, as in a slow StillWanted, moves the signature on with it.
+func TestPrepareSignsAfterStillWanted(t *testing.T) {
+	t.Parallel()
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, Wanted) (bool, error) {
+		time.Sleep(1100 * time.Millisecond)
+		return true, nil
+	}}})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	req := prepared(t, c, deliveryOf(t, c, id).RunID)
+	if got, want := req.Header.Get("webhook-timestamp"), strconv.FormatInt(clock.Now().Unix()+1, 10); got != want {
+		t.Errorf("webhook-timestamp %s, want %s: a second on from when the delivery was read", got, want)
+	}
+}

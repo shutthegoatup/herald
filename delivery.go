@@ -45,9 +45,6 @@ func (c *Client) Publish(ctx context.Context, tenant Tenant, eventType EventType
 	}
 	var id MessageID
 	err := c.inTx(ctx, func(tx pgx.Tx) error {
-		if err := c.queries.HoldTenantEndpoints(ctx, c.on(tx), string(tenant)); err != nil {
-			return err
-		}
 		subscribed, err := c.queries.SubscribedEndpoints(ctx, c.on(tx), dbsqlc.SubscribedEndpointsParams{
 			Tenant: string(tenant), EventType: string(eventType), Now: c.clock(),
 		})
@@ -152,6 +149,7 @@ func (c *Client) MaxAttempts() int {
 // does next. An error is herald's own: see FaultWait.
 func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	d, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: uuid.UUID(run), Now: c.clock()})
+	read := time.Now()
 	if errors.Is(err, pgx.ErrNoRows) {
 		return settled(Next{Kind: Done}) // sent again since, or deleted with its endpoint or message
 	}
@@ -200,8 +198,9 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return Prepared{}, err
 	}
 	// The database's clock, as the envelope's: a receiver checks the time against its own,
-	// and a host's clock may be off.
-	signed := d.Now
+	// and a host's clock may be off. Moved on by the time spent since it was read, such
+	// as in StillWanted, so the signature isn't stale when it's sent.
+	signed := d.Now.Add(time.Since(read))
 	h, err := webhooks.Sign(d.MessageID, signed, d.Body, secrets)
 	if err == nil {
 		// Checked here too, so a worker's Sender can't post where this client's wouldn't.

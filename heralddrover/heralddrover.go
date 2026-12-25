@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/shutthegoatup/drover"
@@ -27,6 +28,10 @@ type Config struct {
 	// slog.Default().
 	Logger *slog.Logger
 }
+
+// lease is how long a worker holds a run without a heartbeat: how long a dead worker's
+// delivery waits to be run again.
+const lease = time.Minute
 
 // crashAllowance is how many runs drover may count as failed that herald didn't, such as
 // a worker that died mid-attempt, before it gives up on one.
@@ -71,18 +76,27 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 // schedule. Run it after migrating drover, and again when the schedule changes.
 func (q *Queue) Declare(ctx context.Context, c *herald.Client) error {
 	// What herald relies on is set here, not left to the application's queue defaults: a
-	// time limit would cut an endpoint short as herald's fault, never the endpoint's.
-	if err := q.drover.DeclareQueue(ctx, q.abandoned(), drover.QueueConfig{
-		MaxAttempts: crashAllowance,
-		TimeLimit:   -1,
-	}); err != nil {
+	// time limit would cut an endpoint short as herald's fault, never the endpoint's; a long
+	// lease or retry delay would leave a dead worker's delivery for as long; a limit on what
+	// runs would hold every tenant's deliveries behind one slow endpoint. The abandon queue
+	// still takes the application's DeadLetter, which drover can't unset.
+	pinned := func(cfg drover.QueueConfig) drover.QueueConfig {
+		cfg.RetryDelay = herald.FaultWait
+		cfg.Backoff = drover.Constant
+		cfg.RetryDelayMax = herald.FaultWait
+		cfg.Lease = lease
+		cfg.TimeLimit = -1
+		cfg.MaxRunning = -1
+		cfg.RateLimit = -1
+		return cfg
+	}
+	if err := q.drover.DeclareQueue(ctx, q.abandoned(), pinned(drover.QueueConfig{MaxAttempts: crashAllowance})); err != nil {
 		return err
 	}
-	return q.drover.DeclareQueue(ctx, q.name, drover.QueueConfig{
+	return q.drover.DeclareQueue(ctx, q.name, pinned(drover.QueueConfig{
 		MaxAttempts: c.MaxAttempts() + crashAllowance,
 		DeadLetter:  q.abandoned(),
-		TimeLimit:   -1,
-	})
+	}))
 }
 
 // Register has the worker run d's attempts and fail what drover gives up on. d is a
@@ -105,10 +119,7 @@ func (r runner) attempt(ctx context.Context, j *drover.Job[job]) error {
 	if err == nil {
 		return result(next)
 	}
-	switch cause := context.Cause(ctx); {
-	case errors.Is(cause, drover.ErrTimeLimit):
-		return cause
-	case errors.Is(cause, drover.ErrShutdown):
+	if errors.Is(context.Cause(ctx), drover.ErrShutdown) {
 		return drover.Snooze(0)
 	}
 	// drover counts claims less failures: every time a run was given back uncounted.

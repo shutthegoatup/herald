@@ -177,18 +177,18 @@ func dialer(o Options) func(ctx context.Context, network, address string) (net.C
 	if o.AllowPrivate {
 		return (&net.Dialer{Timeout: o.DialTimeout}).DialContext
 	}
-	return guardedDialer(o.DialTimeout, guard.Safe)
+	return guardedDialer(o.DialTimeout, nil, guard.Safe)
 }
 
 // guardedDialer dials only the addresses safe allows. A name whose every address it
 // refuses is ErrPrivateAddress, which fails a delivery for good; one with an address it
 // allowed but couldn't reach is the reachable address's failure, and is retried.
-func guardedDialer(timeout time.Duration, safe func(network, address string, conn syscall.RawConn) error) func(ctx context.Context, network, address string) (net.Conn, error) {
+func guardedDialer(timeout time.Duration, resolver *net.Resolver, safe func(network, address string, conn syscall.RawConn) error) func(ctx context.Context, network, address string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		// The dialer tries each address a name resolves to and reports only the last
 		// failure, so what the guard decides is noted as it happens.
 		var refused, allowed atomic.Bool
-		d := net.Dialer{Timeout: timeout, Control: func(network, address string, conn syscall.RawConn) error {
+		d := net.Dialer{Timeout: timeout, Resolver: resolver, Control: func(network, address string, conn syscall.RawConn) error {
 			err := safe(network, address, conn)
 			if err != nil {
 				refused.Store(true)

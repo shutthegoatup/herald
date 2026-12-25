@@ -398,16 +398,20 @@ func TestPublishHoldsOffADelete(t *testing.T) {
 // awaitLockWait returns once a session is waiting on a lock in a statement on c's schema.
 func awaitLockWait(t testing.TB, c *Client) {
 	t.Helper()
-	eventually(t, "a lock wait", func() bool {
-		var waiting bool
-		if err := pool(t).QueryRow(context.Background(), `SELECT EXISTS (
-			SELECT FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0
-		)`, c.Schema()).Scan(&waiting); err != nil {
-			t.Error(err)
-			return true
-		}
-		return waiting
-	})
+	eventually(t, "a lock wait", func() bool { return lockWaiting(t, c) })
+}
+
+// lockWaiting says a statement on the client's schema is waiting for a lock.
+func lockWaiting(t testing.TB, c *Client) bool {
+	t.Helper()
+	var waiting bool
+	if err := pool(t).QueryRow(context.Background(), `SELECT EXISTS (
+		SELECT FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND strpos(query, $1) > 0
+	)`, c.Schema()).Scan(&waiting); err != nil {
+		t.Error(err)
+		return true
+	}
+	return waiting
 }
 
 func TestNewURLStartsFailuresAfresh(t *testing.T) {
