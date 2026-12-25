@@ -26,7 +26,8 @@
   What drover gives up on goes through a dead-letter queue to `Abandon`.
 - `heraldriver`: herald's attempts on River. Retries are snoozes, so River counts only
   herald's own faults and lost runs. A run that fails its last attempt abandons its
-  delivery, and `SweepJob` abandons what River's rescuer discarded or someone cancelled.
+  delivery, and `SweepJob` abandons what River's rescuer discarded or someone cancelled. Jobs go to River's `herald` queue; every River client on the database must register
+  herald's workers and `SweepJob`, as River's leader runs the rescuer and periodic jobs.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,
   once per secret for rotation; `Sender` posts only to public addresses, follows no redirect,

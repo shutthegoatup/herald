@@ -137,14 +137,21 @@ func (c *Clock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// Sealer seals by reversing, bound to the owner. FailOpen makes Open fail.
-type Sealer struct{ FailOpen error }
+// Sealer seals by reversing, bound to the owner. FailOpen makes Open fail, after Opening
+// is called, if set.
+type Sealer struct {
+	FailOpen error
+	Opening  func()
+}
 
 func (s Sealer) Seal(_ context.Context, owner herald.SecretOwner, secret string) (string, error) {
 	return owner.Endpoint.String() + ":" + reverse(secret), nil
 }
 
 func (s Sealer) Open(_ context.Context, owner herald.SecretOwner, sealed string) (string, error) {
+	if s.Opening != nil {
+		s.Opening()
+	}
 	if s.FailOpen != nil {
 		return "", s.FailOpen
 	}

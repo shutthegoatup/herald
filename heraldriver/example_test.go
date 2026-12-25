@@ -28,7 +28,7 @@ func Example() {
 	// and its workers.
 	workers := river.NewWorkers()
 	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Queues:  map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 10}},
+		Queues:  map[string]river.QueueConfig{"herald": {MaxWorkers: 10}},
 		Workers: workers,
 	})
 	if err != nil {

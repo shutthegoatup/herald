@@ -34,6 +34,7 @@ func Run(t *testing.T, h Harness) {
 		{"DeletedEndpointsDeliveriesGo", deletedEndpointsDeliveriesGo},
 		{"ConcurrentFailuresDisableOnce", concurrentFailuresDisableOnce},
 		{"HeraldsFaultsWaitUncounted", heraldsFaultsWaitUncounted},
+		{"ASlowFaultWaitsFaultWaitFromItsEnd", aSlowFaultWaitsFaultWaitFromItsEnd},
 		{"OnDisabledFailureRetriesTheRecord", onDisabledFailureRetriesTheRecord},
 		{"GivingUpAbandonsTheDelivery", givingUpAbandonsTheDelivery},
 		{"FailureClockRestartsAfterAQuietSpell", failureClockRestartsAfterAQuietSpell},
@@ -352,6 +353,22 @@ func heraldsFaultsWaitUncounted(t *testing.T, h Harness) {
 	}
 	if d := s.delivery(id); d.Attempts != 0 || d.Status != "queued" || r.count() != 0 {
 		t.Errorf("delivery = %+v after %d requests", d, r.count())
+	}
+}
+
+func aSlowFaultWaitsFaultWaitFromItsEnd(t *testing.T, h Harness) {
+	var clock *Clock
+	s := newSuite(t, h, herald.Config{Sealer: Sealer{
+		FailOpen: errors.New("key ring unavailable"),
+		Opening:  func() { clock.Advance(time.Minute) }, // it took a minute to fail
+	}})
+	clock = s.clock
+	s.create("https://example.com/a", herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	run := s.waiting(id)
+	if want := s.clock.Now().Add(herald.FaultWait); run.At.Before(want) || run.At.After(want.Add(time.Minute)) {
+		t.Errorf("runs at %v, want about %v: FaultWait from when the fault came back", run.At, want)
 	}
 }
 

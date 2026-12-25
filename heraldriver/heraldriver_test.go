@@ -66,6 +66,7 @@ func (harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) her
 		t.Fatal(err)
 	}
 	q := New(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond})
+	q.now = now
 	return &testQueue{Queue: q, pool: pool, schema: schema, now: now}
 }
 
