@@ -18,16 +18,21 @@ import (
 
 func TestConformance(t *testing.T) { heraldtest.Run(t, harness{}) }
 
-type harness struct{}
+func TestConformanceRemote(t *testing.T) { heraldtest.Run(t, harness{remote: true}) }
+
+// harness runs the suite with the worker on herald's database, or, remote, with a worker
+// that reaches herald's halves of each attempt through JSON.
+type harness struct{ remote bool }
 
 // testQueue is a Queue on its own drover schema.
 type testQueue struct {
 	*Queue
-	pool *pgxpool.Pool
-	now  func() time.Time
+	pool   *pgxpool.Pool
+	now    func() time.Time
+	remote bool
 }
 
-func (harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
+func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
 	t.Helper()
 	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Now: now, Logger: heraldtest.Quiet})
 	if err != nil {
@@ -36,7 +41,7 @@ func (harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) her
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return &testQueue{Queue: New(d, Config{Logger: heraldtest.Quiet}), pool: pool, now: now}
+	return &testQueue{Queue: New(d, Config{Logger: heraldtest.Quiet}), pool: pool, now: now, remote: h.remote}
 }
 
 func (q *testQueue) Prepare(t testing.TB, c *herald.Client) {
@@ -54,7 +59,11 @@ func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
 		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
 		Logger:          heraldtest.Quiet,
 	})
-	q.Register(w, c, drover.Concurrency(concurrency))
+	var d herald.Deliverer = c
+	if q.remote {
+		d = heraldtest.Remote(t, c)
+	}
+	q.Register(w, d, drover.Concurrency(concurrency))
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()

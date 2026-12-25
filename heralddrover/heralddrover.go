@@ -79,17 +79,18 @@ func (q *Queue) Declare(ctx context.Context, c *herald.Client) error {
 	})
 }
 
-// Register has the worker run the client's attempts and fail what drover gives up on.
-// The worker's transport must be a *drover.Client: attempts read and write herald's
-// tables.
-func (q *Queue) Register(w *drover.Worker, c *herald.Client, opts ...drover.WorkOption) {
-	r := runner{client: c, logger: q.logger}
+// Register has the worker run d's attempts and fail what drover gives up on. d is a
+// *herald.Client, whose attempts need the worker on herald's database, or herald.Via one in
+// another process, for a worker that has no database, such as one on drover's HTTP
+// transport.
+func (q *Queue) Register(w *drover.Worker, d herald.Deliverer, opts ...drover.WorkOption) {
+	r := runner{client: d, logger: q.logger}
 	drover.Work(w, q.name, r.attempt, opts...)
 	drover.Work(w, q.abandoned(), r.abandon)
 }
 
 type runner struct {
-	client *herald.Client
+	client herald.Deliverer
 	logger *slog.Logger
 }
 

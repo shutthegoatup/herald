@@ -1,0 +1,226 @@
+package herald
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/shutthegoatup/herald/webhooks"
+)
+
+// An attempt has three halves: Prepare reads the delivery and signs it, the POST goes to
+// the endpoint, and Record records what came back. Prepare and Record need the database and,
+// for signing, the endpoint's secrets; the POST needs neither. A worker that has no database
+// makes attempts through [Via], with a [Remote] that reaches Prepare, Record and Abandon in
+// a process that has one. Every type that crosses between them has a JSON form.
+
+// RequestLifetime is how long a prepared Request may wait to be posted. Its signature
+// carries the time it was signed, which receivers check against theirs: the spec suggests
+// they refuse one five minutes old.
+const RequestLifetime = time.Minute
+
+// PreparedKind says what Prepare found.
+type PreparedKind int
+
+const (
+	// Post is an attempt to make: post Prepared.Request, then Record its result.
+	Post PreparedKind = iota + 1
+	// Settled is a run with nothing to post. Prepared.Next says what it does next.
+	Settled
+)
+
+func (k PreparedKind) String() string {
+	switch k {
+	case Post:
+		return "post"
+	case Settled:
+		return "settled"
+	}
+	return fmt.Sprintf("PreparedKind(%d)", int(k))
+}
+
+func (k PreparedKind) MarshalText() ([]byte, error) {
+	if k != Post && k != Settled {
+		return nil, fmt.Errorf("herald: no text for %v", k)
+	}
+	return []byte(k.String()), nil
+}
+
+func (k *PreparedKind) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "post":
+		*k = Post
+	case "settled":
+		*k = Settled
+	default:
+		return fmt.Errorf("herald: unknown prepared kind %q", text)
+	}
+	return nil
+}
+
+// Prepared is what Prepare found for a run.
+type Prepared struct {
+	Kind PreparedKind `json:"kind"`
+	// Request is the attempt to post, for Post.
+	Request Request `json:"request,omitzero"`
+	// Next is what the run does next, for Settled.
+	Next Next `json:"next,omitzero"`
+}
+
+// Request is a signed attempt at a delivery, ready to post.
+type Request struct {
+	URL    string      `json:"url"`
+	Header http.Header `json:"header"`
+	Body   []byte      `json:"body"`
+	// Expires is when the signature grows too old to post: see RequestLifetime.
+	Expires time.Time `json:"expires"`
+	// Ticket goes back to Record with the result.
+	Ticket Ticket `json:"ticket"`
+}
+
+// ErrExpired is the error of a Request posted after it expired. It is never posted.
+var ErrExpired = errors.New("herald: the request expired before it was posted")
+
+// Post posts the request with s, unless it has expired, when its Result is Cancelled.
+func (r Request) Post(ctx context.Context, s *webhooks.Sender) webhooks.Result {
+	if !time.Now().Before(r.Expires) {
+		return webhooks.Result{Outcome: webhooks.Cancelled, Err: ErrExpired}
+	}
+	return s.Post(ctx, r.URL, r.Header, r.Body)
+}
+
+// ErrInvalidTicket is the error of a Ticket that Prepare didn't make.
+var ErrInvalidTicket = errors.New("herald: the ticket is not one Prepare made")
+
+// Ticket says which attempt a result is of: the run, the attempts it saw, and the endpoint
+// and time as it saw them. Its text form is opaque.
+type Ticket struct {
+	run          RunID
+	seen         int32
+	endpointSeen int64
+	started      time.Time
+}
+
+func (t Ticket) MarshalText() ([]byte, error) {
+	if t.run == (RunID{}) {
+		return nil, ErrInvalidTicket
+	}
+	return fmt.Appendf(nil, "%s.%d.%d.%d", t.run, t.seen, t.endpointSeen, t.started.UnixMicro()), nil
+}
+
+func (t *Ticket) UnmarshalText(text []byte) error {
+	parts := strings.Split(string(text), ".")
+	if len(parts) != 4 {
+		return ErrInvalidTicket
+	}
+	run, err := ParseRunID(parts[0])
+	if err != nil {
+		return ErrInvalidTicket
+	}
+	seen, err1 := strconv.ParseInt(parts[1], 10, 32)
+	endpointSeen, err2 := strconv.ParseInt(parts[2], 10, 64)
+	started, err3 := strconv.ParseInt(parts[3], 10, 64)
+	if err := errors.Join(err1, err2, err3); err != nil || seen < 0 || endpointSeen < 0 {
+		return ErrInvalidTicket
+	}
+	*t = Ticket{run: run, seen: int32(seen), endpointSeen: endpointSeen, started: time.UnixMicro(started).UTC()}
+	return nil
+}
+
+// Remote reaches a Client's halves of an attempt, and Abandon, from a worker in another
+// process. A *Client is one, in its own process.
+type Remote interface {
+	Prepare(ctx context.Context, run RunID) (Prepared, error)
+	Record(ctx context.Context, t Ticket, res webhooks.Result) (Next, error)
+	Abandon(ctx context.Context, runs ...RunID) error
+}
+
+// Deliverer makes and abandons runs' attempts, for a queue's workers: a *Client, or what
+// Via returns.
+type Deliverer interface {
+	Attempt(ctx context.Context, run RunID) (Next, error)
+	Abandon(ctx context.Context, runs ...RunID) error
+}
+
+// Via makes attempts with r's Prepare and Record either side of a POST that s makes here,
+// as Client.Attempt does in one process. Prepare refuses a URL the Client's Sender
+// wouldn't post to, but only s sees the address it resolves to: give s the Options the
+// Client's Sender has.
+func Via(r Remote, s *webhooks.Sender) Deliverer { return via{r, s} }
+
+type via struct {
+	Remote
+	sender *webhooks.Sender
+}
+
+func (v via) Attempt(ctx context.Context, run RunID) (Next, error) {
+	p, err := v.Prepare(ctx, run)
+	if err != nil {
+		return Next{}, err
+	}
+	switch p.Kind {
+	case Settled:
+		return p.Next, nil
+	case Post:
+	default:
+		return Next{}, fmt.Errorf("herald: Prepare returned %v", p.Kind)
+	}
+	res := p.Request.Post(ctx, v.sender)
+	if res.Outcome == webhooks.Cancelled {
+		return Next{}, res.Err // not made: the run is made again
+	}
+	return v.Record(ctx, p.Request.Ticket, res)
+}
+
+func (k NextKind) MarshalText() ([]byte, error) {
+	if k != Done && k != Retry && k != Wait {
+		return nil, fmt.Errorf("herald: no text for %v", k)
+	}
+	return []byte(k.String()), nil
+}
+
+func (k *NextKind) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "done":
+		*k = Done
+	case "retry":
+		*k = Retry
+	case "wait":
+		*k = Wait
+	default:
+		return fmt.Errorf("herald: unknown next kind %q", text)
+	}
+	return nil
+}
+
+// nextJSON is Next's JSON form: After in nanoseconds, and an error as its text.
+type nextJSON struct {
+	Kind  NextKind `json:"kind"`
+	After int64    `json:"after_ns,omitzero"`
+	Error string   `json:"error,omitzero"`
+}
+
+func (n Next) MarshalJSON() ([]byte, error) {
+	w := nextJSON{Kind: n.Kind, After: n.After.Nanoseconds()}
+	if n.Err != nil {
+		w.Error = n.Err.Error()
+	}
+	return json.Marshal(w)
+}
+
+func (n *Next) UnmarshalJSON(b []byte) error {
+	var w nextJSON
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	*n = Next{Kind: w.Kind, After: time.Duration(w.After)}
+	if w.Error != "" {
+		n.Err = errors.New(w.Error)
+	}
+	return nil
+}

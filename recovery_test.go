@@ -9,7 +9,6 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/shutthegoatup/herald/internal/dbsqlc"
 	"github.com/shutthegoatup/herald/webhooks"
 )
 
@@ -299,19 +298,14 @@ func TestAnOldRunCantRecord(t *testing.T) {
 	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	old := deliveryOf(t, c, id)
-	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: old.RunID, Now: c.clock()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := prepared(t, c, old.RunID).Ticket
 	if err := c.Abandon(ctx, RunID(old.RunID)); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Resend(ctx, "t", e.ID, id); err != nil {
 		t.Fatal(err)
 	}
-	a := attempt{delivery: old.ID, run: RunID(old.RunID), endpoint: row.EndpointID, endpointSeen: row.EndpointRevision,
-		n: row.Attempts + 1, started: row.Now, res: webhooks.Result{Outcome: webhooks.Delivered, Status: 200}}
-	if next, err := c.recordAttempt(ctx, a, row.Attempts); err != nil || next.Kind != Wait {
+	if next, err := c.Record(ctx, ticket, webhooks.Result{Outcome: webhooks.Delivered, Status: 200}); err != nil || next.Kind != Wait {
 		t.Errorf("the old run's record = %+v, %v; want nothing recorded, and a look again", next, err)
 	}
 	if d := deliveryOf(t, c, id); d.Status != "queued" || d.Attempts != 0 {

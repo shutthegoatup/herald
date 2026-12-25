@@ -35,6 +35,13 @@
   one endpoint, whatever its state or subscriptions, once and uncounted. Each run of a
   delivery has its own `RunID`, which queues carry, so a run left over from before a
   resend acts on nothing.
+- `herald`: attempts in two processes. `Prepare` signs a run's attempt, or settles a run
+  with nothing to post; `Record` records the result its `Ticket` names. `Via` makes attempts
+  with the two either side of a POST, for a worker that reaches them through a `Remote`, and
+  `Attempt` is the same in one process. A prepared `Request` expires after
+  `RequestLifetime` and is never posted late. `Prepared`, `Request`, `Ticket`, `Next` and
+  `webhooks.Result` have JSON forms. The drivers' `Register` takes a `Deliverer`: a `Client`
+  or what `Via` returns.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,
   once per secret for rotation; `Sender` posts only to public addresses, follows no redirect,

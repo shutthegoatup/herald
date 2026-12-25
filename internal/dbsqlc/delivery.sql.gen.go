@@ -507,38 +507,43 @@ func (q *Queries) LockFailedDeliveries(ctx context.Context, db DBTX, arg LockFai
 
 const lockQueuedDelivery = `-- name: LockQueuedDelivery :one
 WITH clock AS (
-    SELECT coalesce($4::timestamptz, statement_timestamp()) AS now
+    SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
 )
-SELECT d.endpoint_id, c.now::timestamptz AS now
-FROM /* TEMPLATE: schema */delivery AS d, clock AS c
-WHERE d.id = $1 AND d.run_id = $2 AND d.status = 'queued' AND d.attempts = $3
+SELECT d.id, d.endpoint_id, d.round_base, m.test, c.now::timestamptz AS now
+FROM /* TEMPLATE: schema */delivery AS d
+JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
+CROSS JOIN clock AS c
+WHERE d.run_id = $1 AND d.status = 'queued' AND d.attempts = $2
 FOR UPDATE OF d
 `
 
 type LockQueuedDeliveryParams struct {
-	ID       uuid.UUID
 	RunID    uuid.UUID
 	Attempts int32
 	Now      *time.Time
 }
 
 type LockQueuedDeliveryRow struct {
+	ID         uuid.UUID
 	EndpointID uuid.UUID
+	RoundBase  int32
+	Test       bool
 	Now        time.Time
 }
 
-// Locks the delivery if it is still queued, on the run and with the attempts the caller
-// saw, so a re-run after a lost lease can't record an attempt twice. Lock order:
-// delivery, then endpoint.
+// Locks the run's delivery if it is still queued with the attempts the caller saw, so a
+// re-run after a lost lease can't record an attempt twice. Lock order: delivery, then
+// endpoint.
 func (q *Queries) LockQueuedDelivery(ctx context.Context, db DBTX, arg LockQueuedDeliveryParams) (LockQueuedDeliveryRow, error) {
-	row := db.QueryRow(ctx, lockQueuedDelivery,
-		arg.ID,
-		arg.RunID,
-		arg.Attempts,
-		arg.Now,
-	)
+	row := db.QueryRow(ctx, lockQueuedDelivery, arg.RunID, arg.Attempts, arg.Now)
 	var i LockQueuedDeliveryRow
-	err := row.Scan(&i.EndpointID, &i.Now)
+	err := row.Scan(
+		&i.ID,
+		&i.EndpointID,
+		&i.RoundBase,
+		&i.Test,
+		&i.Now,
+	)
 	return i, err
 }
 

@@ -39,15 +39,17 @@ CROSS JOIN clock AS c
 WHERE d.run_id = @run_id;
 
 -- name: LockQueuedDelivery :one
--- Locks the delivery if it is still queued, on the run and with the attempts the caller
--- saw, so a re-run after a lost lease can't record an attempt twice. Lock order:
--- delivery, then endpoint.
+-- Locks the run's delivery if it is still queued with the attempts the caller saw, so a
+-- re-run after a lost lease can't record an attempt twice. Lock order: delivery, then
+-- endpoint.
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
-SELECT d.endpoint_id, c.now::timestamptz AS now
-FROM /* TEMPLATE: schema */delivery AS d, clock AS c
-WHERE d.id = @id AND d.run_id = @run_id AND d.status = 'queued' AND d.attempts = @attempts
+SELECT d.id, d.endpoint_id, d.round_base, m.test, c.now::timestamptz AS now
+FROM /* TEMPLATE: schema */delivery AS d
+JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
+CROSS JOIN clock AS c
+WHERE d.run_id = @run_id AND d.status = 'queued' AND d.attempts = @attempts
 FOR UPDATE OF d;
 
 -- name: LockEndpointState :one
