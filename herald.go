@@ -87,6 +87,10 @@ type Config struct {
 	// Svix does. Default 5 days. Negative never disables one.
 	DisableAfter time.Duration
 
+	// Retention is how long Prune keeps a message, with its deliveries and attempts.
+	// Default 90 days, as Svix keeps them. Negative keeps them for ever.
+	Retention time.Duration
+
 	// Logger receives the errors herald recovers from by trying again later. Default
 	// slog.Default().
 	Logger *slog.Logger
@@ -109,6 +113,7 @@ type Config struct {
 const (
 	defaultRotationOverlap = 24 * time.Hour
 	defaultDisableAfter    = 5 * 24 * time.Hour
+	defaultRetention       = 90 * 24 * time.Hour
 )
 
 // Client stores endpoints, their secrets and the messages sent to them in one schema, and
@@ -131,6 +136,8 @@ type Client struct {
 	logger  *slog.Logger
 	now     func() time.Time
 	key     *ticketKey
+	// retention is negative to keep messages for ever.
+	retention time.Duration
 }
 
 // defaultKeepBody is how much of each answer the default Sender keeps, for an attempt's
@@ -162,6 +169,9 @@ func New(db DB, cfg Config) (*Client, error) {
 	case cfg.DisableAfter > 0:
 		disableAfter = &cfg.DisableAfter
 	}
+	if cfg.Retention == 0 {
+		cfg.Retention = defaultRetention
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -187,6 +197,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		sql:          newSchemaSQL(cfg.Schema),
 		sealer:       cfg.Sealer,
 		queue:        cfg.Queue,
+		retention:    cfg.Retention,
 		key:          &ticketKey{},
 		sender:       cfg.Sender,
 		retry:        retry,
