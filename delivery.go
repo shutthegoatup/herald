@@ -122,31 +122,44 @@ func (c *Client) Attempt(ctx context.Context, run RunID) (Next, error) {
 // Abandon fails the runs' deliveries as abandoned, those still queued on those runs: their
 // queue gave up on them. A queue calls it for each run it gives up on; a delivery that is
 // no longer queued, or was sent again since, is left alone, so calling it again is
-// harmless.
+// harmless. Each run is abandoned in its own transaction, so one that fails, as on an
+// OnAbandoned error, holds up none of the others.
 func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 	if len(runs) == 0 {
 		return nil
 	}
-	ids := make([]uuid.UUID, len(runs))
-	for i, r := range runs {
-		ids[i] = uuid.UUID(r)
-	}
-	return c.inTx(ctx, func(tx pgx.Tx) error {
-		gone, err := c.queries.AbandonDeliveries(ctx, c.on(tx), dbsqlc.AbandonDeliveriesParams{RunIds: ids, Now: c.clock()})
-		if err != nil || c.hooks.OnAbandoned == nil {
-			return err
-		}
-		for _, d := range gone {
-			if err := c.hooks.OnAbandoned(ctx, tx, Abandoned{
-				Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType),
-				Err: errQueueGaveUp,
-			}); err != nil {
+	var errs []error
+	for _, r := range runs {
+		err := c.inTx(ctx, func(tx pgx.Tx) error {
+			gone, err := c.queries.AbandonDelivery(ctx, c.on(tx), dbsqlc.AbandonDeliveryParams{RunID: uuid.UUID(r), Now: c.clock()})
+			if err != nil || c.hooks.OnAbandoned == nil {
 				return err
 			}
+			for _, d := range gone {
+				if err := c.hooks.OnAbandoned(ctx, tx, Abandoned{
+					Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
+					Err: errQueueGaveUp,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("herald: abandoning run %v: %w", r, err))
 		}
-		return nil
-	})
+	}
+	return errors.Join(errs...)
 }
+
+// unrecordedWait is how long to wait before sending again an attempt that was sent and
+// never recorded, given how long attempts have gone unrecorded: as long again, within
+// bounds.
+func unrecordedWait(unrecorded time.Duration) time.Duration {
+	return min(max(unrecorded, FaultWait), maxUnrecordedWait)
+}
+
+const maxUnrecordedWait = time.Hour
 
 // MaxAttempts is the most attempts one run of a delivery makes: the first and its retries.
 // A delivery sent again starts a new run.
@@ -176,14 +189,14 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	if wait := d.NextAttemptAt.Sub(d.Now); wait > 0 {
 		return settled(Next{Kind: Wait, After: wait}) // run early, as after a lost lease
 	}
-	// herald's own faults hold the delivery up, unwritten, so it stays due from when it was;
-	// past FaultLimit it's abandoned. One that can't be written to is left to try again.
-	fault := func(cause error) (Prepared, error) {
-		if c.faultLimit < 0 || d.Now.Sub(d.NextAttemptAt) <= c.faultLimit {
-			return Prepared{}, cause
-		}
+	// herald's own faults hold the delivery up from when the first began until an attempt
+	// is recorded, an attempt sent and never recorded among them; past FaultLimit it's
+	// abandoned.
+	since := cmp.Or(d.FaultingSince, d.PostedAt)
+	pastLimit := since != nil && c.faultLimit >= 0 && d.Now.Sub(*since) > c.faultLimit
+	abandon := func(cause error) (Prepared, error) {
 		a := Abandoned{
-			Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType),
+			Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
 			Err: fmt.Errorf("herald: faults held the delivery up for longer than FaultLimit: %w", cause),
 		}
 		next, err := c.record(ctx, run, d.Attempts, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, _ EndpointState) (Next, error) {
@@ -193,6 +206,24 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 			return Prepared{}, fmt.Errorf("%w; abandoning it: %w", cause, err)
 		}
 		return settled(next)
+	}
+	fault := func(cause error) (Prepared, error) {
+		if pastLimit {
+			return abandon(cause)
+		}
+		if err := c.queries.MarkFaulting(ctx, c.conn(), dbsqlc.MarkFaultingParams{ID: d.ID, Attempts: d.Attempts, Now: &d.Now}); err != nil {
+			return Prepared{}, fmt.Errorf("%w; marking it: %w", cause, err)
+		}
+		return Prepared{}, cause
+	}
+	if d.PostedAt != nil {
+		if pastLimit {
+			return abandon(errUnrecorded)
+		}
+		// Sent again, as at least once demands, but further apart the longer it goes on.
+		if wait := unrecordedWait(d.PostedAt.Sub(*since)) - d.Now.Sub(*d.PostedAt); wait > 0 {
+			return settled(Next{Kind: Wait, After: wait})
+		}
 	}
 	if !d.Test && c.hooks.StillWanted != nil {
 		wanted, err := c.hooks.StillWanted(ctx, Wanted{ID: MessageID(d.MessageID), Tenant: Tenant(d.Tenant), EventType: EventType(d.EventType), Body: bytes.Clone(d.Body)})
@@ -245,6 +276,13 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		}
 		return settled(next)
 	}
+	marked, err := c.queries.MarkPosting(ctx, c.conn(), dbsqlc.MarkPostingParams{ID: d.ID, Attempts: d.Attempts, Now: &d.Now})
+	if err != nil {
+		return fault(err) // nothing is sent that can't be known to have been
+	}
+	if marked == 0 {
+		return settled(Next{Kind: Wait}) // settled since it was read: look again
+	}
 	return Prepared{Kind: Post, Request: Request{
 		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: time.Now().Add(RequestLifetime), // this host's clock, as Post reads
 	}}, nil
@@ -254,6 +292,7 @@ func settled(next Next) (Prepared, error) { return Prepared{Kind: Settled, Next:
 
 var (
 	errQueueGaveUp      = errors.New("herald: the queue gave up on the delivery's run")
+	errUnrecorded       = errors.New("herald: the delivery was sent and never recorded")
 	errEndpointDisabled = errors.New("herald: the endpoint was disabled")
 	errUnwanted         = errors.New("herald: the message is no longer wanted")
 )

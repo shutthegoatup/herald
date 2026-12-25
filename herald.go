@@ -73,6 +73,8 @@ type Abandoned struct {
 	Endpoint  EndpointID
 	Message   MessageID
 	EventType EventType
+	// Test says it was a test message's, sent with SendTest.
+	Test bool
 	// Err is why.
 	Err error
 }
@@ -105,10 +107,11 @@ type Config struct {
 	DisableAfter time.Duration
 
 	// FaultLimit is how long herald's own faults, such as its Sealer, StillWanted or
-	// database failing, may hold a delivery up past when it was due before herald abandons
-	// it. Until then its queue waits FaultWait between runs and counts nothing, so an
-	// outage shorter than this delivers late, not never. Default 24 hours. Negative never
-	// abandons one.
+	// database failing, may hold a delivery up before herald abandons it, from the first
+	// until an attempt is recorded. An attempt that was sent and never recorded is one, and
+	// is sent again further apart the longer that goes on, from FaultWait to an hour. Until
+	// then its queue waits FaultWait between runs and counts nothing, so an outage shorter
+	// than this delivers late, not never. Default 24 hours. Negative never abandons one.
 	FaultLimit time.Duration
 
 	// Retention is how long Prune keeps a message, with its deliveries and attempts.

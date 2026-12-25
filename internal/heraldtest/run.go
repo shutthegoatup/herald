@@ -41,6 +41,7 @@ func Run(t *testing.T, h Harness) {
 		{"GivingUpAbandonsTheDelivery", givingUpAbandonsTheDelivery},
 		{"FaultsShorterThanFaultLimitDeliverLate", faultsShorterThanFaultLimitDeliverLate},
 		{"FaultsPastFaultLimitAbandon", faultsPastFaultLimitAbandon},
+		{"AFaultAfterABacklogAbandonsNothing", aFaultAfterABacklogAbandonsNothing},
 		{"FailureClockRestartsAfterAQuietSpell", failureClockRestartsAfterAQuietSpell},
 		{"SlowRetriesDontRestartTheFailureClock", slowRetriesDontRestartTheFailureClock},
 		{"OutcomesForAnOldURLDontCount", outcomesForAnOldURLDontCount},
@@ -461,6 +462,24 @@ func faultsShorterThanFaultLimitDeliverLate(t *testing.T, h Harness) {
 	if len(told.list()) != 0 || !s.endpoint(e.ID).FailingSince.IsZero() || r.count() != 1 {
 		t.Errorf("told %+v, endpoint %+v, %d requests: want it delivered once, uncounted", told.list(), s.endpoint(e.ID), r.count())
 	}
+}
+
+// The fault clock starts at the first fault: one after a day's backlog abandons nothing.
+func aFaultAfterABacklogAbandonsNothing(t *testing.T, h Harness) {
+	var failing atomic.Bool
+	s := newSuite(t, h, herald.Config{Sealer: Sealer{FailOpen: errors.New("key ring unavailable"), Failing: &failing}})
+	r := newReceiver(t, always(http.StatusOK))
+	s.create(r.URL, herald.AllEvents)
+	id := s.publish("a", nil)
+	s.clock.Advance(25 * time.Hour)
+	failing.Store(true)
+	s.work()
+	s.waiting(id)
+	if d := s.delivery(id); d.Status != "queued" {
+		t.Fatalf("after one fault, a day late: %+v, want still queued", d)
+	}
+	failing.Store(false)
+	s.delivered(id)
 }
 
 // A fault of herald's own that lasts past FaultLimit abandons the delivery, telling the

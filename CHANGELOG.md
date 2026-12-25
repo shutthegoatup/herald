@@ -2,16 +2,23 @@
 
 ## Unreleased
 
-- `herald`: herald's own faults, such as its Sealer, `StillWanted` or database failing, are
-  waited out for `Config.FaultLimit` (24 hours) past when a delivery was due, counting
-  nothing, so an outage shorter than that delivers late rather than never. Past it the
-  delivery is abandoned. Before, about an hour of faults abandoned every delivery due in
-  it, counted over the delivery's whole life. `MaxFaults` is gone: queues wait `FaultWait`
-  between faulted runs for as long as they last, and count only runs that timed out or
-  never reported back.
+- `herald`: herald's own faults, such as its Sealer, `StillWanted` or database failing,
+  are waited out for `Config.FaultLimit` (24 hours), counted from the first until an
+  attempt is recorded, so an outage shorter than that delivers late rather than never.
+  Past it the delivery is abandoned. Before, about an hour of faults abandoned every
+  delivery due in it, counted over the delivery's whole life. `MaxFaults` is gone: queues
+  wait `FaultWait` between faulted runs for as long as they last, and count only runs that
+  never reported back. River counts a timeout as a fault, so its jobs give up only on
+  workers that keep dying.
+- `herald`: an attempt sent and never recorded, as when recording it keeps failing, is a
+  fault too. It is sent again further apart the longer it goes on, from `FaultWait` to an
+  hour, rather than every `FaultWait` for ever, and abandoned past `FaultLimit`. Migration
+  006 adds the two columns this keeps.
 - `herald`: `Hooks.OnAbandoned` is told, in the transaction that fails it, of each delivery
-  herald abandons, with why: its faults outlasted `FaultLimit`, or its queue gave up on a
-  worker that kept dying. Its error rolls the abandoning back.
+  herald abandons, with why and whether it was a test: its faults outlasted `FaultLimit`,
+  or its queue gave up on a worker that kept dying. Its error rolls the abandoning back,
+  and a failing one goes on failing until it succeeds. `Abandon` abandons each run in its
+  own transaction, so one whose hook fails holds up none of the others.
 - `heralddrover`: `Declare` pins the queue settings herald relies on: no time limit, a
   minute's lease, `FaultWait` between lost runs, and no limit on what runs. Taken from an
   application's drover queue defaults, a time limit cut slow endpoints short as herald's

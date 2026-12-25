@@ -28,7 +28,7 @@ WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
 SELECT
-    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at,
+    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at, d.posted_at, d.faulting_since,
     e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
     m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
@@ -63,17 +63,20 @@ VALUES (@delivery_id, @n, @started_at, @duration, @outcome, @http_status, @error
 
 -- name: DeliveryDelivered :exec
 UPDATE /* TEMPLATE: schema */delivery SET
-    status = 'delivered', attempts = @attempts, delivered_at = @now, updated_at = @now
+    status = 'delivered', attempts = @attempts, delivered_at = @now, updated_at = @now,
+    posted_at = NULL, faulting_since = NULL
 WHERE id = @id;
 
 -- name: DeliveryRetrying :exec
 UPDATE /* TEMPLATE: schema */delivery SET
-    attempts = @attempts, next_attempt_at = @next_attempt_at, updated_at = @now
+    attempts = @attempts, next_attempt_at = @next_attempt_at, updated_at = @now,
+    posted_at = NULL, faulting_since = NULL
 WHERE id = @id;
 
 -- name: DeliveryFailed :exec
 UPDATE /* TEMPLATE: schema */delivery SET
-    status = 'failed', failure = @failure, attempts = @attempts, updated_at = @now
+    status = 'failed', failure = @failure, attempts = @attempts, updated_at = @now,
+    posted_at = NULL, faulting_since = NULL
 WHERE id = @id;
 
 -- An attempt's outcome counts against its endpoint only if the endpoint hasn't changed
@@ -106,14 +109,15 @@ UPDATE /* TEMPLATE: schema */endpoint SET
 WHERE id = @id AND revision = @seen AND state = 'enabled'
 RETURNING *;
 
--- name: AbandonDeliveries :many
+-- name: AbandonDelivery :many
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
-UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
+UPDATE /* TEMPLATE: schema */delivery AS d SET
+    status = 'failed', failure = 'abandoned', updated_at = c.now, posted_at = NULL, faulting_since = NULL
 FROM clock AS c, /* TEMPLATE: schema */message AS m
-WHERE d.run_id = ANY(@run_ids::uuid[]) AND d.status = 'queued' AND m.id = d.message_id
-RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type;
+WHERE d.run_id = @run_id AND d.status = 'queued' AND m.id = d.message_id
+RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type, m.test;
 
 -- Sending a delivery again: lock order delivery, then endpoint, as a record takes them.
 
@@ -191,3 +195,15 @@ RETURNING run_id;
 
 -- name: TicketKey :one
 SELECT key FROM /* TEMPLATE: schema */ticket_key;
+
+-- name: MarkFaulting :exec
+-- Starts the delivery's fault clock, if it hasn't started: from an attempt that was sent
+-- and never recorded, if there is one.
+UPDATE /* TEMPLATE: schema */delivery SET faulting_since = coalesce(faulting_since, posted_at, @now)
+WHERE id = @id AND status = 'queued' AND attempts = @attempts;
+
+-- name: MarkPosting :execrows
+-- Marks the delivery as sent before it is: if the attempt is never recorded, the next run
+-- knows. An earlier attempt never recorded starts the fault clock.
+UPDATE /* TEMPLATE: schema */delivery SET faulting_since = coalesce(faulting_since, posted_at), posted_at = @now
+WHERE id = @id AND status = 'queued' AND attempts = @attempts;
