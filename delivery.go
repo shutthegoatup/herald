@@ -345,6 +345,7 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		Outcome:    attemptOutcome(a.res.Outcome),
 		HttpStatus: int32(a.res.Status), //nolint:gosec // an HTTP status
 		Error:      errorText(a.res.Err),
+		Body:       nonNil(a.res.Body),
 	}); err != nil {
 		return Next{}, err
 	}
@@ -469,4 +470,12 @@ func errorText(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// nonNil is b, or empty rather than nil: pgx sends a nil slice as NULL.
+func nonNil(b []byte) []byte {
+	if b == nil {
+		return []byte{}
+	}
+	return b
 }

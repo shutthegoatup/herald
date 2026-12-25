@@ -33,10 +33,11 @@ type resultJSON struct {
 	RetryAfter int64   `json:"retry_after_ns,omitzero"`
 	Duration   int64   `json:"duration_ns"`
 	Error      string  `json:"error,omitzero"`
+	Body       []byte  `json:"body,omitzero"`
 }
 
 func (r Result) MarshalJSON() ([]byte, error) {
-	w := resultJSON{Outcome: r.Outcome, Status: r.Status, RetryAfter: r.RetryAfter.Nanoseconds(), Duration: r.Duration.Nanoseconds()}
+	w := resultJSON{Body: r.Body, Outcome: r.Outcome, Status: r.Status, RetryAfter: r.RetryAfter.Nanoseconds(), Duration: r.Duration.Nanoseconds()}
 	if r.Err != nil {
 		w.Error = r.Err.Error()
 	}
@@ -51,7 +52,7 @@ func (r *Result) UnmarshalJSON(b []byte) error {
 	if w.Outcome == 0 {
 		return errors.New("webhooks: a result of no outcome")
 	}
-	*r = Result{Outcome: w.Outcome, Status: w.Status, RetryAfter: time.Duration(w.RetryAfter), Duration: time.Duration(w.Duration)}
+	*r = Result{Body: w.Body, Outcome: w.Outcome, Status: w.Status, RetryAfter: time.Duration(w.RetryAfter), Duration: time.Duration(w.Duration)}
 	if w.Error != "" {
 		r.Err = errors.New(w.Error)
 	}

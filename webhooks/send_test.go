@@ -245,3 +245,21 @@ func TestOutcomeString(t *testing.T) {
 		}
 	}
 }
+
+func TestSendKeepsTheStartOfTheAnswer(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "accepted, thanks")
+	}))
+	t.Cleanup(srv.Close)
+	for _, tt := range []struct {
+		keep int
+		want string
+	}{{0, ""}, {8, "accepted"}, {1 << 20, "accepted, thanks"}} {
+		s := webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true, KeepBody: tt.keep})
+		res := s.Post(t.Context(), srv.URL, http.Header{}, []byte("{}"))
+		if res.Outcome != webhooks.Delivered || string(res.Body) != tt.want || (tt.want == "" && res.Body != nil) {
+			t.Errorf("keeping %d: %+v, body %q", tt.keep, res, res.Body)
+		}
+	}
+}

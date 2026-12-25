@@ -11,7 +11,8 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
   rotated with an overlap. Messages are published in the caller's transaction and attempted
   on the application's queue workers, retried on the spec's schedule; an endpoint that
   answers 410 or keeps failing is disabled. Deliveries can be resent, an endpoint's
-  failures recovered and what it missed replayed, and test messages sent. Every call is
+  failures recovered and what it missed replayed, and test messages sent. Deliveries and
+  their attempts are listed, with the start of each answer. Every call is
   scoped to a tenant. It imports no
   queue: a `Queue` runs its attempts. A worker without the database posts attempts that
   `Prepare` signed and `Record` records, where the database and the secrets are.

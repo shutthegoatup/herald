@@ -58,8 +58,8 @@ FOR UPDATE OF d;
 SELECT state FROM /* TEMPLATE: schema */endpoint WHERE id = @id FOR NO KEY UPDATE;
 
 -- name: InsertAttempt :exec
-INSERT INTO /* TEMPLATE: schema */attempt (delivery_id, n, started_at, duration, outcome, http_status, error)
-VALUES (@delivery_id, @n, @started_at, @duration, @outcome, @http_status, @error);
+INSERT INTO /* TEMPLATE: schema */attempt (delivery_id, n, started_at, duration, outcome, http_status, error, body)
+VALUES (@delivery_id, @n, @started_at, @duration, @outcome, @http_status, @error, @body);
 
 -- name: DeliveryDelivered :exec
 UPDATE /* TEMPLATE: schema */delivery SET

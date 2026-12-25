@@ -283,8 +283,8 @@ func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSu
 }
 
 const insertAttempt = `-- name: InsertAttempt :exec
-INSERT INTO /* TEMPLATE: schema */attempt (delivery_id, n, started_at, duration, outcome, http_status, error)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO /* TEMPLATE: schema */attempt (delivery_id, n, started_at, duration, outcome, http_status, error, body)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 `
 
 type InsertAttemptParams struct {
@@ -295,6 +295,7 @@ type InsertAttemptParams struct {
 	Outcome    AttemptOutcome
 	HttpStatus int32
 	Error      string
+	Body       []byte
 }
 
 func (q *Queries) InsertAttempt(ctx context.Context, db DBTX, arg InsertAttemptParams) error {
@@ -306,6 +307,7 @@ func (q *Queries) InsertAttempt(ctx context.Context, db DBTX, arg InsertAttemptP
 		arg.Outcome,
 		arg.HttpStatus,
 		arg.Error,
+		arg.Body,
 	)
 	return err
 }
