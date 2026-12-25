@@ -17,8 +17,8 @@
   attempts follow `Config.Retry`; 410 Gone disables the endpoint, and so does failing every
   attempt for `Config.DisableAfter` (5 days; the clock restarts after a quiet spell longer
   than any retry wait), with `Hooks.OnDisabled` told. An outcome counts against an endpoint
-  only if the endpoint hasn't changed since the attempt read it. Enabling an endpoint
-  clears its failures. A delivery whose job drover gives up on fails as `abandoned`,
+  only if the endpoint hasn't changed since the attempt read it. Enabling an endpoint, or
+  giving it a new URL, clears its failures. A delivery whose job drover gives up on fails as `abandoned`,
   through a dead-letter queue.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,

@@ -22,7 +22,10 @@ LIMIT @max;
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
+-- A new URL is a new receiver: its failures start afresh.
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
+    failing_since = CASE WHEN e.url = @url THEN e.failing_since END,
+    last_failed_at = CASE WHEN e.url = @url THEN e.last_failed_at END,
     url = @url,
     description = @description,
     event_types = @event_types::text[],
@@ -73,4 +76,4 @@ FOR UPDATE OF d;
 DELETE FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant;
 
 -- name: LockEndpoint :one
-SELECT id FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant FOR UPDATE;
+SELECT id FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant FOR NO KEY UPDATE;

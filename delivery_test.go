@@ -157,7 +157,7 @@ func deliveryOf(t testing.TB, c *Client, m MessageID) deliveryRow {
 func jobOf(t testing.TB, c *Client, delivery uuid.UUID) (state string, runAt time.Time) {
 	t.Helper()
 	err := pool(t).QueryRow(t.Context(), `SELECT state::text, run_at FROM `+c.drover.Schema()+`.job
-		WHERE data->>'delivery' = $1`, delivery.String()).Scan(&state, &runAt)
+		WHERE queue = $1 AND data->>'delivery' = $2`, c.queue, delivery.String()).Scan(&state, &runAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,8 +762,9 @@ func TestHandleSettles(t *testing.T) {
 	d := deliveryOf(t, c, publish(t, c, "t", "a", nil))
 	j := &drover.Job[job]{Data: job{Delivery: d.ID}, Attempt: 1}
 
-	if err := c.handle(t.Context(), j); errors.Is(err, broken) {
-		t.Errorf("herald's own error at first: %v, want a snooze that counts nothing", err)
+	var snoozed *drover.SnoozeError
+	if err := c.handle(t.Context(), j); !errors.As(err, &snoozed) || snoozed.Delay != retryLater {
+		t.Errorf("herald's own error at first: %v, want a %v snooze that counts nothing", err, retryLater)
 	}
 	j.Attempt = maxUncounted + 2
 	if err := c.handle(t.Context(), j); !errors.Is(err, broken) {
@@ -943,5 +944,72 @@ func TestDeclareQueueLeavesHeraldTheSchedule(t *testing.T) {
 	}
 	if q.Config.MaxAttempts != 2+crashAllowance {
 		t.Errorf("drover allows %d attempts, want herald's 2 and %d lost", q.Config.MaxAttempts, crashAllowance)
+	}
+}
+
+func TestNewURLStartsFailuresAfresh(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newDeliveryClient(t, Config{})
+	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".endpoint SET failing_since = $1, last_failed_at = $1", clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	same, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: e.URL, Description: "renamed", EventTypes: e.EventTypes})
+	if err != nil || !same.FailingSince.Equal(clock.Now()) {
+		t.Errorf("a change that kept the URL: %+v, %v; want its failures kept", same, err)
+	}
+	moved, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: "https://example.org/b", EventTypes: e.EventTypes})
+	if err != nil || !moved.FailingSince.IsZero() {
+		t.Errorf("a new URL: %+v, %v; want its failures forgotten", moved, err)
+	}
+}
+
+func TestSlowRetriesDontRestartTheFailureClock(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newDeliveryClient(t, Config{Retry: &webhooks.Retry{Schedule: []time.Duration{time.Hour, time.Hour}}, DisableAfter: 90 * time.Minute})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	work(t, c)
+	id := publish(t, c, "t", "a", nil)
+	eventually(t, "the first attempt", func() bool { return deliveryOf(t, c, id).Attempts == 1 })
+	rescheduled(t, c, id)
+	started := clock.Now()
+	// The retry runs well after it was due, past the longest wait.
+	clock.Advance(time.Hour + 45*time.Minute)
+	eventually(t, "the delivery to fail", func() bool { return deliveryOf(t, c, id).Status == "failed" })
+	got, _ := c.GetEndpoint(ctx, "t", e.ID)
+	if got.State != EndpointFailed || !got.FailingSince.Equal(started) {
+		t.Errorf("endpoint = %+v; want disabled with its clock from %v, not restarted", got, started)
+	}
+}
+
+// drover gives up on a job whose failures reach its queue's limit: the dead-letter copy
+// fails the delivery as abandoned.
+func TestDroverGivingUpAbandonsTheDelivery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	broken := errors.New("key ring unavailable")
+	c, _ := newDeliveryClient(t, Config{Sealer: testSealer{failOpen: broken}})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	d := deliveryOf(t, c, id)
+	q, err := c.drover.Queue(ctx, c.queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One failure from the limit, its uncounted waits spent.
+	if _, err := pool(t).Exec(ctx, "UPDATE "+c.drover.Schema()+".job SET failures = $1, attempt = $2 WHERE queue = $3",
+		q.Config.MaxAttempts-1, q.Config.MaxAttempts+maxUncounted, c.queue); err != nil {
+		t.Fatal(err)
+	}
+	work(t, c)
+	eventually(t, "the delivery to be abandoned", func() bool { return deliveryOf(t, c, id).Status == "failed" })
+	if got := deliveryOf(t, c, id); *got.Failure != "abandoned" {
+		t.Errorf("delivery = %+v", got)
+	}
+	if state, _ := jobOf(t, c, d.ID); state != "failed" {
+		t.Errorf("job %s, want failed", state)
 	}
 }

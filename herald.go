@@ -115,7 +115,7 @@ type Client struct {
 	retry        webhooks.Retry
 	disableAfter *time.Duration
 	// quiet is how long an endpoint must go without failing for its failure clock to
-	// restart: longer than any wait between retries, so a run of retries never restarts it.
+	// restart. See quietFor.
 	quiet   time.Duration
 	hooks   Hooks
 	overlap time.Duration
@@ -180,7 +180,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		sender:       cfg.Sender,
 		retry:        retry,
 		disableAfter: disableAfter,
-		quiet:        quietFor(retry, cfg.DisableAfter),
+		quiet:        quietFor(retry),
 		hooks:        cfg.Hooks,
 		overlap:      cfg.RotationOverlap,
 		logger:       cfg.Logger,
@@ -188,15 +188,21 @@ func New(db DB, cfg Config) (*Client, error) {
 	}, nil
 }
 
-func quietFor(r webhooks.Retry, disableAfter time.Duration) time.Duration {
+// quietFor is how long an endpoint must go without failing for its failure clock to
+// restart: twice the longest wait between retries, jittered at its longest, and an hour
+// more for an attempt that ran late or herald's own retries. A run of retries, however
+// slow, doesn't restart it; an endpoint nobody sent to for that long does.
+func quietFor(r webhooks.Retry) time.Duration {
 	schedule := r.Schedule
 	if schedule == nil {
 		schedule = webhooks.SpecSchedule()
 	}
-	if len(schedule) == 0 {
-		return max(disableAfter, defaultDisableAfter)
+	longest := time.Duration(0)
+	if len(schedule) > 0 {
+		longest = slices.Max(schedule)
 	}
-	return slices.Max(schedule)
+	jittered := time.Duration(float64(longest) * (1 + min(max(r.Jitter, 0), 1)))
+	return 2*jittered + time.Hour
 }
 
 // With returns a Client that runs its statements on db, typically the caller's

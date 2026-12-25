@@ -235,7 +235,7 @@ func (q *Queries) ListEndpoints(ctx context.Context, db DBTX, arg ListEndpointsP
 }
 
 const lockEndpoint = `-- name: LockEndpoint :one
-SELECT id FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2 FOR UPDATE
+SELECT id FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2 FOR NO KEY UPDATE
 `
 
 type LockEndpointParams struct {
@@ -275,6 +275,8 @@ WITH clock AS (
     SELECT coalesce($6::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
+    failing_since = CASE WHEN e.url = $1 THEN e.failing_since END,
+    last_failed_at = CASE WHEN e.url = $1 THEN e.last_failed_at END,
     url = $1,
     description = $2,
     event_types = $3::text[],
@@ -294,6 +296,7 @@ type UpdateEndpointParams struct {
 	Now         *time.Time
 }
 
+// A new URL is a new receiver: its failures start afresh.
 func (q *Queries) UpdateEndpoint(ctx context.Context, db DBTX, arg UpdateEndpointParams) (Endpoint, error) {
 	row := db.QueryRow(ctx, updateEndpoint,
 		arg.Url,

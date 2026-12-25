@@ -136,9 +136,11 @@ const (
 	// retryLater is how long an attempt that herald itself couldn't finish waits, so a
 	// database or sealer outage costs the delivery none of its retries.
 	retryLater = 30 * time.Second
-	// maxUncounted bounds those waits, about an hour of them; after that herald's errors
-	// count against drover's crash allowance, so a fault that never clears can't keep a
-	// delivery queued for ever.
+	// maxUncounted bounds the times a job is given back uncounted, about an hour of
+	// herald's waits; after that herald's errors count against drover's crash allowance,
+	// so a fault that never clears can't keep a delivery queued for ever. It is a count
+	// over the job's life (drover's claims less its failures), so it includes shutdowns
+	// and early re-runs as well.
 	maxUncounted = 120
 	// recordTimeout bounds recording an attempt that was made. It doesn't end with the
 	// handler's context: a record lost to shutdown would post the message again.
@@ -149,12 +151,12 @@ const (
 func (c *Client) handle(ctx context.Context, j *drover.Job[job]) error {
 	v, err := c.deliver(ctx, j.Data.Delivery)
 	if err == nil {
-		return v.settle()
+		return v.result()
 	}
-	if cause := context.Cause(ctx); errors.Is(cause, drover.ErrTimeLimit) {
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, drover.ErrTimeLimit):
 		return cause
-	}
-	if ctx.Err() != nil {
+	case errors.Is(cause, drover.ErrShutdown):
 		return drover.Snooze(0)
 	}
 	if j.Attempt-j.Failures > maxUncounted {
@@ -165,9 +167,15 @@ func (c *Client) handle(ctx context.Context, j *drover.Job[job]) error {
 	return drover.Snooze(retryLater)
 }
 
-// abandon fails a delivery whose job drover gave up on.
+// abandon fails a delivery whose job drover gave up on. Failing that, it waits, uncounted:
+// this is the delivery's last job, and if it ran out the delivery would stay queued.
 func (c *Client) abandon(ctx context.Context, j *drover.Job[job]) error {
-	return c.queries.AbandonDelivery(ctx, c.conn(), dbsqlc.AbandonDeliveryParams{ID: j.Data.Delivery, Now: c.clock()})
+	err := c.queries.AbandonDelivery(ctx, c.conn(), dbsqlc.AbandonDeliveryParams{ID: j.Data.Delivery, Now: c.clock()})
+	if err != nil {
+		c.logger.ErrorContext(ctx, "herald: failing an abandoned delivery will be tried again", "delivery", j.Data.Delivery, "error", err)
+		return drover.Snooze(retryLater)
+	}
+	return nil
 }
 
 // verdict is how an attempt's job settles.
@@ -179,9 +187,11 @@ type verdict struct {
 
 type verdictKind int
 
+// The zero verdict is none of these, so one left unset fails loudly instead of
+// completing a job.
 const (
 	// done completes the job: the delivery needs nothing more from it.
-	done verdictKind = iota
+	done verdictKind = iota + 1
 	// retry fails the attempt and runs the job again after wait.
 	retry
 	// discard ends a delivery that failed for good.
@@ -190,8 +200,11 @@ const (
 	snooze
 )
 
-func (v verdict) settle() error {
+// result is the verdict as a drover handler's return value.
+func (v verdict) result() error {
 	switch v.kind {
+	case done:
+		return nil
 	case retry:
 		return drover.RetryAfter(v.wait, v.cause)
 	case discard:
@@ -199,9 +212,11 @@ func (v verdict) settle() error {
 	case snooze:
 		return drover.Snooze(v.wait)
 	default:
-		return nil
+		return errUnsetVerdict
 	}
 }
+
+var errUnsetVerdict = errors.New("herald: an attempt ended without a verdict")
 
 // deliver makes one attempt at the delivery and says how its job settles, or returns an
 // error if herald couldn't tell.
@@ -220,7 +235,10 @@ func (c *Client) deliver(ctx context.Context, id uuid.UUID) (verdict, error) {
 		return verdict{kind: snooze, wait: wait}, nil // drover re-ran it early, after a lost lease
 	}
 	if EndpointState(d.EndpointState) != EndpointEnabled {
-		return c.record(ctx, id, d.Attempts, func(tx pgx.Tx, _ EndpointState, now time.Time) (verdict, error) {
+		return c.record(ctx, id, d.Attempts, func(tx pgx.Tx, state EndpointState, now time.Time) (verdict, error) {
+			if state == EndpointEnabled {
+				return verdict{kind: snooze}, nil // enabled again since it was read: look again
+			}
 			return c.failDelivery(ctx, tx, id, d.Attempts, dbsqlc.DeliveryFailureEndpointDisabled, now, errEndpointDisabled)
 		})
 	}
