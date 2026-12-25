@@ -28,6 +28,13 @@
   herald's own faults and lost runs. A run that fails its last attempt abandons its
   delivery, and `SweepJob` abandons what River's rescuer discarded or someone cancelled. Jobs go to River's `herald` queue; every River client on the database must register
   herald's workers and `SweepJob`, as River's leader runs the rescuer and periodic jobs.
+- `herald`: recovery, as Svix offers it. `Resend` sends a delivery that ended again, with
+  the retry schedule afresh; `RecoverFailed` does so for an endpoint's failed deliveries
+  since a time, and `ReplayMissing` sends it the messages it subscribes to and was never
+  sent, both in batches that say whether more remain. `SendTest` sends a test message to
+  one endpoint, whatever its state or subscriptions, once and uncounted. Each run of a
+  delivery has its own `RunID`, which queues carry, so a run left over from before a
+  resend acts on nothing.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.
 - `webhooks`: sign, send and retry Standard Webhooks. `Sign` signs with the official library,
   once per secret for rotation; `Sender` posts only to public addresses, follows no redirect,

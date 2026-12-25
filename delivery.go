@@ -61,26 +61,13 @@ func (c *Client) Publish(ctx context.Context, tenant Tenant, eventType EventType
 		}); err != nil {
 			return err
 		}
-		var deliveries, endpoints []uuid.UUID
-		var runs []DeliveryID
+		var endpoints []uuid.UUID
 		for _, e := range subscribed {
-			if EndpointState(e.State) != EndpointEnabled {
-				continue
+			if EndpointState(e.State) == EndpointEnabled {
+				endpoints = append(endpoints, e.ID)
 			}
-			d := uuid.NewV7()
-			deliveries = append(deliveries, d)
-			endpoints = append(endpoints, e.ID)
-			runs = append(runs, DeliveryID(d))
 		}
-		if len(runs) == 0 {
-			return nil
-		}
-		if err := c.queries.InsertDeliveries(ctx, c.on(tx), dbsqlc.InsertDeliveriesParams{
-			Ids: deliveries, MessageID: string(id), EndpointIds: endpoints, CreatedAt: at,
-		}); err != nil {
-			return err
-		}
-		return c.queue.Enqueue(ctx, tx, runs)
+		return c.queueDeliveries(ctx, tx, id, endpoints, at)
 	})
 	if err != nil {
 		return "", err
@@ -95,24 +82,50 @@ const (
 	recordTries   = 3
 )
 
-// Attempt makes the delivery's next attempt, if it is due and still wanted, records it,
-// and says what the queue does next. An error is herald's own: see FaultWait.
-func (c *Client) Attempt(ctx context.Context, id DeliveryID) (Next, error) {
-	return c.deliver(ctx, uuid.UUID(id))
-}
-
-// Abandon fails the deliveries as abandoned, those still queued: their queue gave up on
-// them. A queue calls it for each run it gives up on; a delivery that is no longer queued
-// is left alone, so calling it again is harmless.
-func (c *Client) Abandon(ctx context.Context, deliveries ...DeliveryID) error {
-	if len(deliveries) == 0 {
+// queueDeliveries inserts a delivery of the message to each endpoint, and queues its run.
+func (c *Client) queueDeliveries(ctx context.Context, tx pgx.Tx, message MessageID, endpoints []uuid.UUID, at time.Time) error {
+	if len(endpoints) == 0 {
 		return nil
 	}
-	ids := make([]uuid.UUID, len(deliveries))
-	for i, d := range deliveries {
-		ids[i] = uuid.UUID(d)
+	ids, runs := make([]uuid.UUID, len(endpoints)), make([]uuid.UUID, len(endpoints))
+	for i := range endpoints {
+		ids[i], runs[i] = uuid.NewV7(), uuid.NewV7()
 	}
-	return c.queries.AbandonDeliveries(ctx, c.conn(), dbsqlc.AbandonDeliveriesParams{Ids: ids, Now: c.clock()})
+	if err := c.queries.InsertDeliveries(ctx, c.on(tx), dbsqlc.InsertDeliveriesParams{
+		Ids: ids, RunIds: runs, MessageID: string(message), EndpointIds: endpoints, CreatedAt: at,
+	}); err != nil {
+		return err
+	}
+	return c.queue.Enqueue(ctx, tx, runIDs(runs))
+}
+
+func runIDs(ids []uuid.UUID) []RunID {
+	out := make([]RunID, len(ids))
+	for i, id := range ids {
+		out[i] = RunID(id)
+	}
+	return out
+}
+
+// Attempt makes the run's attempt at its delivery, if it is due and still wanted, records
+// it, and says what the queue does next. An error is herald's own: see FaultWait.
+func (c *Client) Attempt(ctx context.Context, run RunID) (Next, error) {
+	return c.deliver(ctx, uuid.UUID(run))
+}
+
+// Abandon fails the runs' deliveries as abandoned, those still queued on those runs: their
+// queue gave up on them. A queue calls it for each run it gives up on; a delivery that is
+// no longer queued, or was sent again since, is left alone, so calling it again is
+// harmless.
+func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
+	if len(runs) == 0 {
+		return nil
+	}
+	ids := make([]uuid.UUID, len(runs))
+	for i, r := range runs {
+		ids[i] = uuid.UUID(r)
+	}
+	return c.queries.AbandonDeliveries(ctx, c.conn(), dbsqlc.AbandonDeliveriesParams{RunIds: ids, Now: c.clock()})
 }
 
 // MaxAttempts is the most attempts herald makes at a delivery: the first and its retries.
@@ -123,12 +136,12 @@ func (c *Client) MaxAttempts() int {
 	return len(c.retry.Schedule) + 1
 }
 
-// deliver makes one attempt at the delivery and says what its run does next, or returns an
-// error if herald couldn't tell.
-func (c *Client) deliver(ctx context.Context, id uuid.UUID) (Next, error) {
-	d, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{ID: id, Now: c.clock()})
+// deliver makes the run's attempt at its delivery and says what the run does next, or
+// returns an error if herald couldn't tell.
+func (c *Client) deliver(ctx context.Context, run uuid.UUID) (Next, error) {
+	d, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: run, Now: c.clock()})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Next{Kind: Done}, nil // deleted with its endpoint or message
+		return Next{Kind: Done}, nil // sent again since, or deleted with its endpoint or message
 	}
 	if err != nil {
 		return Next{}, err
@@ -139,8 +152,9 @@ func (c *Client) deliver(ctx context.Context, id uuid.UUID) (Next, error) {
 	if wait := d.NextAttemptAt.Sub(d.Now); wait > 0 {
 		return Next{Kind: Wait, After: wait}, nil // run early, as after a lost lease
 	}
-	if EndpointState(d.EndpointState) != EndpointEnabled {
-		return c.record(ctx, id, d.Attempts, func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error) {
+	id := d.ID
+	if EndpointState(d.EndpointState) != EndpointEnabled && !d.Test {
+		return c.record(ctx, id, run, d.Attempts, func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error) {
 			if state == EndpointEnabled {
 				return Next{Kind: Wait}, nil // enabled again since it was read: look again
 			}
@@ -156,8 +170,8 @@ func (c *Client) deliver(ctx context.Context, id uuid.UUID) (Next, error) {
 		return Next{}, res.Err
 	}
 	a := attempt{
-		delivery: id, endpoint: d.EndpointID, endpointSeen: d.EndpointRevision,
-		n: d.Attempts + 1, started: d.Now, res: res,
+		delivery: id, run: run, endpoint: d.EndpointID, endpointSeen: d.EndpointRevision,
+		n: d.Attempts + 1, roundBase: d.RoundBase, test: d.Test, started: d.Now, res: res,
 	}
 	return c.recordAttempt(ctx, a, d.Attempts)
 }
@@ -170,7 +184,7 @@ func (c *Client) recordAttempt(ctx context.Context, a attempt, seen int32) (Next
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
 	for try := 1; ; try++ {
-		v, err := c.record(ctx, a.delivery, seen, func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error) {
+		v, err := c.record(ctx, a.delivery, a.run, seen, func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error) {
 			return c.settle(ctx, tx, a, state, now)
 		})
 		if err == nil || try == recordTries {
@@ -184,14 +198,14 @@ func (c *Client) recordAttempt(ctx context.Context, a attempt, seen int32) (Next
 	}
 }
 
-// record runs fn in a transaction holding the delivery, if it is still queued with seen
-// attempts, with its endpoint's state now. If it isn't, another run got there first, and
+// record runs fn in a transaction holding the delivery, if it is still queued on the run
+// with seen attempts, with its endpoint's state now. If it isn't, another run got there first, and
 // this one runs again to see what that left: ending it here could strand a delivery the
 // other run left queued.
-func (c *Client) record(ctx context.Context, id uuid.UUID, seen int32, fn func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error)) (Next, error) {
+func (c *Client) record(ctx context.Context, id, run uuid.UUID, seen int32, fn func(tx pgx.Tx, state EndpointState, now time.Time) (Next, error)) (Next, error) {
 	v := Next{Kind: Wait}
 	err := c.inTx(ctx, func(tx pgx.Tx) error {
-		locked, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: id, Attempts: seen, Now: c.clock()})
+		locked, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: id, RunID: run, Attempts: seen, Now: c.clock()})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -213,12 +227,17 @@ func (c *Client) record(ctx context.Context, id uuid.UUID, seen int32, fn func(t
 
 // attempt is one POST of a delivery, made and waiting to be recorded.
 type attempt struct {
-	delivery, endpoint uuid.UUID
+	delivery, run, endpoint uuid.UUID
 	// endpointSeen is the endpoint's revision when the attempt read it.
 	endpointSeen int64
 	n            int32
-	started      time.Time
-	res          webhooks.Result
+	// roundBase is the attempts made before this run of retries began.
+	roundBase int32
+	// test is a test message's attempt: made once, whatever the endpoint's state, and
+	// never counted against it.
+	test    bool
+	started time.Time
+	res     webhooks.Result
 }
 
 // settle records the attempt and its outcome, and says what the run does next. state is the
@@ -235,6 +254,9 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		Error:      errorText(a.res.Err),
 	}); err != nil {
 		return Next{}, err
+	}
+	if a.test {
+		return c.settleTest(ctx, tx, a, now)
 	}
 	switch a.res.Outcome {
 	case webhooks.Delivered:
@@ -280,7 +302,7 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 
 // retryLater schedules the delivery's next attempt, or fails it once the schedule is spent.
 func (c *Client) retryLater(ctx context.Context, tx pgx.Tx, a attempt, now time.Time) (Next, error) {
-	wait, ok := c.retry.Next(int(a.n), a.res.RetryAfter)
+	wait, ok := c.retry.Next(int(a.n-a.roundBase), a.res.RetryAfter)
 	if !ok {
 		return c.failDelivery(ctx, tx, a.delivery, a.n, dbsqlc.DeliveryFailureExhausted, now, a.res.Err)
 	}
@@ -290,6 +312,21 @@ func (c *Client) retryLater(ctx context.Context, tx pgx.Tx, a attempt, now time.
 		return Next{}, err
 	}
 	return Next{Kind: Retry, After: wait, Err: a.res.Err}, nil
+}
+
+// settleTest ends a test message's delivery on its only attempt, leaving the endpoint as
+// it was.
+func (c *Client) settleTest(ctx context.Context, tx pgx.Tx, a attempt, now time.Time) (Next, error) {
+	failure := dbsqlc.DeliveryFailureExhausted
+	switch a.res.Outcome {
+	case webhooks.Delivered:
+		return Next{Kind: Done}, c.queries.DeliveryDelivered(ctx, c.on(tx), dbsqlc.DeliveryDeliveredParams{ID: a.delivery, Attempts: a.n, Now: &now})
+	case webhooks.Refused:
+		failure = dbsqlc.DeliveryFailureRefused
+	case webhooks.Gone:
+		failure = dbsqlc.DeliveryFailureGone
+	}
+	return c.failDelivery(ctx, tx, a.delivery, a.n, failure, now, a.res.Err)
 }
 
 func (c *Client) failDelivery(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, f dbsqlc.DeliveryFailure, now time.Time, cause error) (Next, error) {

@@ -3,7 +3,7 @@ package herald
 import "errors"
 
 var (
-	// ErrNotFound is an endpoint that doesn't exist, or belongs to another tenant.
+	// ErrNotFound is an endpoint or delivery that doesn't exist, or belongs to another tenant.
 	ErrNotFound = errors.New("herald: not found")
 
 	// ErrSchemaVersion reports a database schema newer than this version of herald.
@@ -18,4 +18,10 @@ var (
 	ErrInvalidEventTypes  = errors.New(`herald: event types must be 1 to 100 names of [A-Za-z0-9._:-], or "*" alone`)
 	ErrInvalidLimit       = errors.New("herald: the limit must be between 0 and 500")
 	ErrInvalidEventType   = errors.New("herald: a message's event type must be a name of [A-Za-z0-9._:-]")
+
+	// ErrDeliveryQueued is a delivery that can't be sent again: it hasn't ended.
+	ErrDeliveryQueued = errors.New("herald: the delivery is still queued")
+
+	// ErrEndpointNotEnabled is an endpoint that must be enabled first.
+	ErrEndpointNotEnabled = errors.New("herald: the endpoint is not enabled")
 )

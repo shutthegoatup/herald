@@ -52,16 +52,16 @@ func New(d *drover.Client, cfg Config) *Queue {
 
 // job is a run's payload.
 type job struct {
-	Delivery herald.DeliveryID `json:"delivery"`
+	Run herald.RunID `json:"run"`
 }
 
 func (q *Queue) abandoned() string { return q.name + "_abandoned" }
 
-// Enqueue sends a job for each delivery, in tx.
-func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, deliveries []herald.DeliveryID) error {
-	jobs := make([]drover.Message, len(deliveries))
-	for i, d := range deliveries {
-		jobs[i] = drover.Message{Queue: q.name, Data: job{Delivery: d}}
+// Enqueue sends a job for each run, in tx.
+func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) error {
+	jobs := make([]drover.Message, len(runs))
+	for i, r := range runs {
+		jobs[i] = drover.Message{Queue: q.name, Data: job{Run: r}}
 	}
 	_, err := q.drover.With(tx).SendMany(ctx, jobs...)
 	return err
@@ -94,7 +94,7 @@ type runner struct {
 }
 
 func (r runner) attempt(ctx context.Context, j *drover.Job[job]) error {
-	next, err := r.client.Attempt(ctx, j.Data.Delivery)
+	next, err := r.client.Attempt(ctx, j.Data.Run)
 	if err == nil {
 		return result(next)
 	}
@@ -106,18 +106,18 @@ func (r runner) attempt(ctx context.Context, j *drover.Job[job]) error {
 	}
 	// drover counts claims less failures: every time a run was given back uncounted.
 	if j.Attempt-j.Failures > herald.MaxFaults {
-		r.logger.ErrorContext(ctx, "herald: an attempt failed in herald, counting against drover", "delivery", j.Data.Delivery, "error", err)
+		r.logger.ErrorContext(ctx, "herald: an attempt failed in herald, counting against drover", "run", j.Data.Run, "error", err)
 		return err
 	}
-	r.logger.ErrorContext(ctx, "herald: an attempt will be made again", "delivery", j.Data.Delivery, "error", err)
+	r.logger.ErrorContext(ctx, "herald: an attempt will be made again", "run", j.Data.Run, "error", err)
 	return drover.Snooze(herald.FaultWait)
 }
 
 // abandon fails a delivery whose run drover gave up on. Failing that, it waits, uncounted:
 // this is the delivery's last job, and if it ran out the delivery would stay queued.
 func (r runner) abandon(ctx context.Context, j *drover.Job[job]) error {
-	if err := r.client.Abandon(ctx, j.Data.Delivery); err != nil {
-		r.logger.ErrorContext(ctx, "herald: failing an abandoned delivery will be tried again", "delivery", j.Data.Delivery, "error", err)
+	if err := r.client.Abandon(ctx, j.Data.Run); err != nil {
+		r.logger.ErrorContext(ctx, "herald: failing an abandoned delivery will be tried again", "run", j.Data.Run, "error", err)
 		return drover.Snooze(herald.FaultWait)
 	}
 	return nil

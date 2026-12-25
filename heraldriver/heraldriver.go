@@ -78,7 +78,7 @@ func New(client *river.Client[pgx.Tx], cfg Config) *Queue {
 
 // attemptArgs is a run's payload.
 type attemptArgs struct {
-	Delivery herald.DeliveryID `json:"delivery"`
+	Run herald.RunID `json:"run"`
 }
 
 func (attemptArgs) Kind() string { return "herald.attempt" }
@@ -88,12 +88,12 @@ type sweepArgs struct{}
 
 func (sweepArgs) Kind() string { return "herald.sweep" }
 
-// Enqueue inserts a job for each delivery, in tx.
-func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, deliveries []herald.DeliveryID) error {
-	jobs := make([]river.InsertManyParams, len(deliveries))
-	for i, d := range deliveries {
+// Enqueue inserts a job for each run, in tx.
+func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) error {
+	jobs := make([]river.InsertManyParams, len(runs))
+	for i, r := range runs {
 		jobs[i] = river.InsertManyParams{
-			Args:       attemptArgs{Delivery: d},
+			Args:       attemptArgs{Run: r},
 			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: herald.MaxFaults + crashAllowance},
 		}
 	}
@@ -151,7 +151,7 @@ func (w *attemptWorker) NextRetry(j *river.Job[attemptArgs]) time.Time {
 }
 
 func (w *attemptWorker) Work(ctx context.Context, j *river.Job[attemptArgs]) error {
-	next, err := w.client.Attempt(ctx, j.Args.Delivery)
+	next, err := w.client.Attempt(ctx, j.Args.Run)
 	if err == nil {
 		return result(next)
 	}
@@ -161,15 +161,15 @@ func (w *attemptWorker) Work(ctx context.Context, j *river.Job[attemptArgs]) err
 		return river.JobSnooze(0)
 	}
 	if j.Attempt < j.MaxAttempts {
-		w.logger.ErrorContext(ctx, "herald: an attempt failed in herald, and will be made again", "delivery", j.Args.Delivery, "error", err)
+		w.logger.ErrorContext(ctx, "herald: an attempt failed in herald, and will be made again", "run", j.Args.Run, "error", err)
 		return err
 	}
 	// River discards the job on this error. If Abandon fails too, the sweep finds it.
-	w.logger.ErrorContext(ctx, "herald: an attempt failed in herald for the last time", "delivery", j.Args.Delivery, "error", err)
+	w.logger.ErrorContext(ctx, "herald: an attempt failed in herald for the last time", "run", j.Args.Run, "error", err)
 	abandonCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
 	defer cancel()
-	if err := w.client.Abandon(abandonCtx, j.Args.Delivery); err != nil {
-		w.logger.ErrorContext(ctx, "herald: failing an abandoned delivery is left to the sweep", "delivery", j.Args.Delivery, "error", err)
+	if err := w.client.Abandon(abandonCtx, j.Args.Run); err != nil {
+		w.logger.ErrorContext(ctx, "herald: failing an abandoned delivery is left to the sweep", "run", j.Args.Run, "error", err)
 	}
 	return err
 }
@@ -213,16 +213,16 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) error {
 		if err != nil {
 			return err
 		}
-		ids := make([]herald.DeliveryID, 0, len(page.Jobs))
+		runs := make([]herald.RunID, 0, len(page.Jobs))
 		for _, j := range page.Jobs {
 			var args attemptArgs
 			if err := json.Unmarshal(j.EncodedArgs, &args); err != nil {
 				w.queue.logger.ErrorContext(ctx, "herald: skipping a job the sweep can't read", "job", j.ID, "error", err)
 				continue
 			}
-			ids = append(ids, args.Delivery)
+			runs = append(runs, args.Run)
 		}
-		if err := w.client.Abandon(ctx, ids...); err != nil {
+		if err := w.client.Abandon(ctx, runs...); err != nil {
 			return err
 		}
 		if len(page.Jobs) < sweepPage {

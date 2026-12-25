@@ -10,7 +10,9 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
   their URLs, subscriptions and state, and signing secrets sealed by the application and
   rotated with an overlap. Messages are published in the caller's transaction and attempted
   on the application's queue workers, retried on the spec's schedule; an endpoint that
-  answers 410 or keeps failing is disabled. Every call is scoped to a tenant. It imports no
+  answers 410 or keeps failing is disabled. Deliveries can be resent, an endpoint's
+  failures recovered and what it missed replayed, and test messages sent. Every call is
+  scoped to a tenant. It imports no
   queue: a `Queue` runs its attempts.
 - `heralddrover` runs herald's attempts on [drover](https://github.com/shutthegoatup/drover),
   and `heraldriver` on [River](https://riverqueue.com). Both pass the same conformance suite,
@@ -19,7 +21,7 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
   describes: signed with the official library's symmetric (v1) scheme, posted only to public
   addresses, with the spec's status handling and retry schedule.
 
-Resending, recovery, email and in-app notifications follow.
+Email and in-app notifications follow.
 
 ## Install
 

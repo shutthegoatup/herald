@@ -18,16 +18,16 @@ WITH clock AS (
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
 FROM clock AS c
-WHERE d.id = ANY($1::uuid[]) AND d.status = 'queued'
+WHERE d.run_id = ANY($1::uuid[]) AND d.status = 'queued'
 `
 
 type AbandonDeliveriesParams struct {
-	Ids []uuid.UUID
-	Now *time.Time
+	RunIds []uuid.UUID
+	Now    *time.Time
 }
 
 func (q *Queries) AbandonDeliveries(ctx context.Context, db DBTX, arg AbandonDeliveriesParams) error {
-	_, err := db.Exec(ctx, abandonDeliveries, arg.Ids, arg.Now)
+	_, err := db.Exec(ctx, abandonDeliveries, arg.RunIds, arg.Now)
 	return err
 }
 
@@ -99,25 +99,27 @@ WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
 SELECT
-    d.status, d.attempts, d.next_attempt_at,
+    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at,
     e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
-    m.id AS message_id, m.body,
+    m.id AS message_id, m.body, m.test,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
 JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
 CROSS JOIN clock AS c
-WHERE d.id = $1
+WHERE d.run_id = $1
 `
 
 type DeliveryToAttemptParams struct {
-	ID  uuid.UUID
-	Now *time.Time
+	RunID uuid.UUID
+	Now   *time.Time
 }
 
 type DeliveryToAttemptRow struct {
+	ID               uuid.UUID
 	Status           DeliveryStatus
 	Attempts         int32
+	RoundBase        int32
 	NextAttemptAt    time.Time
 	EndpointID       uuid.UUID
 	Tenant           string
@@ -126,16 +128,19 @@ type DeliveryToAttemptRow struct {
 	EndpointRevision int64
 	MessageID        string
 	Body             []byte
+	Test             bool
 	Now              time.Time
 }
 
 // What an attempt needs, read without locks: the POST happens outside any transaction.
 func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryToAttemptParams) (DeliveryToAttemptRow, error) {
-	row := db.QueryRow(ctx, deliveryToAttempt, arg.ID, arg.Now)
+	row := db.QueryRow(ctx, deliveryToAttempt, arg.RunID, arg.Now)
 	var i DeliveryToAttemptRow
 	err := row.Scan(
+		&i.ID,
 		&i.Status,
 		&i.Attempts,
+		&i.RoundBase,
 		&i.NextAttemptAt,
 		&i.EndpointID,
 		&i.Tenant,
@@ -144,6 +149,7 @@ func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryTo
 		&i.EndpointRevision,
 		&i.MessageID,
 		&i.Body,
+		&i.Test,
 		&i.Now,
 	)
 	return i, err
@@ -227,6 +233,23 @@ func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFail
 	return overdue, err
 }
 
+const endpointStateShared = `-- name: EndpointStateShared :one
+SELECT state FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2 FOR KEY SHARE
+`
+
+type EndpointStateSharedParams struct {
+	ID     uuid.UUID
+	Tenant string
+}
+
+// The endpoint's state, held from deletion for the rest of the transaction.
+func (q *Queries) EndpointStateShared(ctx context.Context, db DBTX, arg EndpointStateSharedParams) (EndpointState, error) {
+	row := db.QueryRow(ctx, endpointStateShared, arg.ID, arg.Tenant)
+	var state EndpointState
+	err := row.Scan(&state)
+	return state, err
+}
+
 const endpointSucceeded = `-- name: EndpointSucceeded :exec
 
 UPDATE /* TEMPLATE: schema */endpoint SET failing_since = NULL
@@ -275,13 +298,15 @@ func (q *Queries) InsertAttempt(ctx context.Context, db DBTX, arg InsertAttemptP
 
 const insertDeliveries = `-- name: InsertDeliveries :exec
 INSERT INTO /* TEMPLATE: schema */delivery (
-    id, message_id, endpoint_id, status, next_attempt_at, created_at, updated_at
+    id, run_id, message_id, endpoint_id, status, next_attempt_at, created_at, updated_at
 )
-SELECT unnest($1::uuid[]), $2, unnest($3::uuid[]), 'queued', $4, $4, $4
+SELECT unnest($1::uuid[]), unnest($2::uuid[]), $3, unnest($4::uuid[]),
+    'queued', $5, $5, $5
 `
 
 type InsertDeliveriesParams struct {
 	Ids         []uuid.UUID
+	RunIds      []uuid.UUID
 	MessageID   string
 	EndpointIds []uuid.UUID
 	CreatedAt   time.Time
@@ -290,6 +315,7 @@ type InsertDeliveriesParams struct {
 func (q *Queries) InsertDeliveries(ctx context.Context, db DBTX, arg InsertDeliveriesParams) error {
 	_, err := db.Exec(ctx, insertDeliveries,
 		arg.Ids,
+		arg.RunIds,
 		arg.MessageID,
 		arg.EndpointIds,
 		arg.CreatedAt,
@@ -298,8 +324,8 @@ func (q *Queries) InsertDeliveries(ctx context.Context, db DBTX, arg InsertDeliv
 }
 
 const insertMessage = `-- name: InsertMessage :exec
-INSERT INTO /* TEMPLATE: schema */message (id, tenant, event_type, body, created_at)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO /* TEMPLATE: schema */message (id, tenant, event_type, body, created_at, test)
+VALUES ($1, $2, $3, $4, $5, $6)
 `
 
 type InsertMessageParams struct {
@@ -308,6 +334,7 @@ type InsertMessageParams struct {
 	EventType string
 	Body      []byte
 	CreatedAt time.Time
+	Test      bool
 }
 
 func (q *Queries) InsertMessage(ctx context.Context, db DBTX, arg InsertMessageParams) error {
@@ -317,8 +344,86 @@ func (q *Queries) InsertMessage(ctx context.Context, db DBTX, arg InsertMessageP
 		arg.EventType,
 		arg.Body,
 		arg.CreatedAt,
+		arg.Test,
 	)
 	return err
+}
+
+const insertMissingDeliveries = `-- name: InsertMissingDeliveries :many
+WITH clock AS (
+    SELECT coalesce($5::timestamptz, statement_timestamp()) AS now
+)
+INSERT INTO /* TEMPLATE: schema */delivery (
+    id, run_id, message_id, endpoint_id, status, next_attempt_at, created_at, updated_at
+)
+SELECT r.id, r.run_id, r.message_id, $1, 'queued', c.now, c.now, c.now
+FROM (
+    SELECT unnest($2::uuid[]) AS id, unnest($3::uuid[]) AS run_id, unnest($4::text[]) AS message_id
+) AS r, clock AS c
+ON CONFLICT (message_id, endpoint_id) DO NOTHING
+RETURNING run_id
+`
+
+type InsertMissingDeliveriesParams struct {
+	EndpointID uuid.UUID
+	Ids        []uuid.UUID
+	RunIds     []uuid.UUID
+	MessageIds []string
+	Now        *time.Time
+}
+
+func (q *Queries) InsertMissingDeliveries(ctx context.Context, db DBTX, arg InsertMissingDeliveriesParams) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, insertMissingDeliveries,
+		arg.EndpointID,
+		arg.Ids,
+		arg.RunIds,
+		arg.MessageIds,
+		arg.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var run_id uuid.UUID
+		if err := rows.Scan(&run_id); err != nil {
+			return nil, err
+		}
+		items = append(items, run_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockDeliveryOfTenant = `-- name: LockDeliveryOfTenant :one
+
+SELECT d.status, d.endpoint_id, m.test
+FROM /* TEMPLATE: schema */delivery AS d
+JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
+WHERE d.id = $1 AND m.tenant = $2
+FOR UPDATE OF d
+`
+
+type LockDeliveryOfTenantParams struct {
+	ID     uuid.UUID
+	Tenant string
+}
+
+type LockDeliveryOfTenantRow struct {
+	Status     DeliveryStatus
+	EndpointID uuid.UUID
+	Test       bool
+}
+
+// Sending a delivery again: lock order delivery, then endpoint, as a record takes them.
+func (q *Queries) LockDeliveryOfTenant(ctx context.Context, db DBTX, arg LockDeliveryOfTenantParams) (LockDeliveryOfTenantRow, error) {
+	row := db.QueryRow(ctx, lockDeliveryOfTenant, arg.ID, arg.Tenant)
+	var i LockDeliveryOfTenantRow
+	err := row.Scan(&i.Status, &i.EndpointID, &i.Test)
+	return i, err
 }
 
 const lockEndpointState = `-- name: LockEndpointState :one
@@ -334,18 +439,64 @@ func (q *Queries) LockEndpointState(ctx context.Context, db DBTX, id uuid.UUID) 
 	return state, err
 }
 
+const lockFailedDeliveries = `-- name: LockFailedDeliveries :many
+SELECT d.id
+FROM /* TEMPLATE: schema */delivery AS d
+JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
+WHERE d.endpoint_id = $1 AND d.status = 'failed' AND d.created_at >= $2 AND NOT m.test
+    AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $3)
+ORDER BY d.id
+LIMIT $4
+FOR UPDATE OF d
+`
+
+type LockFailedDeliveriesParams struct {
+	EndpointID uuid.UUID
+	Since      time.Time
+	Tenant     string
+	Max        int32
+}
+
+// Up to max of the endpoint's failed deliveries since the time given, oldest first,
+// test messages aside.
+func (q *Queries) LockFailedDeliveries(ctx context.Context, db DBTX, arg LockFailedDeliveriesParams) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, lockFailedDeliveries,
+		arg.EndpointID,
+		arg.Since,
+		arg.Tenant,
+		arg.Max,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockQueuedDelivery = `-- name: LockQueuedDelivery :one
 WITH clock AS (
-    SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
+    SELECT coalesce($4::timestamptz, statement_timestamp()) AS now
 )
 SELECT d.endpoint_id, c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d, clock AS c
-WHERE d.id = $1 AND d.status = 'queued' AND d.attempts = $2
+WHERE d.id = $1 AND d.run_id = $2 AND d.status = 'queued' AND d.attempts = $3
 FOR UPDATE OF d
 `
 
 type LockQueuedDeliveryParams struct {
 	ID       uuid.UUID
+	RunID    uuid.UUID
 	Attempts int32
 	Now      *time.Time
 }
@@ -355,13 +506,97 @@ type LockQueuedDeliveryRow struct {
 	Now        time.Time
 }
 
-// Locks the delivery if it is still queued with the attempts the caller saw, so a re-run
-// after a lost lease can't record an attempt twice. Lock order: delivery, then endpoint.
+// Locks the delivery if it is still queued, on the run and with the attempts the caller
+// saw, so a re-run after a lost lease can't record an attempt twice. Lock order:
+// delivery, then endpoint.
 func (q *Queries) LockQueuedDelivery(ctx context.Context, db DBTX, arg LockQueuedDeliveryParams) (LockQueuedDeliveryRow, error) {
-	row := db.QueryRow(ctx, lockQueuedDelivery, arg.ID, arg.Attempts, arg.Now)
+	row := db.QueryRow(ctx, lockQueuedDelivery,
+		arg.ID,
+		arg.RunID,
+		arg.Attempts,
+		arg.Now,
+	)
 	var i LockQueuedDeliveryRow
 	err := row.Scan(&i.EndpointID, &i.Now)
 	return i, err
+}
+
+const missingMessages = `-- name: MissingMessages :many
+SELECT m.id, m.created_at
+FROM /* TEMPLATE: schema */message AS m
+JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = $1 AND e.tenant = m.tenant
+WHERE m.tenant = $2 AND m.created_at >= $3 AND NOT m.test
+    AND e.event_types && ARRAY[m.event_type, '*']
+    AND NOT EXISTS (
+        SELECT FROM /* TEMPLATE: schema */delivery AS d WHERE d.message_id = m.id AND d.endpoint_id = e.id
+    )
+ORDER BY m.created_at, m.id
+LIMIT $4
+FOR KEY SHARE OF m
+`
+
+type MissingMessagesParams struct {
+	EndpointID uuid.UUID
+	Tenant     string
+	Since      time.Time
+	Max        int32
+}
+
+type MissingMessagesRow struct {
+	ID        string
+	CreatedAt time.Time
+}
+
+// Up to max of the tenant's messages since the time given, oldest first, of a type the
+// endpoint subscribes to, that it has no delivery of; test messages aside. Each is held
+// from deletion until the deliveries are in.
+func (q *Queries) MissingMessages(ctx context.Context, db DBTX, arg MissingMessagesParams) ([]MissingMessagesRow, error) {
+	rows, err := db.Query(ctx, missingMessages,
+		arg.EndpointID,
+		arg.Tenant,
+		arg.Since,
+		arg.Max,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MissingMessagesRow
+	for rows.Next() {
+		var i MissingMessagesRow
+		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const requeueDeliveries = `-- name: RequeueDeliveries :exec
+WITH clock AS (
+    SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */delivery AS d SET
+    status = 'queued', failure = NULL, delivered_at = NULL,
+    run_id = r.run_id, round_base = d.attempts,
+    next_attempt_at = c.now, updated_at = c.now
+FROM (SELECT unnest($1::uuid[]) AS id, unnest($2::uuid[]) AS run_id) AS r, clock AS c
+WHERE d.id = r.id
+`
+
+type RequeueDeliveriesParams struct {
+	Ids    []uuid.UUID
+	RunIds []uuid.UUID
+	Now    *time.Time
+}
+
+// Starts a new run of each delivery: due now, with a fresh schedule.
+func (q *Queries) RequeueDeliveries(ctx context.Context, db DBTX, arg RequeueDeliveriesParams) error {
+	_, err := db.Exec(ctx, requeueDeliveries, arg.Ids, arg.RunIds, arg.Now)
+	return err
 }
 
 const subscribedEndpoints = `-- name: SubscribedEndpoints :many

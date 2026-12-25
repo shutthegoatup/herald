@@ -94,6 +94,7 @@ func eventually(t testing.TB, what string, cond func() bool) {
 
 type deliveryRow struct {
 	ID            uuid.UUID
+	RunID         uuid.UUID
 	Status        string
 	Failure       *string
 	Attempts      int
@@ -102,7 +103,7 @@ type deliveryRow struct {
 
 func deliveriesOf(t testing.TB, c *Client, m MessageID) []deliveryRow {
 	t.Helper()
-	rows, err := pool(t).Query(t.Context(), `SELECT id, status::text, failure::text, attempts, next_attempt_at
+	rows, err := pool(t).Query(t.Context(), `SELECT id, run_id, status::text, failure::text, attempts, next_attempt_at
 		FROM `+c.Schema()+`.delivery WHERE message_id = $1 ORDER BY endpoint_id`, string(m))
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +174,7 @@ func TestPublishReachesSubscribersOnly(t *testing.T) {
 		t.Errorf("delivered to %v, want %v", endpoints, want)
 	}
 	q := c.queue.(*fakeQueue)
-	if got := q.queued(); len(got) != 2 || !slices.ContainsFunc(deliveriesOf(t, c, id), func(d deliveryRow) bool { return DeliveryID(d.ID) == got[0] }) {
+	if got := q.queued(); len(got) != 2 || !slices.ContainsFunc(deliveriesOf(t, c, id), func(d deliveryRow) bool { return RunID(d.RunID) == got[0] }) {
 		t.Errorf("queued %v for the deliveries %v", got, deliveriesOf(t, c, id))
 	}
 
@@ -258,12 +259,12 @@ func TestRerunAfterALostLease(t *testing.T) {
 	id := publish(t, c, "t", "a", nil)
 	d := deliveryOf(t, c, id)
 
-	v, err := c.Attempt(ctx, DeliveryID(d.ID))
+	v, err := c.Attempt(ctx, RunID(d.RunID))
 	if err != nil || v.Kind != Retry || v.After != 5*time.Second {
 		t.Fatalf("first run = %+v, %v; want a retry in 5s", v, err)
 	}
 	clock.Advance(time.Second)
-	v, err = c.Attempt(ctx, DeliveryID(d.ID))
+	v, err = c.Attempt(ctx, RunID(d.RunID))
 	if err != nil || v.Kind != Wait || v.After != 4*time.Second {
 		t.Errorf("an early re-run = %+v, %v; want a snooze until the retry is due", v, err)
 	}
@@ -274,12 +275,12 @@ func TestRerunAfterALostLease(t *testing.T) {
 	// Two runs that both read the delivery before either records: one attempt is kept,
 	// and the run that lost looks again rather than ending the job.
 	clock.Advance(4 * time.Second)
-	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{ID: d.ID, Now: c.clock()})
+	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: d.RunID, Now: c.clock()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	res := webhooks.Result{Outcome: webhooks.Failed, Status: 500, Err: &webhooks.StatusError{Status: 500}}
-	a := attempt{delivery: d.ID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: row.Attempts + 1, started: row.Now, res: res}
+	a := attempt{delivery: d.ID, run: d.RunID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: row.Attempts + 1, started: row.Now, res: res}
 	won, err := c.recordAttempt(ctx, a, row.Attempts)
 	if err != nil || won.Kind != Retry {
 		t.Fatalf("the first record = %+v, %v", won, err)
@@ -310,7 +311,7 @@ func TestCancelledAttemptRecordsNothing(t *testing.T) {
 	createAt(t, c, "t", slow.URL, AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	d := deliveryOf(t, c, id)
-	if _, err := c.Attempt(ctx, DeliveryID(d.ID)); !errors.Is(err, context.Canceled) {
+	if _, err := c.Attempt(ctx, RunID(d.RunID)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("deliver: err = %v, want the cancellation", err)
 	}
 	if got := deliveryOf(t, c, id); got.Attempts != 0 || got.Status != "queued" {
@@ -324,13 +325,13 @@ func TestRecordOutlivesTheHandler(t *testing.T) {
 	createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	d := deliveryOf(t, c, id)
-	row, err := c.queries.DeliveryToAttempt(t.Context(), c.conn(), dbsqlc.DeliveryToAttemptParams{ID: d.ID, Now: c.clock()})
+	row, err := c.queries.DeliveryToAttempt(t.Context(), c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: d.RunID, Now: c.clock()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // shutdown, just after the endpoint answered
-	a := attempt{delivery: d.ID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: 1, started: row.Now,
+	a := attempt{delivery: d.ID, run: d.RunID, endpoint: row.EndpointID, endpointSeen: row.EndpointRevision, n: 1, started: row.Now,
 		res: webhooks.Result{Outcome: webhooks.Delivered, Status: 200}}
 	if v, err := c.recordAttempt(ctx, a, 0); err != nil || v.Kind != Done || v.Err != nil {
 		t.Fatalf("recordAttempt = %+v, %v", v, err)
@@ -346,7 +347,7 @@ func TestDeleteEndpointWaitsForARecord(t *testing.T) {
 	c, _ := newDeliveryClient(t, Config{})
 	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
 	d := deliveryOf(t, c, publish(t, c, "t", "a", nil))
-	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{ID: d.ID, Now: c.clock()})
+	row, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: d.RunID, Now: c.clock()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +357,7 @@ func TestDeleteEndpointWaitsForARecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if _, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: d.ID, Now: c.clock()}); err != nil {
+	if _, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{ID: d.ID, RunID: d.RunID, Now: c.clock()}); err != nil {
 		t.Fatal(err)
 	}
 	deleted := make(chan error, 1)
@@ -448,7 +449,7 @@ func TestAbandonFailsOnlyQueuedDeliveries(t *testing.T) {
 	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".delivery SET status = 'delivered', delivered_at = now() WHERE id = $1", delivered.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Abandon(ctx, DeliveryID(queued.ID), DeliveryID(delivered.ID), DeliveryID(uuid.NewV7())); err != nil {
+	if err := c.Abandon(ctx, RunID(queued.RunID), RunID(delivered.RunID), RunID(uuid.NewV7())); err != nil {
 		t.Fatal(err)
 	}
 	for _, tt := range []struct {

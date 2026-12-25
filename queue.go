@@ -12,13 +12,37 @@ import (
 // A Queue runs herald's attempts. [github.com/shutthegoatup/herald/heralddrover] runs them
 // on drover and [github.com/shutthegoatup/herald/heraldriver] on River.
 //
-// A queue gives each delivery it was handed to [Client.Attempt], and again whenever the
-// result says. A delivery whose run the queue gives up on, as on a worker that keeps
-// dying mid-attempt, goes to [Client.Abandon]: otherwise it would stay queued for ever.
+// A queue gives each run it was handed to [Client.Attempt], and again whenever the result
+// says. A run the queue gives up on, as on a worker that keeps dying mid-attempt, goes to
+// [Client.Abandon]: otherwise its delivery would stay queued for ever.
 type Queue interface {
-	// Enqueue queues a run for each delivery, in tx: herald's transaction on its database,
-	// so the deliveries and their runs commit together.
-	Enqueue(ctx context.Context, tx pgx.Tx, deliveries []DeliveryID) error
+	// Enqueue queues the runs, in tx: herald's transaction on its database, so the
+	// deliveries and their runs commit together.
+	Enqueue(ctx context.Context, tx pgx.Tx, runs []RunID) error
+}
+
+// RunID identifies one run of a delivery in its queue. A delivery sent again gets a new
+// run, and a run left over from before acts on nothing. Its text form is a UUID.
+type RunID uuid.UUID
+
+// ParseRunID parses the text form of a RunID.
+func ParseRunID(s string) (RunID, error) {
+	id, err := uuid.Parse(s)
+	if err != nil {
+		return RunID{}, fmt.Errorf("%w: %w", ErrInvalidID, err)
+	}
+	return RunID(id), nil
+}
+
+func (id RunID) String() string { return uuid.UUID(id).String() }
+
+func (id RunID) MarshalText() ([]byte, error) { return uuid.UUID(id).MarshalText() }
+
+func (id *RunID) UnmarshalText(b []byte) error {
+	if err := (*uuid.UUID)(id).UnmarshalText(b); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidID, err)
+	}
+	return nil
 }
 
 // DeliveryID identifies a delivery: one message to one endpoint. Its text form is a UUID.

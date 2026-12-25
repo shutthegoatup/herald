@@ -13,7 +13,9 @@
 // posted outside any transaction, and recorded with its outcome. A failed attempt is made
 // again on the schedule of Config.Retry; an endpoint that answers 410 Gone, or fails every
 // attempt for Config.DisableAfter, is disabled, as Svix does, and the application hears
-// through Hooks.OnDisabled. Enabling it again sends nothing by itself.
+// through Hooks.OnDisabled. Enabling it again sends nothing by itself: [Client.Resend],
+// [Client.RecoverFailed] and [Client.ReplayMissing] send what it should have had, and
+// [Client.SendTest] sends it a test message.
 //
 // The protocol itself is [github.com/shutthegoatup/herald/webhooks], which signs and sends
 // Standard Webhooks and keeps no state.
