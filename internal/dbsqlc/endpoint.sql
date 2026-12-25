@@ -52,12 +52,6 @@ RETURNING e.*;
 -- name: EnableEndpoint :one
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
-),
--- FOR UPDATE, unlike the update's own lock, waits for a Publish that read the endpoint
--- disabled and holds it: committing after, its message would be out of the sight of a
--- ReplayMissing run once the endpoint is enabled.
-held AS (
-    SELECT x.id FROM /* TEMPLATE: schema */endpoint AS x WHERE x.id = @id AND x.tenant = @tenant FOR UPDATE
 )
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     state = 'enabled',
@@ -65,8 +59,8 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
     revision = CASE WHEN e.state = 'enabled' THEN e.revision ELSE e.revision + 1 END,
     state_changed_at = CASE WHEN e.state = 'enabled' THEN e.state_changed_at ELSE c.now END,
     updated_at = CASE WHEN e.state = 'enabled' THEN e.updated_at ELSE c.now END
-FROM clock AS c, held AS h
-WHERE e.id = h.id
+FROM clock AS c
+WHERE e.id = @id AND e.tenant = @tenant
 RETURNING e.*;
 
 -- name: LockEndpointDeliveries :exec

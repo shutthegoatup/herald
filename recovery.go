@@ -135,6 +135,11 @@ func (c *Client) RecoverFailed(ctx context.Context, tenant Tenant, endpoint Endp
 // disabled, in batches: up to limit of them (0 is 50) after the message given, in the
 // order they were published. Pass an empty after for the first batch, then each batch's
 // Next. The endpoint must be enabled.
+//
+// It sees only committed messages. A publish in flight as the endpoint was enabled, which
+// read it as disabled, commits a message it misses: run it again a little later from the
+// same time to find those. Enabling doesn't wait for them, so that it can't be held up
+// by a busy tenant's publishes.
 func (c *Client) ReplayMissing(ctx context.Context, tenant Tenant, endpoint EndpointID, since time.Time, after MessageID, limit int) (Recovered, error) {
 	if !tenant.valid() {
 		return Recovered{}, ErrNotFound

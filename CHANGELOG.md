@@ -10,8 +10,8 @@
 - `herald`: requests are signed at the database's time, as their envelopes are, moved on by
   the time `Prepare` spent, so a host whose clock is off doesn't get refused by receivers
   and counted against them.
-- `herald`: enabling an endpoint waits for a publish holding it as disabled. Committing
-  after, its message was out of sight of a `ReplayMissing` run just after enabling.
+- `herald`: `ReplayMissing` says it sees only committed messages, so a publish in flight as an
+  endpoint is enabled needs a second run to be found.
 - `webhooks`: a name is refused as a private address only if every address it resolves to
   is. One with a public address that failed to answer is that failure, and is retried,
   where it failed the delivery for good.
