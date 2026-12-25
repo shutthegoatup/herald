@@ -104,12 +104,12 @@ func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
 	})
 }
 
-func (q *testQueue) Run(t testing.TB, d herald.DeliveryID) heraldtest.Status {
+func (q *testQueue) Run(t testing.TB, r herald.RunID) heraldtest.Status {
 	t.Helper()
 	var state string
 	var at time.Time
 	if err := q.pool.QueryRow(t.Context(), `SELECT state::text, scheduled_at FROM `+q.schema+`.river_job
-		WHERE kind = $1 AND args->>'delivery' = $2`, attemptArgs{}.Kind(), d.String()).Scan(&state, &at); err != nil {
+		WHERE kind = $1 AND args->>'run' = $2`, attemptArgs{}.Kind(), r.String()).Scan(&state, &at); err != nil {
 		t.Fatal(err)
 	}
 	switch state {
@@ -139,10 +139,10 @@ func (q *testQueue) Runs(t testing.TB) int {
 }
 
 // GiveUp leaves the run one attempt short of its limit.
-func (q *testQueue) GiveUp(t testing.TB, d herald.DeliveryID) {
+func (q *testQueue) GiveUp(t testing.TB, r herald.RunID) {
 	t.Helper()
-	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.schema+".river_job SET attempt = max_attempts - 1 WHERE kind = $1 AND args->>'delivery' = $2",
-		attemptArgs{}.Kind(), d.String()); err != nil {
+	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.schema+".river_job SET attempt = max_attempts - 1 WHERE kind = $1 AND args->>'run' = $2",
+		attemptArgs{}.Kind(), r.String()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -236,12 +236,12 @@ func TestTimeoutCountsAndStopDoesnt(t *testing.T) {
 	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
-	var d herald.DeliveryID
-	if err := pool.QueryRow(ctx, "SELECT id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
+	var d herald.RunID
+	if err := pool.QueryRow(ctx, "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
 	w := &attemptWorker{client: c, timeout: time.Minute, logger: heraldtest.Quiet}
-	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: herald.MaxFaults + crashAllowance}, Args: attemptArgs{Delivery: d}}
+	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: herald.MaxFaults + crashAllowance}, Args: attemptArgs{Run: d}}
 
 	stop, stopped := context.WithCancelCause(ctx)
 	cancel = func() { stopped(errors.New("River is stopping")) }
@@ -279,8 +279,8 @@ func TestLastFailedAttemptAbandons(t *testing.T) {
 	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
-	var d herald.DeliveryID
-	if err := pool.QueryRow(ctx, "SELECT id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
+	var d herald.RunID
+	if err := pool.QueryRow(ctx, "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
 	w := &attemptWorker{client: c, timeout: time.Minute, logger: heraldtest.Quiet}
@@ -295,7 +295,7 @@ func TestLastFailedAttemptAbandons(t *testing.T) {
 		attempt int
 		want    string
 	}{{max - 1, "queued"}, {max, "failed"}} {
-		j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: tt.attempt, MaxAttempts: max}, Args: attemptArgs{Delivery: d}}
+		j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: tt.attempt, MaxAttempts: max}, Args: attemptArgs{Run: d}}
 		if err := w.Work(ctx, j); err == nil {
 			t.Errorf("attempt %d: no error, want herald's fault returned", tt.attempt)
 		}

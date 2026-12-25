@@ -210,6 +210,8 @@ type Delivery struct {
 	DeliveredAt   *time.Time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+	RunID         uuid.UUID
+	RoundBase     int32
 }
 
 type Endpoint struct {
@@ -241,4 +243,5 @@ type Message struct {
 	EventType string
 	Body      []byte
 	CreatedAt time.Time
+	Test      bool
 }

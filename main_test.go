@@ -146,17 +146,17 @@ func newSchemaClient(t testing.TB, cfg Config) *Client {
 // call Attempt themselves. Each queue's own tests run the conformance suite.
 type fakeQueue struct {
 	mu   sync.Mutex
-	runs []DeliveryID
+	runs []RunID
 }
 
-func (q *fakeQueue) Enqueue(_ context.Context, _ pgx.Tx, deliveries []DeliveryID) error {
+func (q *fakeQueue) Enqueue(_ context.Context, _ pgx.Tx, runs []RunID) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.runs = append(q.runs, deliveries...)
+	q.runs = append(q.runs, runs...)
 	return nil
 }
 
-func (q *fakeQueue) queued() []DeliveryID {
+func (q *fakeQueue) queued() []RunID {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return slices.Clone(q.runs)

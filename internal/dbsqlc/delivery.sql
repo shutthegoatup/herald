@@ -12,14 +12,15 @@ ORDER BY e.id
 FOR KEY SHARE OF e;
 
 -- name: InsertMessage :exec
-INSERT INTO /* TEMPLATE: schema */message (id, tenant, event_type, body, created_at)
-VALUES (@id, @tenant, @event_type, @body, @created_at);
+INSERT INTO /* TEMPLATE: schema */message (id, tenant, event_type, body, created_at, test)
+VALUES (@id, @tenant, @event_type, @body, @created_at, @test);
 
 -- name: InsertDeliveries :exec
 INSERT INTO /* TEMPLATE: schema */delivery (
-    id, message_id, endpoint_id, status, next_attempt_at, created_at, updated_at
+    id, run_id, message_id, endpoint_id, status, next_attempt_at, created_at, updated_at
 )
-SELECT unnest(@ids::uuid[]), @message_id, unnest(@endpoint_ids::uuid[]), 'queued', @created_at, @created_at, @created_at;
+SELECT unnest(@ids::uuid[]), unnest(@run_ids::uuid[]), @message_id, unnest(@endpoint_ids::uuid[]),
+    'queued', @created_at, @created_at, @created_at;
 
 -- name: DeliveryToAttempt :one
 -- What an attempt needs, read without locks: the POST happens outside any transaction.
@@ -27,25 +28,26 @@ WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
 SELECT
-    d.status, d.attempts, d.next_attempt_at,
+    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at,
     e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
-    m.id AS message_id, m.body,
+    m.id AS message_id, m.body, m.test,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
 JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = d.endpoint_id
 JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
 CROSS JOIN clock AS c
-WHERE d.id = @id;
+WHERE d.run_id = @run_id;
 
 -- name: LockQueuedDelivery :one
--- Locks the delivery if it is still queued with the attempts the caller saw, so a re-run
--- after a lost lease can't record an attempt twice. Lock order: delivery, then endpoint.
+-- Locks the delivery if it is still queued, on the run and with the attempts the caller
+-- saw, so a re-run after a lost lease can't record an attempt twice. Lock order:
+-- delivery, then endpoint.
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
 SELECT d.endpoint_id, c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d, clock AS c
-WHERE d.id = @id AND d.status = 'queued' AND d.attempts = @attempts
+WHERE d.id = @id AND d.run_id = @run_id AND d.status = 'queued' AND d.attempts = @attempts
 FOR UPDATE OF d;
 
 -- name: LockEndpointState :one
@@ -108,4 +110,78 @@ WITH clock AS (
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
 FROM clock AS c
-WHERE d.id = ANY(@ids::uuid[]) AND d.status = 'queued';
+WHERE d.run_id = ANY(@run_ids::uuid[]) AND d.status = 'queued';
+
+-- Sending a delivery again: lock order delivery, then endpoint, as a record takes them.
+
+-- name: LockDeliveryOfTenant :one
+SELECT d.id, d.status, m.test
+FROM /* TEMPLATE: schema */delivery AS d
+JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
+WHERE d.message_id = @message_id AND d.endpoint_id = @endpoint_id AND m.tenant = @tenant
+FOR UPDATE OF d;
+
+-- name: LockFailedDeliveries :many
+-- Up to max of the endpoint's failed deliveries of messages published since the time
+-- given, after the message given, in message order; test messages aside.
+SELECT d.id, d.message_id
+FROM /* TEMPLATE: schema */delivery AS d
+JOIN /* TEMPLATE: schema */message AS m ON m.id = d.message_id
+WHERE d.endpoint_id = @endpoint_id AND d.status = 'failed' AND d.message_id > @after
+    AND m.created_at >= @since AND NOT m.test
+    AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = @endpoint_id AND e.tenant = @tenant)
+ORDER BY d.message_id
+LIMIT @max
+FOR UPDATE OF d;
+
+-- name: EndpointStateShared :one
+-- The endpoint's state, held from deletion for the rest of the transaction, and the time.
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+SELECT e.state, c.now::timestamptz AS now
+FROM /* TEMPLATE: schema */endpoint AS e, clock AS c
+WHERE e.id = @id AND e.tenant = @tenant
+FOR KEY SHARE OF e;
+
+-- name: RequeueDeliveries :exec
+-- Starts a new run of each delivery: due now, with a fresh schedule.
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+UPDATE /* TEMPLATE: schema */delivery AS d SET
+    status = 'queued', failure = NULL, delivered_at = NULL,
+    run_id = r.run_id, round_base = d.attempts,
+    next_attempt_at = c.now, updated_at = c.now
+FROM (SELECT unnest(@ids::uuid[]) AS id, unnest(@run_ids::uuid[]) AS run_id) AS r, clock AS c
+WHERE d.id = r.id;
+
+-- name: MissingMessages :many
+-- Up to max of the tenant's messages published since the time given, after the message
+-- given, in order, of a type the endpoint subscribes to, that it has no delivery of; test
+-- messages aside. Each is held from deletion until the deliveries are in.
+SELECT m.id
+FROM /* TEMPLATE: schema */message AS m
+JOIN /* TEMPLATE: schema */endpoint AS e ON e.id = @endpoint_id AND e.tenant = m.tenant
+WHERE m.tenant = @tenant AND m.id > @after AND m.created_at >= @since AND NOT m.test
+    AND e.event_types && ARRAY[m.event_type, '*']
+    AND NOT EXISTS (
+        SELECT FROM /* TEMPLATE: schema */delivery AS d WHERE d.message_id = m.id AND d.endpoint_id = e.id
+    )
+ORDER BY m.id
+LIMIT @max
+FOR KEY SHARE OF m;
+
+-- name: InsertMissingDeliveries :many
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+)
+INSERT INTO /* TEMPLATE: schema */delivery (
+    id, run_id, message_id, endpoint_id, status, next_attempt_at, created_at, updated_at
+)
+SELECT r.id, r.run_id, r.message_id, @endpoint_id, 'queued', c.now, c.now, c.now
+FROM (
+    SELECT unnest(@ids::uuid[]) AS id, unnest(@run_ids::uuid[]) AS run_id, unnest(@message_ids::text[]) AS message_id
+) AS r, clock AS c
+ON CONFLICT (message_id, endpoint_id) DO NOTHING
+RETURNING run_id;

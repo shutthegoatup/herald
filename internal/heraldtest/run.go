@@ -40,6 +40,8 @@ func Run(t *testing.T, h Harness) {
 		{"FailureClockRestartsAfterAQuietSpell", failureClockRestartsAfterAQuietSpell},
 		{"SlowRetriesDontRestartTheFailureClock", slowRetriesDontRestartTheFailureClock},
 		{"OutcomesForAnOldURLDontCount", outcomesForAnOldURLDontCount},
+		{"ResendRunsAgain", resendRunsAgain},
+		{"SendTestRunsOnce", sendTestRunsOnce},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -59,7 +61,7 @@ func publishQueuesARunPerDelivery(t *testing.T, h Harness) {
 		t.Fatalf("%d deliveries, %d runs; want 2 of each", len(ds), s.q.Runs(t))
 	}
 	for _, d := range ds {
-		if r := s.q.Run(t, herald.DeliveryID(d.ID)); r.State != Ready {
+		if r := s.q.Run(t, herald.RunID(d.RunID)); r.State != Ready {
 			t.Errorf("run of %v is %v, want ready", d.ID, r.State)
 		}
 	}
@@ -312,7 +314,7 @@ func deletedEndpointsDeliveriesGo(t *testing.T, h Harness) {
 	r := newReceiver(t, always(http.StatusOK))
 	e, _ := s.create(r.URL, herald.AllEvents)
 	id := s.publish("a", nil)
-	d := herald.DeliveryID(s.delivery(id).ID)
+	d := herald.RunID(s.delivery(id).RunID)
 	if err := s.c.DeleteEndpoint(t.Context(), "t", e.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -360,14 +362,15 @@ func aSlowFaultWaitsFaultWaitFromItsEnd(t *testing.T, h Harness) {
 	var clock *Clock
 	s := newSuite(t, h, herald.Config{Sealer: Sealer{
 		FailOpen: errors.New("key ring unavailable"),
-		Opening:  func() { clock.Advance(time.Minute) }, // it took a minute to fail
+		// It took 20s to fail: within a queue's lease, which a clock jumping past would end.
+		Opening: func() { clock.Advance(20 * time.Second) },
 	}})
 	clock = s.clock
 	s.create("https://example.com/a", herald.AllEvents)
 	s.work()
 	id := s.publish("a", nil)
 	run := s.waiting(id)
-	if want := s.clock.Now().Add(herald.FaultWait); run.At.Before(want) || run.At.After(want.Add(time.Minute)) {
+	if want := s.clock.Now().Add(herald.FaultWait); run.At.Before(want) || run.At.After(want.Add(time.Second)) {
 		t.Errorf("runs at %v, want about %v: FaultWait from when the fault came back", run.At, want)
 	}
 }
@@ -399,7 +402,7 @@ func givingUpAbandonsTheDelivery(t *testing.T, h Harness) {
 	s := newSuite(t, h, herald.Config{Sealer: Sealer{FailOpen: errors.New("key ring unavailable")}})
 	s.create("https://example.com/a", herald.AllEvents)
 	id := s.publish("a", nil)
-	s.q.GiveUp(t, herald.DeliveryID(s.delivery(id).ID))
+	s.q.GiveUp(t, herald.RunID(s.delivery(id).RunID))
 	s.work()
 	Eventually(t, "the delivery to be abandoned", func() bool { return s.delivery(id).Status == "failed" })
 	if got := s.delivery(id); *got.Failure != "abandoned" {
@@ -470,5 +473,50 @@ func outcomesForAnOldURLDontCount(t *testing.T, h Harness) {
 	Eventually(t, "delivery to the new URL", func() bool { return s.delivery(id).Status == "delivered" })
 	if fresh.count() != 1 {
 		t.Errorf("the new URL got %d requests", fresh.count())
+	}
+}
+
+func resendRunsAgain(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{Retry: &webhooks.Retry{Schedule: []time.Duration{}}})
+	var failing atomic.Bool
+	failing.Store(true)
+	r := newReceiver(t, func(int) (int, string) {
+		if failing.Load() {
+			return http.StatusInternalServerError, ""
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := s.create(r.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
+	first := s.delivery(id)
+	Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
+	failing.Store(false)
+	if err := s.c.Resend(t.Context(), "t", e.ID, id); err != nil {
+		t.Fatal(err)
+	}
+	Eventually(t, "the delivery again", func() bool { return s.delivery(id).Status == "delivered" })
+	if d := s.delivery(id); d.Attempts != 2 || d.RunID == first.RunID || r.count() != 2 {
+		t.Errorf("after Resend: %+v, %d requests", d, r.count())
+	}
+	if run := s.q.Run(t, herald.RunID(first.RunID)); run.State != Finished {
+		t.Errorf("the first run: %v", run.State)
+	}
+}
+
+func sendTestRunsOnce(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	e, _ := s.create(r.URL, "other")
+	s.work()
+	id, err := s.c.SendTest(t.Context(), "t", e.ID, "invoice.paid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Eventually(t, "the test to fail", func() bool { return s.delivery(id).Status == "failed" })
+	Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
+	if r.count() != 1 || !s.endpoint(e.ID).FailingSince.IsZero() {
+		t.Errorf("%d requests, endpoint %+v: want one, uncounted", r.count(), s.endpoint(e.ID))
 	}
 }

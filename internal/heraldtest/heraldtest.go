@@ -41,13 +41,13 @@ type Queue interface {
 	// Work runs workers making the client's attempts, concurrency at a time, until the
 	// test ends.
 	Work(t testing.TB, c *herald.Client, concurrency int)
-	// Run reports the delivery's run.
-	Run(t testing.TB, d herald.DeliveryID) Status
+	// Run reports the run.
+	Run(t testing.TB, r herald.RunID) Status
 	// Runs counts the runs the queue holds.
 	Runs(t testing.TB) int
-	// GiveUp makes the next failure of the delivery's run the queue's last, so the queue
+	// GiveUp makes the run's next failure the queue's last, so the queue
 	// gives up on it.
-	GiveUp(t testing.TB, d herald.DeliveryID)
+	GiveUp(t testing.TB, r herald.RunID)
 }
 
 // Status is where a delivery's run is, as the queue holds it.
@@ -279,6 +279,7 @@ func (s *suite) work() { s.q.Work(s.t, s.c, 1) }
 
 type deliveryRow struct {
 	ID            uuid.UUID
+	RunID         uuid.UUID
 	Status        string
 	Failure       *string
 	Attempts      int
@@ -287,7 +288,7 @@ type deliveryRow struct {
 
 func (s *suite) deliveries(m herald.MessageID) []deliveryRow {
 	s.t.Helper()
-	rows, err := Pool(s.t).Query(s.t.Context(), `SELECT id, status::text, failure::text, attempts, next_attempt_at
+	rows, err := Pool(s.t).Query(s.t.Context(), `SELECT id, run_id, status::text, failure::text, attempts, next_attempt_at
 		FROM `+s.c.Schema()+`.delivery WHERE message_id = $1 ORDER BY endpoint_id`, string(m))
 	if err != nil {
 		s.t.Fatal(err)
@@ -310,7 +311,7 @@ func (s *suite) delivery(m herald.MessageID) deliveryRow {
 
 func (s *suite) run(m herald.MessageID) Status {
 	s.t.Helper()
-	return s.q.Run(s.t, herald.DeliveryID(s.delivery(m).ID))
+	return s.q.Run(s.t, herald.RunID(s.delivery(m).RunID))
 }
 
 // waiting waits until the queue holds the message's run for later, so a test moves the

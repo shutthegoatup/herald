@@ -66,12 +66,12 @@ func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
 	})
 }
 
-func (q *testQueue) Run(t testing.TB, d herald.DeliveryID) heraldtest.Status {
+func (q *testQueue) Run(t testing.TB, r herald.RunID) heraldtest.Status {
 	t.Helper()
 	var state string
 	var at time.Time
 	if err := q.pool.QueryRow(t.Context(), `SELECT state::text, run_at FROM `+q.drover.Schema()+`.job
-		WHERE queue = $1 AND data->>'delivery' = $2`, q.name, d.String()).Scan(&state, &at); err != nil {
+		WHERE queue = $1 AND data->>'run' = $2`, q.name, r.String()).Scan(&state, &at); err != nil {
 		t.Fatal(err)
 	}
 	switch state {
@@ -101,15 +101,15 @@ func (q *testQueue) Runs(t testing.TB) int {
 }
 
 // GiveUp puts the run one failure from its queue's limit, its uncounted waits spent.
-func (q *testQueue) GiveUp(t testing.TB, d herald.DeliveryID) {
+func (q *testQueue) GiveUp(t testing.TB, r herald.RunID) {
 	t.Helper()
 	info, err := q.drover.Queue(t.Context(), q.name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	max := info.Config.MaxAttempts
-	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.drover.Schema()+".job SET failures = $1, attempt = $2 WHERE queue = $3 AND data->>'delivery' = $4",
-		max-1, max+herald.MaxFaults, q.name, d.String()); err != nil {
+	if _, err := q.pool.Exec(t.Context(), "UPDATE "+q.drover.Schema()+".job SET failures = $1, attempt = $2 WHERE queue = $3 AND data->>'run' = $4",
+		max-1, max+herald.MaxFaults, q.name, r.String()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -158,11 +158,11 @@ func faulting(t *testing.T) (runner, *drover.Job[job]) {
 	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
-	var d herald.DeliveryID
-	if err := q.pool.QueryRow(t.Context(), "SELECT id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
+	var d herald.RunID
+	if err := q.pool.QueryRow(t.Context(), "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
-	return runner{client: c, logger: heraldtest.Quiet}, &drover.Job[job]{Data: job{Delivery: d}, Attempt: 1}
+	return runner{client: c, logger: heraldtest.Quiet}, &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
 }
 
 func TestHeraldsFaultsCountOnceTheyRunOn(t *testing.T) {
@@ -194,12 +194,12 @@ func TestTimeLimitCountsAndShutdownDoesnt(t *testing.T) {
 	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
-	var d herald.DeliveryID
-	if err := q.pool.QueryRow(t.Context(), "SELECT id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
+	var d herald.RunID
+	if err := q.pool.QueryRow(t.Context(), "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
 	r := runner{client: c, logger: heraldtest.Quiet}
-	j := &drover.Job[job]{Data: job{Delivery: d}, Attempt: 1}
+	j := &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
 	for _, tt := range []struct {
 		cause error
 		check func(error) bool
