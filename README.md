@@ -6,14 +6,17 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
 
 ## Packages
 
-- `herald` stores webhook endpoints on Postgres, in a schema of its own: their URLs,
-  subscriptions and state, and their signing secrets, sealed by the application and rotated
-  with an overlap. Every call is scoped to a tenant.
+- `herald` stores and delivers webhooks on Postgres, in a schema of its own. Endpoints keep
+  their URLs, subscriptions and state, and signing secrets sealed by the application and
+  rotated with an overlap. Messages are published in the caller's transaction and attempted
+  on the application's [drover](https://github.com/shutthegoatup/drover) workers, retried on
+  the spec's schedule; an endpoint that answers 410 or keeps failing is disabled. Every call
+  is scoped to a tenant.
 - `webhooks` signs and sends webhooks as [Standard Webhooks](https://www.standardwebhooks.com/)
   describes: signed with the official library's symmetric (v1) scheme, posted only to public
   addresses, with the spec's status handling and retry schedule.
 
-Stored delivery, email and in-app notifications follow.
+Resending, recovery, email and in-app notifications follow.
 
 ## Install
 

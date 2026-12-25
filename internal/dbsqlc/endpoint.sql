@@ -50,6 +50,7 @@ WITH clock AS (
 )
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     state = 'enabled',
+    failing_since = CASE WHEN e.state = 'enabled' THEN e.failing_since END,
     state_changed_at = CASE WHEN e.state = 'enabled' THEN e.state_changed_at ELSE c.now END,
     updated_at = CASE WHEN e.state = 'enabled' THEN e.updated_at ELSE c.now END
 FROM clock AS c

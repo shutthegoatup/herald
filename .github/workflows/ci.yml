@@ -50,6 +50,12 @@ jobs:
           go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate -f internal/dbsqlc/sqlc.yaml
           test -z "$(git status --porcelain)" || { git status --porcelain; git diff; exit 1; }
       - run: go test -race -shuffle=on -cover ./...
+      # herald requires drover's oldest supported release; builds get the newest any
+      # module asks for, and drover may change its API in a minor release until v1.
+      - name: tests against drover's latest release
+        run: |
+          go get github.com/shutthegoatup/drover@latest
+          go test -race -shuffle=on ./...
 
   lint:
     runs-on: ubuntu-latest
