@@ -182,7 +182,7 @@ func TestSendRefusesPrivateAddresses(t *testing.T) {
 func TestSendRefusesURLs(t *testing.T) {
 	srv, hits := answering(t, http.StatusOK, nil)
 	httpsOnly := webhooks.NewSender(webhooks.Options{AllowPrivate: true})
-	for _, url := range []string{srv.URL, "/relative", "https://", "ftp://example.com/x", "::not a url"} {
+	for _, url := range []string{srv.URL, "/relative", "https://", "https://:443/x", "https://user:pw@example.com/x", "ftp://example.com/x", "::not a url"} {
 		res := httpsOnly.Send(context.Background(), webhooks.Endpoint{URL: url, Secrets: []string{webhooks.NewSecret()}},
 			webhooks.Message{ID: "msg_1"})
 		if res.Outcome != webhooks.Refused || !errors.Is(res.Err, webhooks.ErrURL) {

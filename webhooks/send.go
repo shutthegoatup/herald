@@ -59,8 +59,9 @@ func (o Outcome) String() string {
 }
 
 var (
-	// ErrURL is a URL that isn't absolute, or isn't https when only https is allowed.
-	ErrURL = errors.New("webhooks: the URL must be absolute and use https")
+	// ErrURL is a URL that isn't absolute, has no host name, carries a user or password,
+	// or isn't https when only https is allowed.
+	ErrURL = errors.New("webhooks: the URL must be absolute, use https and carry no credentials")
 	// ErrPrivateAddress is a host that is, or resolves to, an address that isn't public.
 	ErrPrivateAddress = errors.New("webhooks: the host is not a public address")
 	// ErrTimeout is an endpoint that didn't answer within the sender's timeouts.
@@ -199,9 +200,9 @@ func (s *Sender) Send(ctx context.Context, e Endpoint, m Message) Result {
 // Post posts a body already signed, with its headers, for a caller that signs in one
 // process and sends from another.
 func (s *Sender) Post(ctx context.Context, rawURL string, h http.Header, body []byte) Result {
-	target, err := url.Parse(rawURL)
-	if err != nil || target.Host == "" || !s.allowedScheme(target.Scheme) {
-		return Result{Outcome: Refused, Err: ErrURL}
+	target, err := s.ParseURL(rawURL)
+	if err != nil {
+		return Result{Outcome: Refused, Err: err}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
 	if err != nil {
@@ -243,6 +244,17 @@ func (s *Sender) Post(ctx context.Context, rawURL string, h http.Header, body []
 	result.Err = &StatusError{res.StatusCode}
 	result.RetryAfter = retryAfter(res.Header.Get("Retry-After"), time.Now())
 	return result
+}
+
+// ParseURL parses rawURL and reports ErrURL unless the sender would post to it: absolute,
+// with a host name, no user or password, and https unless Options.AllowHTTP. It doesn't
+// resolve the host; whether its address is public is checked when each connection is made.
+func (s *Sender) ParseURL(rawURL string) (*url.URL, error) {
+	target, err := url.Parse(rawURL)
+	if err != nil || target.Hostname() == "" || target.User != nil || !s.allowedScheme(target.Scheme) {
+		return nil, ErrURL
+	}
+	return target, nil
 }
 
 func (s *Sender) allowedScheme(scheme string) bool {

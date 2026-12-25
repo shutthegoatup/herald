@@ -6,11 +6,14 @@ Status: in development, before v0.1.0. Nothing here is stable yet.
 
 ## Packages
 
+- `herald` stores webhook endpoints on Postgres, in a schema of its own: their URLs,
+  subscriptions and state, and their signing secrets, sealed by the application and rotated
+  with an overlap. Every call is scoped to a tenant.
 - `webhooks` signs and sends webhooks as [Standard Webhooks](https://www.standardwebhooks.com/)
-  describes: signed with the official library's symmetric (v1) scheme, posted only to public addresses, with the
-  spec's status handling and retry schedule.
+  describes: signed with the official library's symmetric (v1) scheme, posted only to public
+  addresses, with the spec's status handling and retry schedule.
 
-Delivery state on Postgres, email and in-app notifications follow.
+Stored delivery, email and in-app notifications follow.
 
 ## Install
 
@@ -27,7 +30,12 @@ gofmt -l .
 go vet ./...
 golangci-lint run
 go mod tidy -diff
-go test -race -shuffle=on ./...
+HERALD_TEST_DATABASE_URL=postgres://… go test -race -shuffle=on ./...
+go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate -f internal/dbsqlc/sqlc.yaml
 ```
+
+Tests that need Postgres skip without `HERALD_TEST_DATABASE_URL`. Each makes, migrates and
+drops a schema of its own, so any database you can create schemas in will do. Queries are
+written in `internal/dbsqlc/*.sql`; regenerate after changing them or a migration.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change.
