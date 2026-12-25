@@ -59,6 +59,12 @@ jobs:
         run: |
           go get github.com/shutthegoatup/drover@latest
           go test -race -shuffle=on ./...
+          git checkout go.mod go.sum
+      # The same for River, herald's other queue.
+      - name: tests against River's latest release
+        run: |
+          go get github.com/riverqueue/river@latest github.com/riverqueue/river/riverdriver/riverpgxv5@latest github.com/riverqueue/river/rivertype@latest
+          go test -race -shuffle=on ./heraldriver/...
 
   lint:
     runs-on: ubuntu-latest
