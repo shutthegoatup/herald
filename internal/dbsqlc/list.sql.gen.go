@@ -192,14 +192,15 @@ SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.nex
     coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
     coalesce(a.body, '')::bytea AS last_body
 FROM (
-    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
-    FROM /* TEMPLATE: schema */delivery AS d
-    WHERE d.endpoint_id = $1
-        AND ($2::text = '' OR d.message_id < $2::text)
+    SELECT k.message_id
+    FROM /* TEMPLATE: schema */delivery AS k
+    WHERE k.endpoint_id = $1
+        AND ($2::text = '' OR k.message_id < $2::text)
         AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $3)
-    ORDER BY d.message_id DESC
+    ORDER BY k.message_id DESC
     LIMIT $4
-) AS p
+) AS page
+JOIN /* TEMPLATE: schema */delivery AS p ON p.message_id = page.message_id AND p.endpoint_id = $1
 JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
 LEFT JOIN LATERAL (
     SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
@@ -242,8 +243,8 @@ type ListDeliveriesRow struct {
 
 // Up to max of the tenant's endpoint's deliveries before the message given, newest first,
 // each with its latest attempt.
-// The page is picked from the endpoint's deliveries before joining their messages, so a page
-// deep in the history reads no newer messages.
+// The page's keys come from an index alone, before the rows are read and their messages
+// joined, so a page reads no newer messages and, filtered, no deliveries of other statuses.
 func (q *Queries) ListDeliveries(ctx context.Context, db DBTX, arg ListDeliveriesParams) ([]ListDeliveriesRow, error) {
 	rows, err := db.Query(ctx, listDeliveries,
 		arg.EndpointID,
@@ -299,15 +300,16 @@ SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.nex
     coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
     coalesce(a.body, '')::bytea AS last_body
 FROM (
-    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
-    FROM /* TEMPLATE: schema */delivery AS d
-    WHERE d.endpoint_id = $1
-        AND d.status = $2
-        AND ($3::text = '' OR d.message_id < $3::text)
+    SELECT k.message_id
+    FROM /* TEMPLATE: schema */delivery AS k
+    WHERE k.endpoint_id = $1
+        AND k.status = $2
+        AND ($3::text = '' OR k.message_id < $3::text)
         AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $4)
-    ORDER BY d.message_id DESC
+    ORDER BY k.message_id DESC
     LIMIT $5
-) AS p
+) AS page
+JOIN /* TEMPLATE: schema */delivery AS p ON p.message_id = page.message_id AND p.endpoint_id = $1
 JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
 LEFT JOIN LATERAL (
     SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
@@ -350,8 +352,8 @@ type ListDeliveriesOfRow struct {
 }
 
 // ListDeliveries, of one status.
-// The page is picked from the endpoint's deliveries before joining their messages, so a page
-// deep in the history reads no newer messages.
+// The page's keys come from an index alone, before the rows are read and their messages
+// joined, so a page reads no newer messages and, filtered, no deliveries of other statuses.
 func (q *Queries) ListDeliveriesOf(ctx context.Context, db DBTX, arg ListDeliveriesOfParams) ([]ListDeliveriesOfRow, error) {
 	rows, err := db.Query(ctx, listDeliveriesOf,
 		arg.EndpointID,

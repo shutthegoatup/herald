@@ -146,7 +146,10 @@ func TestRecordCapsTheBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := c.ListAttempts(ctx, "t", e.ID, id, AttemptQuery{})
-	if err != nil || len(got) != 1 || len(got[0].Body) != webhooks.MaxKeepBody {
-		t.Errorf("kept %d bytes, %v; want MaxKeepBody", len(got[0].Body), err)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("ListAttempts = %+v, %v", got, err)
+	}
+	if len(got[0].Body) != webhooks.MaxKeepBody {
+		t.Errorf("kept %d bytes, want MaxKeepBody", len(got[0].Body))
 	}
 }

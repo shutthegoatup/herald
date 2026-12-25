@@ -1,8 +1,8 @@
 -- name: ListDeliveries :many
 -- Up to max of the tenant's endpoint's deliveries before the message given, newest first,
 -- each with its latest attempt.
--- The page is picked from the endpoint's deliveries before joining their messages, so a page
--- deep in the history reads no newer messages.
+-- The page's keys come from an index alone, before the rows are read and their messages
+-- joined, so a page reads no newer messages and, filtered, no deliveries of other statuses.
 SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
     p.delivered_at, p.created_at, m.event_type, m.body, m.test,
     -- No attempt yet reads as attempt 0: attempts are numbered from 1.
@@ -12,14 +12,15 @@ SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.nex
     coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
     coalesce(a.body, '')::bytea AS last_body
 FROM (
-    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
-    FROM /* TEMPLATE: schema */delivery AS d
-    WHERE d.endpoint_id = @endpoint_id
-        AND (@before::text = '' OR d.message_id < @before::text)
+    SELECT k.message_id
+    FROM /* TEMPLATE: schema */delivery AS k
+    WHERE k.endpoint_id = @endpoint_id
+        AND (@before::text = '' OR k.message_id < @before::text)
         AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = @endpoint_id AND e.tenant = @tenant)
-    ORDER BY d.message_id DESC
+    ORDER BY k.message_id DESC
     LIMIT @max
-) AS p
+) AS page
+JOIN /* TEMPLATE: schema */delivery AS p ON p.message_id = page.message_id AND p.endpoint_id = @endpoint_id
 JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
 LEFT JOIN LATERAL (
     SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
@@ -32,8 +33,8 @@ ORDER BY p.message_id DESC;
 
 -- name: ListDeliveriesOf :many
 -- ListDeliveries, of one status.
--- The page is picked from the endpoint's deliveries before joining their messages, so a page
--- deep in the history reads no newer messages.
+-- The page's keys come from an index alone, before the rows are read and their messages
+-- joined, so a page reads no newer messages and, filtered, no deliveries of other statuses.
 SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.next_attempt_at,
     p.delivered_at, p.created_at, m.event_type, m.body, m.test,
     -- No attempt yet reads as attempt 0: attempts are numbered from 1.
@@ -43,15 +44,16 @@ SELECT p.id, p.message_id, p.endpoint_id, p.status, p.failure, p.attempts, p.nex
     coalesce(a.http_status, 0)::int AS last_http_status, coalesce(a.error, '')::text AS last_error,
     coalesce(a.body, '')::bytea AS last_body
 FROM (
-    SELECT d.id, d.message_id, d.endpoint_id, d.status, d.failure, d.attempts, d.next_attempt_at, d.delivered_at, d.created_at
-    FROM /* TEMPLATE: schema */delivery AS d
-    WHERE d.endpoint_id = @endpoint_id
-        AND d.status = @status
-        AND (@before::text = '' OR d.message_id < @before::text)
+    SELECT k.message_id
+    FROM /* TEMPLATE: schema */delivery AS k
+    WHERE k.endpoint_id = @endpoint_id
+        AND k.status = @status
+        AND (@before::text = '' OR k.message_id < @before::text)
         AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = @endpoint_id AND e.tenant = @tenant)
-    ORDER BY d.message_id DESC
+    ORDER BY k.message_id DESC
     LIMIT @max
-) AS p
+) AS page
+JOIN /* TEMPLATE: schema */delivery AS p ON p.message_id = page.message_id AND p.endpoint_id = @endpoint_id
 JOIN /* TEMPLATE: schema */message AS m ON m.id = p.message_id
 LEFT JOIN LATERAL (
     SELECT x.n, x.started_at, x.duration, x.outcome, x.http_status, x.error, x.body
