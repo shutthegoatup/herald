@@ -280,3 +280,35 @@ func roundTrip(t *testing.T, v, out any) {
 		t.Fatalf("%s: %v", b, err)
 	}
 }
+
+// A key read in a transaction that rolls back, with the migration that wrote it, isn't
+// kept, so the client's tickets still pass on another.
+func TestATicketKeyRolledBackIsntKept(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	createAt(t, c, "t", "https://example.com/a", AllEvents)
+	run := deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID
+	tx, err := pool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "UPDATE "+c.Schema()+".ticket_key SET key = decode(repeat('ab', 32), 'hex')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.With(tx).Prepare(ctx, RunID(run)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Another client on the schema, as on another host, reads the committed key.
+	replica, err := New(pool(t), Config{Schema: c.Schema(), Sealer: testSealer{}, Queue: c.queue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket := prepared(t, c, run).Ticket
+	if _, err := replica.Record(ctx, ticket, webhooks.Result{Outcome: webhooks.Delivered, Status: 200}); err != nil {
+		t.Errorf("a ticket after the rollback, on another client: %v", err)
+	}
+}

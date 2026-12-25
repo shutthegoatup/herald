@@ -9,5 +9,7 @@ CREATE TABLE /* TEMPLATE: schema */ticket_key (
 INSERT INTO /* TEMPLATE: schema */ticket_key (key)
 SELECT decode(replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''), 'hex');
 
--- The application's Hooks.StillWanted said the message was no longer wanted.
+-- The application's Hooks.StillWanted said the message was no longer wanted. Migrate runs
+-- every pending migration in one transaction, where a new enum value can't be used yet, so
+-- no later migration may use it.
 ALTER TYPE /* TEMPLATE: schema */delivery_failure ADD VALUE 'unwanted';

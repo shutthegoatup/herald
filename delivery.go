@@ -1,6 +1,7 @@
 package herald
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/hmac"
@@ -161,7 +162,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return settled(Next{Kind: Wait, After: wait}) // run early, as after a lost lease
 	}
 	if !d.Test && c.hooks.StillWanted != nil {
-		wanted, err := c.hooks.StillWanted(ctx, Wanted{ID: MessageID(d.MessageID), Tenant: Tenant(d.Tenant), EventType: EventType(d.EventType), Body: d.Body})
+		wanted, err := c.hooks.StillWanted(ctx, Wanted{ID: MessageID(d.MessageID), Tenant: Tenant(d.Tenant), EventType: EventType(d.EventType), Body: bytes.Clone(d.Body)})
 		if err != nil {
 			return Prepared{}, fmt.Errorf("herald: StillWanted: %w", err)
 		}
@@ -251,7 +252,10 @@ func (c *Client) Record(ctx context.Context, t Ticket, res webhooks.Result) (Nex
 
 // ticketMAC authenticates the ticket's fields with the schema's ticket key, read once.
 func (c *Client) ticketMAC(ctx context.Context, t Ticket) ([]byte, error) {
-	key, err := c.key.load(ctx, func(ctx context.Context) ([]byte, error) {
+	// A key read in the caller's transaction isn't kept: it may be one rolled back with
+	// the migration that wrote it.
+	_, inTx := c.db.(pgx.Tx)
+	key, err := c.key.load(ctx, !inTx, func(ctx context.Context) ([]byte, error) {
 		return c.queries.TicketKey(ctx, c.conn())
 	})
 	if err != nil {
@@ -268,17 +272,20 @@ type ticketKey struct {
 	key []byte
 }
 
-func (k *ticketKey) load(ctx context.Context, read func(context.Context) ([]byte, error)) ([]byte, error) {
+func (k *ticketKey) load(ctx context.Context, keep bool, read func(context.Context) ([]byte, error)) ([]byte, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.key == nil {
-		key, err := read(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("herald: reading the ticket key: %w", err)
-		}
+	if k.key != nil {
+		return k.key, nil
+	}
+	key, err := read(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("herald: reading the ticket key: %w", err)
+	}
+	if keep {
 		k.key = key
 	}
-	return k.key, nil
+	return key, nil
 }
 
 var errNotMade = errors.New("herald: cancelled")
