@@ -215,6 +215,7 @@ type Delivery struct {
 	RunID         uuid.UUID
 	RoundBase     int32
 	PostedAt      *time.Time
+	Unrecorded    int32
 	FaultingSince *time.Time
 }
 

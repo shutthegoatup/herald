@@ -1,11 +1,10 @@
 // Package heraldriver runs herald's attempts on River workers.
 //
-// herald keeps the retry schedule: a retry is a snooze, and so is herald's own fault,
-// a timeout among them, so River's attempts count only runs that never reported back, as
-// when a worker dies mid-attempt. River has no dead-letter queue: a run that fails its last attempt hands its
-// delivery to herald's Abandon itself, and since River's rescuer discards a stuck job
-// without telling anyone, a periodic sweep hands every attempt River discarded, or that
-// was cancelled, to Abandon too.
+// herald keeps the retry schedule: a retry is a snooze, and so is herald's own fault, a
+// timeout among them, so River's attempts count only runs that never reported back, as
+// when a worker dies mid-attempt. River has no dead-letter queue, and its rescuer discards
+// a job stuck that often without telling anyone, so a periodic sweep hands every attempt
+// River discarded, or that was cancelled, to herald's Abandon.
 package heraldriver
 
 import (
@@ -53,7 +52,7 @@ func (c Config) RescueAfter() time.Duration {
 	if c.Timeout <= 0 {
 		c.Timeout = defaultTimeout
 	}
-	// An attempt can outlast Timeout by its record's 15 seconds and an abandon's.
+	// An attempt can outlast Timeout by the 15 seconds its record or a fault's writes take.
 	return c.Timeout + time.Minute
 }
 
@@ -129,7 +128,7 @@ func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
 
 // SweepJob is the periodic job that hands River's discarded and cancelled attempts to
 // herald's Abandon. Each sweep reads every such job River still keeps, which is few
-// unless an outage exhausted many runs.
+// unless many workers died, and abandons only those whose deliveries are still queued.
 func (q *Queue) SweepJob() *river.PeriodicJob {
 	return river.NewPeriodicJob(river.PeriodicInterval(q.sweep), func() (river.JobArgs, *river.InsertOpts) {
 		return sweepArgs{}, &river.InsertOpts{

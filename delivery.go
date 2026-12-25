@@ -128,10 +128,18 @@ func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 	if len(runs) == 0 {
 		return nil
 	}
+	ids := make([]uuid.UUID, len(runs))
+	for i, r := range runs {
+		ids[i] = uuid.UUID(r)
+	}
+	queued, err := c.queries.QueuedRuns(ctx, c.conn(), ids)
+	if err != nil {
+		return err
+	}
 	var errs []error
-	for _, r := range runs {
+	for _, r := range queued {
 		err := c.inTx(ctx, func(tx pgx.Tx) error {
-			gone, err := c.queries.AbandonDelivery(ctx, c.on(tx), dbsqlc.AbandonDeliveryParams{RunID: uuid.UUID(r), Now: c.clock()})
+			gone, err := c.queries.AbandonDelivery(ctx, c.on(tx), dbsqlc.AbandonDeliveryParams{RunID: r, Now: c.clock()})
 			if err != nil || c.hooks.OnAbandoned == nil {
 				return err
 			}
@@ -146,17 +154,26 @@ func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 			return nil
 		})
 		if err != nil {
-			errs = append(errs, fmt.Errorf("herald: abandoning run %v: %w", r, err))
+			errs = append(errs, fmt.Errorf("herald: abandoning run %v: %w", RunID(r), err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
 // unrecordedWait is how long to wait before sending again an attempt that was sent and
-// never recorded, given how long attempts have gone unrecorded: as long again, within
-// bounds.
-func unrecordedWait(unrecorded time.Duration) time.Duration {
-	return min(max(unrecorded, FaultWait), maxUnrecordedWait)
+// never recorded, given how many before it went unrecorded: FaultWait, doubling each time
+// to at most maxUnrecordedWait.
+func unrecordedWait(before int32) time.Duration {
+	if before >= 7 { // 30s << 7 is past maxUnrecordedWait
+		return maxUnrecordedWait
+	}
+	return min(FaultWait<<before, maxUnrecordedWait)
+}
+
+// outlive bounds a write made for a run that has failed, so it outlives the run's own
+// cancellation and deadline.
+func outlive(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 }
 
 const maxUnrecordedWait = time.Hour
@@ -194,7 +211,10 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	// abandoned.
 	since := cmp.Or(d.FaultingSince, d.PostedAt)
 	pastLimit := since != nil && c.faultLimit >= 0 && d.Now.Sub(*since) > c.faultLimit
+	// A fault may be the run's deadline, so what it writes outlives the run, as Record does.
 	abandon := func(cause error) (Prepared, error) {
+		ctx, cancel := outlive(ctx)
+		defer cancel()
 		a := Abandoned{
 			Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
 			Err: fmt.Errorf("herald: faults held the delivery up for longer than FaultLimit: %w", cause),
@@ -211,7 +231,9 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		if pastLimit {
 			return abandon(cause)
 		}
-		if err := c.queries.MarkFaulting(ctx, c.conn(), dbsqlc.MarkFaultingParams{ID: d.ID, Attempts: d.Attempts, Now: &d.Now}); err != nil {
+		ctx, cancel := outlive(ctx)
+		defer cancel()
+		if err := c.queries.MarkFaulting(ctx, c.conn(), dbsqlc.MarkFaultingParams{RunID: uuid.UUID(run), Attempts: d.Attempts, Now: &d.Now}); err != nil {
 			return Prepared{}, fmt.Errorf("%w; marking it: %w", cause, err)
 		}
 		return Prepared{}, cause
@@ -220,8 +242,8 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		if pastLimit {
 			return abandon(errUnrecorded)
 		}
-		// Sent again, as at least once demands, but further apart the longer it goes on.
-		if wait := unrecordedWait(d.PostedAt.Sub(*since)) - d.Now.Sub(*d.PostedAt); wait > 0 {
+		// Sent again, as at least once demands, but further apart each time.
+		if wait := unrecordedWait(d.Unrecorded) - d.Now.Sub(*d.PostedAt); wait > 0 {
 			return settled(Next{Kind: Wait, After: wait})
 		}
 	}
@@ -235,7 +257,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 				return c.failDelivery(ctx, tx, l.ID, d.Attempts, dbsqlc.DeliveryFailureUnwanted, l.Now, errUnwanted)
 			})
 			if err != nil {
-				return Prepared{}, err
+				return fault(err)
 			}
 			return settled(next)
 		}
@@ -248,7 +270,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 			return c.failDelivery(ctx, tx, l.ID, d.Attempts, dbsqlc.DeliveryFailureEndpointDisabled, l.Now, errEndpointDisabled)
 		})
 		if err != nil {
-			return Prepared{}, err
+			return fault(err)
 		}
 		return settled(next)
 	}
@@ -272,16 +294,16 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	if err != nil {
 		next, err := c.Record(ctx, t, webhooks.Result{Outcome: webhooks.Refused, Err: err})
 		if err != nil {
-			return Prepared{}, err
+			return fault(err)
 		}
 		return settled(next)
 	}
-	marked, err := c.queries.MarkPosting(ctx, c.conn(), dbsqlc.MarkPostingParams{ID: d.ID, Attempts: d.Attempts, Now: &d.Now})
+	marked, err := c.queries.MarkPosting(ctx, c.conn(), dbsqlc.MarkPostingParams{RunID: uuid.UUID(run), Attempts: d.Attempts, Now: &d.Now})
 	if err != nil {
 		return fault(err) // nothing is sent that can't be known to have been
 	}
 	if marked == 0 {
-		return settled(Next{Kind: Wait}) // settled since it was read: look again
+		return settled(Next{Kind: Wait}) // settled or sent again since it was read: look again
 	}
 	return Prepared{Kind: Post, Request: Request{
 		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: time.Now().Add(RequestLifetime), // this host's clock, as Post reads
@@ -292,7 +314,7 @@ func settled(next Next) (Prepared, error) { return Prepared{Kind: Settled, Next:
 
 var (
 	errQueueGaveUp      = errors.New("herald: the queue gave up on the delivery's run")
-	errUnrecorded       = errors.New("herald: the delivery was sent and never recorded")
+	errUnrecorded       = errors.New("herald: the delivery was prepared to be sent, and may have been, but was never recorded")
 	errEndpointDisabled = errors.New("herald: the endpoint was disabled")
 	errUnwanted         = errors.New("herald: the message is no longer wanted")
 )

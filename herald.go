@@ -49,7 +49,8 @@ type Hooks struct {
 
 	// OnDisabled is told, in the transaction that disables it, of an endpoint herald
 	// disabled: it answered 410 Gone, or failed for Config.DisableAfter. Its State says
-	// which. An error rolls the transaction back and the attempt is made again later, so
+	// which. An error rolls the transaction back and the attempt is made again later, as an
+	// attempt never recorded is (see Config.FaultLimit), so
 	// keep it to writes in the same database, such as queueing a notice to the tenant.
 	OnDisabled func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 
@@ -111,7 +112,10 @@ type Config struct {
 	// until an attempt is recorded. An attempt that was sent and never recorded is one, and
 	// is sent again further apart the longer that goes on, from FaultWait to an hour. Until
 	// then its queue waits FaultWait between runs and counts nothing, so an outage shorter
-	// than this delivers late, not never. Default 24 hours. Negative never abandons one.
+	// than this delivers late, not never; past it, the delivery is abandoned at its next run.
+	// An outage that keeps herald from reading the delivery at all starts no clock. Writes
+	// herald makes in an application's transaction, through With, go with it if it rolls
+	// back. Default 24 hours. Negative never abandons one.
 	FaultLimit time.Duration
 
 	// Retention is how long Prune keeps a message, with its deliveries and attempts.
@@ -236,7 +240,7 @@ func New(db DB, cfg Config) (*Client, error) {
 		sender:       cfg.Sender,
 		retry:        retry,
 		disableAfter: disableAfter,
-		quiet:        quietFor(retry),
+		quiet:        quietFor(retry, cfg.FaultLimit),
 		hooks:        cfg.Hooks,
 		overlap:      cfg.RotationOverlap,
 		logger:       cfg.Logger,
@@ -245,10 +249,10 @@ func New(db DB, cfg Config) (*Client, error) {
 }
 
 // quietFor is how long an endpoint must go without failing for its failure clock to
-// restart: twice the longest wait between retries, jittered at its longest, and an hour
-// more for an attempt that ran late or herald's own retries. A run of retries, however
+// restart: twice the longest wait between retries, jittered at its longest, an hour more
+// for an attempt that ran late, and as long as herald's own faults may hold one up. A run of retries, however
 // slow, doesn't restart it; an endpoint nobody sent to for that long does.
-func quietFor(r webhooks.Retry) time.Duration {
+func quietFor(r webhooks.Retry, faultLimit time.Duration) time.Duration {
 	schedule := r.Schedule
 	if schedule == nil {
 		schedule = webhooks.SpecSchedule()
@@ -258,7 +262,7 @@ func quietFor(r webhooks.Retry) time.Duration {
 		longest = slices.Max(schedule)
 	}
 	jittered := time.Duration(float64(longest) * (1 + min(max(r.Jitter, 0), 1)))
-	return 2*jittered + time.Hour
+	return 2*jittered + time.Hour + max(faultLimit, 0)
 }
 
 // With returns a Client that runs its statements on db, typically the caller's

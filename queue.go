@@ -90,8 +90,9 @@ const (
 	// Retry runs the delivery again after a failed attempt. A queue that counts failures
 	// may count it: herald's schedule bounds retries, at most MaxAttempts in all.
 	Retry
-	// Wait runs the delivery again without counting anything: no attempt was made, as
-	// when a run comes before the delivery is due.
+	// Wait runs the delivery again without counting anything: no attempt was recorded, as
+	// when a run comes before the delivery is due, or before an attempt never recorded is
+	// to be sent again.
 	Wait
 )
 

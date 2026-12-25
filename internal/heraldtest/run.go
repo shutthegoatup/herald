@@ -42,6 +42,7 @@ func Run(t *testing.T, h Harness) {
 		{"FaultsShorterThanFaultLimitDeliverLate", faultsShorterThanFaultLimitDeliverLate},
 		{"FaultsPastFaultLimitAbandon", faultsPastFaultLimitAbandon},
 		{"AFaultAfterABacklogAbandonsNothing", aFaultAfterABacklogAbandonsNothing},
+		{"FaultsRunAfterRunCountNothing", faultsRunAfterRunCountNothing},
 		{"FailureClockRestartsAfterAQuietSpell", failureClockRestartsAfterAQuietSpell},
 		{"SlowRetriesDontRestartTheFailureClock", slowRetriesDontRestartTheFailureClock},
 		{"OutcomesForAnOldURLDontCount", outcomesForAnOldURLDontCount},
@@ -461,6 +462,36 @@ func faultsShorterThanFaultLimitDeliverLate(t *testing.T, h Harness) {
 	s.delivered(id)
 	if len(told.list()) != 0 || !s.endpoint(e.ID).FailingSince.IsZero() || r.count() != 1 {
 		t.Errorf("told %+v, endpoint %+v, %d requests: want it delivered once, uncounted", told.list(), s.endpoint(e.ID), r.count())
+	}
+}
+
+// A fault that lasts run after run counts nothing, even on a run one failure from its
+// queue's limit: the delivery is made once it clears.
+func faultsRunAfterRunCountNothing(t *testing.T, h Harness) {
+	var failing atomic.Bool
+	var opens atomic.Int32
+	failing.Store(true)
+	s := newSuite(t, h, herald.Config{Sealer: Sealer{
+		FailOpen: errors.New("key ring unavailable"), Failing: &failing, Opening: func() { opens.Add(1) },
+	}})
+	r := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(r.URL, herald.AllEvents)
+	id := s.publish("a", nil)
+	s.q.GiveUp(t, herald.RunID(s.delivery(id).RunID))
+	s.work()
+	Eventually(t, "3 faulted runs", func() bool {
+		if run := s.run(id); run.State == Waiting {
+			s.clock.Advance(run.At.Sub(s.clock.Now()))
+		}
+		return opens.Load() >= 3
+	})
+	if d, run := s.delivery(id), s.run(id); d.Status != "queued" || run.State == GivenUp {
+		t.Fatalf("after 3 faulted runs: %+v, run %+v; want it waiting, nothing counted", d, run)
+	}
+	failing.Store(false)
+	s.delivered(id)
+	if !s.endpoint(e.ID).FailingSince.IsZero() {
+		t.Errorf("endpoint %+v: herald's faults counted against it", s.endpoint(e.ID))
 	}
 }
 

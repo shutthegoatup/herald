@@ -11,9 +11,12 @@
   never reported back. River counts a timeout as a fault, so its jobs give up only on
   workers that keep dying.
 - `herald`: an attempt sent and never recorded, as when recording it keeps failing, is a
-  fault too. It is sent again further apart the longer it goes on, from `FaultWait` to an
-  hour, rather than every `FaultWait` for ever, and abandoned past `FaultLimit`. Migration
-  006 adds the two columns this keeps.
+  fault too. It is sent again further apart each time, from `FaultWait` doubling to an
+  hour, rather than every `FaultWait` for ever, and abandoned past `FaultLimit`. A fault
+  that is the run's own deadline, such as a hung Sealer, still counts, and what herald
+  writes for it outlives the run. Migration 006 adds the three columns this keeps.
+- `herald`: an endpoint's failure clock restarts only after it goes without failing for as
+  long again as `FaultLimit`, so herald holding its deliveries up doesn't restart it.
 - `herald`: `Hooks.OnAbandoned` is told, in the transaction that fails it, of each delivery
   herald abandons, with why and whether it was a test: its faults outlasted `FaultLimit`,
   or its queue gave up on a worker that kept dying. Its error rolls the abandoning back,

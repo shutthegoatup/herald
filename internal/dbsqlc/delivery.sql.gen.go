@@ -17,7 +17,7 @@ WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET
-    status = 'failed', failure = 'abandoned', updated_at = c.now, posted_at = NULL, faulting_since = NULL
+    status = 'failed', failure = 'abandoned', updated_at = c.now, posted_at = NULL, unrecorded = 0, faulting_since = NULL
 FROM clock AS c, /* TEMPLATE: schema */message AS m
 WHERE d.run_id = $1 AND d.status = 'queued' AND m.id = d.message_id
 RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type, m.test
@@ -65,7 +65,7 @@ func (q *Queries) AbandonDelivery(ctx context.Context, db DBTX, arg AbandonDeliv
 const deliveryDelivered = `-- name: DeliveryDelivered :exec
 UPDATE /* TEMPLATE: schema */delivery SET
     status = 'delivered', attempts = $1, delivered_at = $2, updated_at = $2,
-    posted_at = NULL, faulting_since = NULL
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL
 WHERE id = $3
 `
 
@@ -83,7 +83,7 @@ func (q *Queries) DeliveryDelivered(ctx context.Context, db DBTX, arg DeliveryDe
 const deliveryFailed = `-- name: DeliveryFailed :exec
 UPDATE /* TEMPLATE: schema */delivery SET
     status = 'failed', failure = $1, attempts = $2, updated_at = $3,
-    posted_at = NULL, faulting_since = NULL
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL
 WHERE id = $4
 `
 
@@ -107,7 +107,7 @@ func (q *Queries) DeliveryFailed(ctx context.Context, db DBTX, arg DeliveryFaile
 const deliveryRetrying = `-- name: DeliveryRetrying :exec
 UPDATE /* TEMPLATE: schema */delivery SET
     attempts = $1, next_attempt_at = $2, updated_at = $3,
-    posted_at = NULL, faulting_since = NULL
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL
 WHERE id = $4
 `
 
@@ -133,7 +133,7 @@ WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
 SELECT
-    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at, d.posted_at, d.faulting_since,
+    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at, d.posted_at, d.unrecorded, d.faulting_since,
     e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
     m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
@@ -156,6 +156,7 @@ type DeliveryToAttemptRow struct {
 	RoundBase        int32
 	NextAttemptAt    time.Time
 	PostedAt         *time.Time
+	Unrecorded       int32
 	FaultingSince    *time.Time
 	EndpointID       uuid.UUID
 	Tenant           string
@@ -180,6 +181,7 @@ func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryTo
 		&i.RoundBase,
 		&i.NextAttemptAt,
 		&i.PostedAt,
+		&i.Unrecorded,
 		&i.FaultingSince,
 		&i.EndpointID,
 		&i.Tenant,
@@ -591,37 +593,40 @@ func (q *Queries) LockQueuedDelivery(ctx context.Context, db DBTX, arg LockQueue
 
 const markFaulting = `-- name: MarkFaulting :exec
 UPDATE /* TEMPLATE: schema */delivery SET faulting_since = coalesce(faulting_since, posted_at, $1)
-WHERE id = $2 AND status = 'queued' AND attempts = $3
+WHERE run_id = $2 AND status = 'queued' AND attempts = $3
 `
 
 type MarkFaultingParams struct {
 	Now      *time.Time
-	ID       uuid.UUID
+	RunID    uuid.UUID
 	Attempts int32
 }
 
 // Starts the delivery's fault clock, if it hasn't started: from an attempt that was sent
 // and never recorded, if there is one.
 func (q *Queries) MarkFaulting(ctx context.Context, db DBTX, arg MarkFaultingParams) error {
-	_, err := db.Exec(ctx, markFaulting, arg.Now, arg.ID, arg.Attempts)
+	_, err := db.Exec(ctx, markFaulting, arg.Now, arg.RunID, arg.Attempts)
 	return err
 }
 
 const markPosting = `-- name: MarkPosting :execrows
-UPDATE /* TEMPLATE: schema */delivery SET faulting_since = coalesce(faulting_since, posted_at), posted_at = $1
-WHERE id = $2 AND status = 'queued' AND attempts = $3
+UPDATE /* TEMPLATE: schema */delivery SET
+    faulting_since = coalesce(faulting_since, posted_at),
+    unrecorded = unrecorded + (posted_at IS NOT NULL)::integer,
+    posted_at = $1
+WHERE run_id = $2 AND status = 'queued' AND attempts = $3
 `
 
 type MarkPostingParams struct {
 	Now      *time.Time
-	ID       uuid.UUID
+	RunID    uuid.UUID
 	Attempts int32
 }
 
 // Marks the delivery as sent before it is: if the attempt is never recorded, the next run
-// knows. An earlier attempt never recorded starts the fault clock.
+// knows. An earlier attempt never recorded starts the fault clock, and counts.
 func (q *Queries) MarkPosting(ctx context.Context, db DBTX, arg MarkPostingParams) (int64, error) {
-	result, err := db.Exec(ctx, markPosting, arg.Now, arg.ID, arg.Attempts)
+	result, err := db.Exec(ctx, markPosting, arg.Now, arg.RunID, arg.Attempts)
 	if err != nil {
 		return 0, err
 	}
@@ -672,6 +677,30 @@ func (q *Queries) MissingMessages(ctx context.Context, db DBTX, arg MissingMessa
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const queuedRuns = `-- name: QueuedRuns :many
+SELECT run_id FROM /* TEMPLATE: schema */delivery WHERE run_id = ANY($1::uuid[]) AND status = 'queued'
+`
+
+func (q *Queries) QueuedRuns(ctx context.Context, db DBTX, runIds []uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, queuedRuns, runIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var run_id uuid.UUID
+		if err := rows.Scan(&run_id); err != nil {
+			return nil, err
+		}
+		items = append(items, run_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
