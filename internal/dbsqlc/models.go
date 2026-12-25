@@ -214,6 +214,9 @@ type Delivery struct {
 	UpdatedAt     time.Time
 	RunID         uuid.UUID
 	RoundBase     int32
+	PostedAt      *time.Time
+	Unrecorded    int32
+	FaultingSince *time.Time
 }
 
 type Endpoint struct {

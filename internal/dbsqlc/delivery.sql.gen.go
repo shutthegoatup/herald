@@ -12,28 +12,60 @@ import (
 	"uuid"
 )
 
-const abandonDeliveries = `-- name: AbandonDeliveries :exec
+const abandonDelivery = `-- name: AbandonDelivery :many
 WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
-UPDATE /* TEMPLATE: schema */delivery AS d SET status = 'failed', failure = 'abandoned', updated_at = c.now
-FROM clock AS c
-WHERE d.run_id = ANY($1::uuid[]) AND d.status = 'queued'
+UPDATE /* TEMPLATE: schema */delivery AS d SET
+    status = 'failed', failure = 'abandoned', updated_at = c.now, posted_at = NULL, unrecorded = 0, faulting_since = NULL
+FROM clock AS c, /* TEMPLATE: schema */message AS m
+WHERE d.run_id = $1 AND d.status = 'queued' AND m.id = d.message_id
+RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type, m.test
 `
 
-type AbandonDeliveriesParams struct {
-	RunIds []uuid.UUID
-	Now    *time.Time
+type AbandonDeliveryParams struct {
+	RunID uuid.UUID
+	Now   *time.Time
 }
 
-func (q *Queries) AbandonDeliveries(ctx context.Context, db DBTX, arg AbandonDeliveriesParams) error {
-	_, err := db.Exec(ctx, abandonDeliveries, arg.RunIds, arg.Now)
-	return err
+type AbandonDeliveryRow struct {
+	MessageID  string
+	EndpointID uuid.UUID
+	Tenant     string
+	EventType  string
+	Test       bool
+}
+
+func (q *Queries) AbandonDelivery(ctx context.Context, db DBTX, arg AbandonDeliveryParams) ([]AbandonDeliveryRow, error) {
+	rows, err := db.Query(ctx, abandonDelivery, arg.RunID, arg.Now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AbandonDeliveryRow
+	for rows.Next() {
+		var i AbandonDeliveryRow
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.EndpointID,
+			&i.Tenant,
+			&i.EventType,
+			&i.Test,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const deliveryDelivered = `-- name: DeliveryDelivered :exec
 UPDATE /* TEMPLATE: schema */delivery SET
-    status = 'delivered', attempts = $1, delivered_at = $2, updated_at = $2
+    status = 'delivered', attempts = $1, delivered_at = $2, updated_at = $2,
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL
 WHERE id = $3
 `
 
@@ -48,10 +80,13 @@ func (q *Queries) DeliveryDelivered(ctx context.Context, db DBTX, arg DeliveryDe
 	return err
 }
 
-const deliveryFailed = `-- name: DeliveryFailed :exec
-UPDATE /* TEMPLATE: schema */delivery SET
-    status = 'failed', failure = $1, attempts = $2, updated_at = $3
-WHERE id = $4
+const deliveryFailed = `-- name: DeliveryFailed :one
+UPDATE /* TEMPLATE: schema */delivery AS d SET
+    status = 'failed', failure = $1, attempts = $2, updated_at = $3,
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL
+FROM /* TEMPLATE: schema */message AS m
+WHERE d.id = $4 AND m.id = d.message_id
+RETURNING d.message_id, d.endpoint_id, m.tenant, m.event_type, m.test
 `
 
 type DeliveryFailedParams struct {
@@ -61,19 +96,36 @@ type DeliveryFailedParams struct {
 	ID       uuid.UUID
 }
 
-func (q *Queries) DeliveryFailed(ctx context.Context, db DBTX, arg DeliveryFailedParams) error {
-	_, err := db.Exec(ctx, deliveryFailed,
+type DeliveryFailedRow struct {
+	MessageID  string
+	EndpointID uuid.UUID
+	Tenant     string
+	EventType  string
+	Test       bool
+}
+
+func (q *Queries) DeliveryFailed(ctx context.Context, db DBTX, arg DeliveryFailedParams) (DeliveryFailedRow, error) {
+	row := db.QueryRow(ctx, deliveryFailed,
 		arg.Failure,
 		arg.Attempts,
 		arg.Now,
 		arg.ID,
 	)
-	return err
+	var i DeliveryFailedRow
+	err := row.Scan(
+		&i.MessageID,
+		&i.EndpointID,
+		&i.Tenant,
+		&i.EventType,
+		&i.Test,
+	)
+	return i, err
 }
 
 const deliveryRetrying = `-- name: DeliveryRetrying :exec
 UPDATE /* TEMPLATE: schema */delivery SET
-    attempts = $1, next_attempt_at = $2, updated_at = $3
+    attempts = $1, next_attempt_at = $2, updated_at = $3,
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL
 WHERE id = $4
 `
 
@@ -99,7 +151,7 @@ WITH clock AS (
     SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
 )
 SELECT
-    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at,
+    d.id, d.status, d.attempts, d.round_base, d.next_attempt_at, d.posted_at, d.unrecorded, d.faulting_since,
     e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
     m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
@@ -121,6 +173,9 @@ type DeliveryToAttemptRow struct {
 	Attempts         int32
 	RoundBase        int32
 	NextAttemptAt    time.Time
+	PostedAt         *time.Time
+	Unrecorded       int32
+	FaultingSince    *time.Time
 	EndpointID       uuid.UUID
 	Tenant           string
 	Url              string
@@ -143,6 +198,9 @@ func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryTo
 		&i.Attempts,
 		&i.RoundBase,
 		&i.NextAttemptAt,
+		&i.PostedAt,
+		&i.Unrecorded,
+		&i.FaultingSince,
 		&i.EndpointID,
 		&i.Tenant,
 		&i.Url,
@@ -197,7 +255,36 @@ func (q *Queries) DisableEndpointFor(ctx context.Context, db DBTX, arg DisableEn
 	return i, err
 }
 
+const endpointByID = `-- name: EndpointByID :one
+SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision FROM /* TEMPLATE: schema */endpoint WHERE id = $1
+`
+
+func (q *Queries) EndpointByID(ctx context.Context, db DBTX, id uuid.UUID) (Endpoint, error) {
+	row := db.QueryRow(ctx, endpointByID, id)
+	var i Endpoint
+	err := row.Scan(
+		&i.ID,
+		&i.Tenant,
+		&i.Url,
+		&i.Description,
+		&i.EventTypes,
+		&i.State,
+		&i.StateChangedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.FailingSince,
+		&i.LastFailedAt,
+		&i.Revision,
+	)
+	return i, err
+}
+
 const endpointFailing = `-- name: EndpointFailing :one
+WITH before AS (
+    SELECT b.failing_since, b.last_failed_at FROM /* TEMPLATE: schema */endpoint AS b
+    WHERE b.id = $3 AND b.revision = $4
+    FOR NO KEY UPDATE
+)
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     failing_since = CASE
         WHEN e.failing_since IS NULL OR e.last_failed_at < $1::timestamptz - $2::interval
@@ -205,10 +292,12 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
         ELSE e.failing_since
     END,
     last_failed_at = $1::timestamptz
+FROM before AS o
 WHERE e.id = $3 AND e.revision = $4
 RETURNING coalesce(
     e.failing_since <= $1::timestamptz - $5::interval, false
-)::boolean AS overdue
+)::boolean AS overdue,
+coalesce(o.failing_since IS NULL OR o.last_failed_at < $1::timestamptz - $2::interval, false)::boolean AS started
 `
 
 type EndpointFailingParams struct {
@@ -219,10 +308,17 @@ type EndpointFailingParams struct {
 	DisableAfter *time.Duration
 }
 
+type EndpointFailingRow struct {
+	Overdue bool
+	Started bool
+}
+
 // Starts the endpoint's failure clock, or restarts it if the endpoint went quiet for
-// longer than quiet since it last failed, and says whether it has run for disable_after;
-// a null disable_after never disables.
-func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFailingParams) (bool, error) {
+// longer than quiet since it last failed, and says whether it has run for disable_after,
+// and whether this started it; a null disable_after never disables.
+// before is the row as it was, locked so that two statements failing it at once can't
+// both start the clock; herald's callers hold the lock already, through LockEndpointState.
+func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFailingParams) (EndpointFailingRow, error) {
 	row := db.QueryRow(ctx, endpointFailing,
 		arg.Now,
 		arg.Quiet,
@@ -230,9 +326,9 @@ func (q *Queries) EndpointFailing(ctx context.Context, db DBTX, arg EndpointFail
 		arg.Seen,
 		arg.DisableAfter,
 	)
-	var overdue bool
-	err := row.Scan(&overdue)
-	return overdue, err
+	var i EndpointFailingRow
+	err := row.Scan(&i.Overdue, &i.Started)
+	return i, err
 }
 
 const endpointStateShared = `-- name: EndpointStateShared :one
@@ -264,10 +360,11 @@ func (q *Queries) EndpointStateShared(ctx context.Context, db DBTX, arg Endpoint
 	return i, err
 }
 
-const endpointSucceeded = `-- name: EndpointSucceeded :exec
+const endpointSucceeded = `-- name: EndpointSucceeded :many
 
 UPDATE /* TEMPLATE: schema */endpoint SET failing_since = NULL
 WHERE id = $1 AND revision = $2 AND failing_since IS NOT NULL
+RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision
 `
 
 type EndpointSucceededParams struct {
@@ -277,9 +374,38 @@ type EndpointSucceededParams struct {
 
 // An attempt's outcome counts against its endpoint only if the endpoint hasn't changed
 // since the attempt read it (revision = seen): a new URL starts afresh.
-func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSucceededParams) error {
-	_, err := db.Exec(ctx, endpointSucceeded, arg.ID, arg.Seen)
-	return err
+// Stops the endpoint's failure clock; the endpoint if it was running.
+func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSucceededParams) ([]Endpoint, error) {
+	rows, err := db.Query(ctx, endpointSucceeded, arg.ID, arg.Seen)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Endpoint
+	for rows.Next() {
+		var i Endpoint
+		if err := rows.Scan(
+			&i.ID,
+			&i.Tenant,
+			&i.Url,
+			&i.Description,
+			&i.EventTypes,
+			&i.State,
+			&i.StateChangedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.FailingSince,
+			&i.LastFailedAt,
+			&i.Revision,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const insertAttempt = `-- name: InsertAttempt :exec
@@ -551,6 +677,48 @@ func (q *Queries) LockQueuedDelivery(ctx context.Context, db DBTX, arg LockQueue
 	return i, err
 }
 
+const markFaulting = `-- name: MarkFaulting :exec
+UPDATE /* TEMPLATE: schema */delivery SET faulting_since = coalesce(faulting_since, posted_at, $1)
+WHERE run_id = $2 AND status = 'queued' AND attempts = $3
+`
+
+type MarkFaultingParams struct {
+	Now      *time.Time
+	RunID    uuid.UUID
+	Attempts int32
+}
+
+// Starts the delivery's fault clock, if it hasn't started: from an attempt that was sent
+// and never recorded, if there is one.
+func (q *Queries) MarkFaulting(ctx context.Context, db DBTX, arg MarkFaultingParams) error {
+	_, err := db.Exec(ctx, markFaulting, arg.Now, arg.RunID, arg.Attempts)
+	return err
+}
+
+const markPosting = `-- name: MarkPosting :execrows
+UPDATE /* TEMPLATE: schema */delivery SET
+    faulting_since = coalesce(faulting_since, posted_at),
+    unrecorded = unrecorded + (posted_at IS NOT NULL)::integer,
+    posted_at = $1
+WHERE run_id = $2 AND status = 'queued' AND attempts = $3
+`
+
+type MarkPostingParams struct {
+	Now      *time.Time
+	RunID    uuid.UUID
+	Attempts int32
+}
+
+// Marks the delivery as sent before it is: if the attempt is never recorded, the next run
+// knows. An earlier attempt never recorded starts the fault clock, and counts.
+func (q *Queries) MarkPosting(ctx context.Context, db DBTX, arg MarkPostingParams) (int64, error) {
+	result, err := db.Exec(ctx, markPosting, arg.Now, arg.RunID, arg.Attempts)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const missingMessages = `-- name: MissingMessages :many
 SELECT m.id
 FROM /* TEMPLATE: schema */message AS m
@@ -595,6 +763,30 @@ func (q *Queries) MissingMessages(ctx context.Context, db DBTX, arg MissingMessa
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const queuedRuns = `-- name: QueuedRuns :many
+SELECT run_id FROM /* TEMPLATE: schema */delivery WHERE run_id = ANY($1::uuid[]) AND status = 'queued'
+`
+
+func (q *Queries) QueuedRuns(ctx context.Context, db DBTX, runIds []uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, queuedRuns, runIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var run_id uuid.UUID
+		if err := rows.Scan(&run_id); err != nil {
+			return nil, err
+		}
+		items = append(items, run_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

@@ -42,7 +42,9 @@ const (
 	FailureGone DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureGone)
 	// FailureEndpointDisabled is a delivery to an endpoint disabled before it was made.
 	FailureEndpointDisabled DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureEndpointDisabled)
-	// FailureAbandoned is a delivery its queue gave up on.
+	// FailureAbandoned is a delivery herald gave up on through no fault of its endpoint's:
+	// its own faults held it up for Config.FaultLimit, or its queue gave up on a worker
+	// that kept dying.
 	FailureAbandoned DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureAbandoned)
 	// FailureUnwanted is a delivery Hooks.StillWanted said was no longer wanted.
 	FailureUnwanted DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureUnwanted)

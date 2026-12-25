@@ -49,7 +49,8 @@ type Hooks struct {
 
 	// OnDisabled is told, in the transaction that disables it, of an endpoint herald
 	// disabled: it answered 410 Gone, or failed for Config.DisableAfter. Its State says
-	// which. An error rolls the transaction back and the attempt is made again later, so
+	// which. An error rolls the transaction back and the attempt is made again later, as an
+	// attempt never recorded is (see Config.FaultLimit), so
 	// keep it to writes in the same database, such as queueing a notice to the tenant.
 	OnDisabled func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 
@@ -58,6 +59,50 @@ type Hooks struct {
 	// delivery fails as unwanted, unposted and uncounted against the endpoint. An error is
 	// herald's own, and the attempt is made again later: see FaultWait.
 	StillWanted func(ctx context.Context, m Wanted) (bool, error)
+
+	// OnFailed is told, in the transaction that fails it, of each delivery that fails for
+	// good, a test message's among them. Its Failure says why: FailureAbandoned is one
+	// herald gave up on through no fault of its endpoint's, as its own faults held it up for
+	// Config.FaultLimit or its queue gave up on a worker that kept dying. An error rolls the
+	// transaction back and herald tries again later; one that always errors keeps the
+	// delivery queued. RecoverFailed and Resend send failed deliveries again.
+	OnFailed func(ctx context.Context, tx pgx.Tx, f Failed) error
+
+	// OnFailing is told, in the transaction of the attempt, when an endpoint begins
+	// failing: its first failed attempt, or its first since it went quiet long enough for
+	// its failure clock to restart. Its FailingSince is when. It comes once a spell, so an
+	// application can warn the endpoint's owner before Config.DisableAfter disables it.
+	//
+	// A spell ends untold when the endpoint goes quiet long enough for its clock to
+	// restart, and when the application changes its URL or enables it, so clear what
+	// OnFailing started there too. OnRecovered may come without OnFailing, for a spell
+	// begun before the hook was set.
+	//
+	// An error from OnFailing, OnRecovered or OnDisabled rolls back the attempt's record,
+	// and the attempt is made again: a hook that always errors keeps its endpoint's
+	// deliveries from being recorded, so they are sent again and abandoned after
+	// Config.FaultLimit. Keep them to writes in the same database.
+	OnFailing func(ctx context.Context, tx pgx.Tx, e Endpoint) error
+
+	// OnRecovered is told, in the transaction of the attempt, when an endpoint that was
+	// failing accepts a delivery, ending the spell OnFailing told of. See OnFailing for its
+	// errors.
+	OnRecovered func(ctx context.Context, tx pgx.Tx, e Endpoint) error
+}
+
+// Failed is a delivery OnFailed is told of.
+type Failed struct {
+	Tenant    Tenant
+	Endpoint  EndpointID
+	Message   MessageID
+	EventType EventType
+	// Test says it was a test message's, sent with SendTest.
+	Test bool
+	// Failure says why it failed.
+	Failure DeliveryFailure
+	// Err is the error behind it, such as the last attempt's. An attempt made by a worker
+	// in another process, through a Remote, keeps only its text.
+	Err error
 }
 
 // Wanted is the message StillWanted is asked about.
@@ -87,6 +132,18 @@ type Config struct {
 	// Svix does. Default 5 days. Negative never disables one.
 	DisableAfter time.Duration
 
+	// FaultLimit is how long herald's own faults, such as its Sealer, StillWanted or
+	// database failing, may hold a delivery up before herald abandons it, from the first
+	// until an attempt is recorded. An attempt that was sent and never recorded is one, and
+	// is sent again further apart each time, from FaultWait doubling to an hour. Until
+	// then its queue waits FaultWait between runs and counts nothing, so an outage shorter
+	// than this delivers late, not never; past it, the delivery is abandoned at its next run.
+	// An outage that keeps herald from reading the delivery at all starts no clock, unless
+	// an attempt was in flight as it began. Writes
+	// herald makes in an application's transaction, through With, go with it if it rolls
+	// back. Default 24 hours. Negative never abandons one.
+	FaultLimit time.Duration
+
 	// Retention is how long Prune keeps a message, with its deliveries and attempts.
 	// Default 90 days, as Svix keeps them. Negative keeps them for ever.
 	Retention time.Duration
@@ -114,6 +171,7 @@ const (
 	defaultRotationOverlap = 24 * time.Hour
 	defaultDisableAfter    = 5 * 24 * time.Hour
 	defaultRetention       = 90 * 24 * time.Hour
+	defaultFaultLimit      = 24 * time.Hour
 )
 
 // Client stores endpoints, their secrets and the messages sent to them in one schema, and
@@ -138,6 +196,8 @@ type Client struct {
 	key     *ticketKey
 	// retention is negative to keep messages for ever.
 	retention time.Duration
+	// faultLimit is negative never to abandon a delivery for herald's faults.
+	faultLimit time.Duration
 }
 
 // defaultKeepBody is how much of each answer the default Sender keeps, for an attempt's
@@ -172,6 +232,9 @@ func New(db DB, cfg Config) (*Client, error) {
 	if cfg.Retention == 0 {
 		cfg.Retention = defaultRetention
 	}
+	if cfg.FaultLimit == 0 {
+		cfg.FaultLimit = defaultFaultLimit
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -197,12 +260,13 @@ func New(db DB, cfg Config) (*Client, error) {
 		sql:          newSchemaSQL(cfg.Schema),
 		sealer:       cfg.Sealer,
 		queue:        cfg.Queue,
+		faultLimit:   cfg.FaultLimit,
 		retention:    cfg.Retention,
 		key:          &ticketKey{},
 		sender:       cfg.Sender,
 		retry:        retry,
 		disableAfter: disableAfter,
-		quiet:        quietFor(retry),
+		quiet:        quietFor(retry, cfg.FaultLimit),
 		hooks:        cfg.Hooks,
 		overlap:      cfg.RotationOverlap,
 		logger:       cfg.Logger,
@@ -211,10 +275,12 @@ func New(db DB, cfg Config) (*Client, error) {
 }
 
 // quietFor is how long an endpoint must go without failing for its failure clock to
-// restart: twice the longest wait between retries, jittered at its longest, and an hour
-// more for an attempt that ran late or herald's own retries. A run of retries, however
+// restart: twice the longest wait between retries, jittered at its longest, an hour more
+// for an attempt that ran late, and FaultLimit, as long as herald's own faults may hold one
+// up before it is abandoned. A FaultLimit that never abandons adds nothing: faults that
+// last longer than the rest restart the clock. A run of retries, however
 // slow, doesn't restart it; an endpoint nobody sent to for that long does.
-func quietFor(r webhooks.Retry) time.Duration {
+func quietFor(r webhooks.Retry, faultLimit time.Duration) time.Duration {
 	schedule := r.Schedule
 	if schedule == nil {
 		schedule = webhooks.SpecSchedule()
@@ -224,7 +290,7 @@ func quietFor(r webhooks.Retry) time.Duration {
 		longest = slices.Max(schedule)
 	}
 	jittered := time.Duration(float64(longest) * (1 + min(max(r.Jitter, 0), 1)))
-	return 2*jittered + time.Hour
+	return 2*jittered + time.Hour + max(faultLimit, 0)
 }
 
 // With returns a Client that runs its statements on db, typically the caller's

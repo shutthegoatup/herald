@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,7 +229,7 @@ func TestSweepAbandonsWhatRiverDiscarded(t *testing.T) {
 	}
 }
 
-func TestTimeoutCountsAndStopDoesnt(t *testing.T) {
+func TestNeitherATimeoutNorAStopCounts(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	clock := heraldtest.NewClock()
@@ -245,7 +246,9 @@ func TestTimeoutCountsAndStopDoesnt(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cancel func()
+	var posts atomic.Int32
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
 		cancel()
 		<-r.Context().Done()
@@ -262,7 +265,7 @@ func TestTimeoutCountsAndStopDoesnt(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := &attemptWorker{client: c, timeout: time.Minute, logger: heraldtest.Quiet}
-	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: herald.MaxFaults + crashAllowance}, Args: attemptArgs{Run: d}}
+	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: crashAllowance}, Args: attemptArgs{Run: d}}
 
 	stop, stopped := context.WithCancelCause(ctx)
 	cancel = func() { stopped(errors.New("River is stopping")) }
@@ -272,56 +275,9 @@ func TestTimeoutCountsAndStopDoesnt(t *testing.T) {
 	}
 	timedOut, expire := context.WithCancelCause(ctx)
 	cancel = func() { expire(context.DeadlineExceeded) }
-	if err := w.Work(timedOut, j); err == nil || errors.As(err, &snoozed) {
-		t.Errorf("timed out: %v, want the error, counted", err)
-	}
-}
-
-// A run that fails its last attempt hands its delivery over at once, without the sweep.
-func TestLastFailedAttemptAbandons(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	clock := heraldtest.NewClock()
-	pool := heraldtest.Pool(t)
-	q := harness{}.Queue(t, pool, clock.Now).(*testQueue)
-	c, err := herald.New(pool, herald.Config{
-		Schema: heraldtest.Schema(t, "herald_test"), Queue: q, Now: clock.Now, Logger: heraldtest.Quiet,
-		Sealer: heraldtest.Sealer{FailOpen: errors.New("key ring unavailable")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := c.CreateEndpoint(ctx, "t", herald.EndpointInput{URL: "https://example.com/a", EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
-		t.Fatal(err)
-	}
-	var d herald.RunID
-	if err := pool.QueryRow(ctx, "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
-		t.Fatal(err)
-	}
-	w := &attemptWorker{client: c, timeout: time.Minute, logger: heraldtest.Quiet}
-	status := func() (s string) {
-		if err := pool.QueryRow(ctx, "SELECT status::text FROM "+c.Schema()+".delivery").Scan(&s); err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	max := herald.MaxFaults + crashAllowance
-	for _, tt := range []struct {
-		attempt int
-		want    string
-	}{{max - 1, "queued"}, {max, "failed"}} {
-		j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: tt.attempt, MaxAttempts: max}, Args: attemptArgs{Run: d}}
-		if err := w.Work(ctx, j); err == nil {
-			t.Errorf("attempt %d: no error, want herald's fault returned", tt.attempt)
-		}
-		if got := status(); got != tt.want {
-			t.Errorf("after attempt %d of %d: %s, want %s", tt.attempt, max, got, tt.want)
-		}
+	j.Attempt = j.MaxAttempts
+	clock.Advance(time.Minute) // past the wait to send again what the stopped run sent
+	if err := w.Work(timedOut, j); !errors.As(err, &snoozed) || snoozed.Duration != herald.FaultWait || posts.Load() != 2 {
+		t.Errorf("timed out on the last attempt: %v after %d posts, want a %v snooze that counts nothing", err, posts.Load(), herald.FaultWait)
 	}
 }

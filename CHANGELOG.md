@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- `herald`: herald's own faults, such as its Sealer, `StillWanted` or database failing,
+  are waited out for `Config.FaultLimit` (24 hours), counted from the first until an
+  attempt is recorded, so an outage shorter than that delivers late rather than never.
+  Past it the delivery is abandoned. Before, about an hour of faults abandoned every
+  delivery due in it, counted over the delivery's whole life. `MaxFaults` is gone: queues
+  wait `FaultWait` between faulted runs for as long as they last, and count only runs that
+  never reported back. River counts a timeout as a fault, so its jobs give up only on
+  workers that keep dying.
+- `herald`: an attempt sent and never recorded, as when recording it keeps failing, is a
+  fault too. It is sent again further apart each time, from `FaultWait` doubling to an
+  hour, rather than every `FaultWait` for ever, and abandoned past `FaultLimit`. A fault
+  that is the run's own deadline, such as a hung Sealer, still counts, and what herald
+  writes for it outlives the run; a run stopped, cancelled without a deadline, is no fault.
+  A `Remote` should pass on the worker's deadline rather than cancel. Migration 006 adds the three columns this keeps.
+- `herald`: an endpoint's failure clock restarts only after it goes without failing for as
+  long again as `FaultLimit`, so herald holding its deliveries up doesn't restart it.
+- `herald`: three hooks, each told in the transaction that makes the change, so an
+  application can tell an endpoint's owner before herald disables it:
+  - `Hooks.OnFailed` of each delivery that fails for good, a test message's among them,
+    with its `DeliveryFailure` and the error behind it. `FailureAbandoned` is one whose
+    faults outlasted `FaultLimit`, or whose queue gave up on a worker that kept dying.
+  - `Hooks.OnFailing` of an endpoint that begins failing: once a spell, at its first
+    failure or its first since its failure clock restarted.
+  - `Hooks.OnRecovered` of a failing endpoint that accepts a delivery.
+
+  An error from any of them rolls the change back, to be made again later. One from
+  `OnFailed` that always fails keeps its delivery queued; one from `OnFailing` or
+  `OnRecovered`, as from `OnDisabled`, keeps the attempt from being recorded, so it is
+  sent again and abandoned after `FaultLimit`. A spell also ends untold when the
+  application changes the endpoint's URL or enables it. `Abandon` abandons each run in its own
+  transaction, so one whose hook fails holds up none of the others.
 - `heralddrover`: `Declare` pins the queue settings herald relies on: no time limit, a
   minute's lease, `FaultWait` between lost runs, and no limit on what runs. Taken from an
   application's drover queue defaults, a time limit cut slow endpoints short as herald's

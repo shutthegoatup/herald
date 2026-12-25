@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -145,6 +146,8 @@ func (c *Clock) Advance(d time.Duration) {
 type Sealer struct {
 	FailOpen error
 	Opening  func()
+	// Failing, if set, fails Open with FailOpen only while it is true.
+	Failing *atomic.Bool
 }
 
 func (s Sealer) Seal(_ context.Context, owner herald.SecretOwner, secret string) (string, error) {
@@ -155,7 +158,7 @@ func (s Sealer) Open(_ context.Context, owner herald.SecretOwner, sealed string)
 	if s.Opening != nil {
 		s.Opening()
 	}
-	if s.FailOpen != nil {
+	if s.FailOpen != nil && (s.Failing == nil || s.Failing.Load()) {
 		return "", s.FailOpen
 	}
 	body, ok := strings.CutPrefix(sealed, owner.Endpoint.String()+":")

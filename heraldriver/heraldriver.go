@@ -1,11 +1,10 @@
 // Package heraldriver runs herald's attempts on River workers.
 //
-// herald keeps the retry schedule: a retry is a snooze, so River's attempts count only
-// herald's own faults and runs that never reported back, as when a worker dies
-// mid-attempt. River has no dead-letter queue: a run that fails its last attempt hands its
-// delivery to herald's Abandon itself, and since River's rescuer discards a stuck job
-// without telling anyone, a periodic sweep hands every attempt River discarded, or that
-// was cancelled, to Abandon too.
+// herald keeps the retry schedule: a retry is a snooze, and so is herald's own fault, a
+// timeout among them, so River's attempts count only runs that never reported back, as
+// when a worker dies mid-attempt. River has no dead-letter queue, and its rescuer discards
+// a job stuck that often without telling anyone, so a periodic sweep hands every attempt
+// River discarded, or that was cancelled, to herald's Abandon.
 package heraldriver
 
 import (
@@ -53,12 +52,12 @@ func (c Config) RescueAfter() time.Duration {
 	if c.Timeout <= 0 {
 		c.Timeout = defaultTimeout
 	}
-	// An attempt can outlast Timeout by its record's 15 seconds and an abandon's.
+	// An attempt can outlast Timeout by the 15 seconds its record or a fault's writes take.
 	return c.Timeout + time.Minute
 }
 
-// crashAllowance is how many runs River may count as failed that herald didn't, such as
-// a worker that died mid-attempt, beyond herald's own faults.
+// crashAllowance is how many runs River may count as failed, as when a worker dies
+// mid-attempt, before it gives up on one. Nothing else counts.
 const crashAllowance = 10
 
 // Queue runs herald's attempts as River jobs. It is a herald.Queue.
@@ -108,7 +107,7 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 	for i, r := range runs {
 		jobs[i] = river.InsertManyParams{
 			Args:       attemptArgs{Run: r},
-			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: herald.MaxFaults + crashAllowance},
+			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: crashAllowance},
 		}
 	}
 	_, err := q.river.InsertManyFastTx(ctx, tx, jobs)
@@ -129,7 +128,7 @@ func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
 
 // SweepJob is the periodic job that hands River's discarded and cancelled attempts to
 // herald's Abandon. Each sweep reads every such job River still keeps, which is few
-// unless an outage exhausted many runs.
+// unless many workers died, and abandons only those whose deliveries are still queued.
 func (q *Queue) SweepJob() *river.PeriodicJob {
 	return river.NewPeriodicJob(river.PeriodicInterval(q.sweep), func() (river.JobArgs, *river.InsertOpts) {
 		return sweepArgs{}, &river.InsertOpts{
@@ -154,7 +153,7 @@ type attemptWorker struct {
 
 func (w *attemptWorker) Timeout(*river.Job[attemptArgs]) time.Duration { return w.timeout }
 
-// NextRetry follows an error, herald's own or a lost run's: FaultWait from now. It must not
+// NextRetry follows a lost or rescued run, or a panic: FaultWait from now. It must not
 // be in the past, or River applies its own backoff, which grows without bound. The run's
 // start, which the database stamped, covers a host clock behind the database's.
 func (w *attemptWorker) NextRetry(j *river.Job[attemptArgs]) time.Time {
@@ -171,22 +170,14 @@ func (w *attemptWorker) Work(ctx context.Context, j *river.Job[attemptArgs]) err
 		return result(next)
 	}
 	// River stops its workers with a cause it doesn't export. A deadline is the job's
-	// timeout, and counts.
+	// timeout, a fault like any other.
 	if ctx.Err() != nil && !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 		return river.JobSnooze(0)
 	}
-	if j.Attempt < j.MaxAttempts {
-		w.logger.ErrorContext(ctx, "herald: an attempt failed in herald, and will be made again", "run", j.Args.Run, "error", err)
-		return err
-	}
-	// River discards the job on this error. If Abandon fails too, the sweep finds it.
-	w.logger.ErrorContext(ctx, "herald: an attempt failed in herald for the last time", "run", j.Args.Run, "error", err)
-	abandonCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonTimeout)
-	defer cancel()
-	if err := w.client.Abandon(abandonCtx, j.Args.Run); err != nil {
-		w.logger.ErrorContext(ctx, "herald: failing an abandoned delivery is left to the sweep", "run", j.Args.Run, "error", err)
-	}
-	return err
+	// herald's own fault, a timeout among them: waited out, uncounted, for as long as it
+	// lasts. herald abandons a delivery its faults hold up for its FaultLimit.
+	w.logger.ErrorContext(ctx, "herald: an attempt will be made again", "run", j.Args.Run, "error", err)
+	return river.JobSnooze(herald.FaultWait)
 }
 
 func result(next herald.Next) error {
@@ -199,10 +190,6 @@ func result(next herald.Next) error {
 		return fmt.Errorf("heraldriver: herald returned %v", next.Kind)
 	}
 }
-
-// abandonTimeout bounds abandoning a delivery after its last attempt, which may have ended
-// at the job's deadline.
-const abandonTimeout = 15 * time.Second
 
 type sweepWorker struct {
 	river.WorkerDefaults[sweepArgs]
@@ -238,7 +225,7 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) error {
 			runs = append(runs, args.Run)
 		}
 		if err := w.client.Abandon(ctx, runs...); err != nil {
-			return err
+			w.queue.logger.ErrorContext(ctx, "herald: the sweep couldn't abandon some deliveries, and will try again", "error", err)
 		}
 		if len(page.Jobs) < sweepPage {
 			return nil
