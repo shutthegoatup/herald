@@ -1,0 +1,74 @@
+package herald
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/herald/internal/dbsqlc"
+	"github.com/shutthegoatup/herald/webhooks"
+)
+
+func (c *Client) newSecret(ctx context.Context) (secret, sealed string, err error) {
+	secret = webhooks.NewSecret()
+	sealed, err = c.sealer.Seal(ctx, secret)
+	if err != nil {
+		return "", "", fmt.Errorf("herald: sealing a secret: %w", err)
+	}
+	return secret, sealed, nil
+}
+
+// RotateSecret gives the endpoint a new signing secret and returns it. The one it
+// replaces keeps signing for Config.RotationOverlap, so the receiver can switch without
+// missing a webhook. At most three secrets sign at once; rotating more often than that
+// within the overlap retires the oldest early.
+func (c *Client) RotateSecret(ctx context.Context, tenant Tenant, id EndpointID) (string, error) {
+	secret, sealed, err := c.newSecret(ctx)
+	if err != nil {
+		return "", err
+	}
+	err = c.inTx(ctx, func(tx templated) error {
+		_, err := c.queries.LockEndpoint(ctx, tx, dbsqlc.LockEndpointParams{ID: uuid.UUID(id), Tenant: string(tenant)})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := c.queries.RetireCurrentSecret(ctx, tx, dbsqlc.RetireCurrentSecretParams{
+			EndpointID: uuid.UUID(id), Overlap: c.overlap, Now: c.clock(),
+		}); err != nil {
+			return err
+		}
+		if err := c.queries.InsertSecret(ctx, tx, dbsqlc.InsertSecretParams{
+			ID: uuid.NewV7(), EndpointID: uuid.UUID(id), Sealed: sealed, Now: c.clock(),
+		}); err != nil {
+			return err
+		}
+		return c.queries.PruneSecrets(ctx, tx, dbsqlc.PruneSecretsParams{
+			EndpointID: uuid.UUID(id), Keep: maxLiveSecrets, Now: c.clock(),
+		})
+	})
+	if err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+// liveSecrets returns the endpoint's unexpired secrets, opened, newest first.
+func (c *Client) liveSecrets(ctx context.Context, db templated, id EndpointID) ([]string, error) {
+	sealed, err := c.queries.LiveSecrets(ctx, db, dbsqlc.LiveSecretsParams{EndpointID: uuid.UUID(id), Now: c.clock()})
+	if err != nil {
+		return nil, err
+	}
+	secrets := make([]string, len(sealed))
+	for i, s := range sealed {
+		if secrets[i], err = c.sealer.Open(ctx, s); err != nil {
+			return nil, fmt.Errorf("herald: opening a secret: %w", err)
+		}
+	}
+	return secrets, nil
+}
