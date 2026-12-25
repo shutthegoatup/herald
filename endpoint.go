@@ -21,20 +21,31 @@ type EndpointID uuid.UUID
 // ParseEndpointID parses the text form of an EndpointID.
 func ParseEndpointID(s string) (EndpointID, error) {
 	id, err := uuid.Parse(s)
-	return EndpointID(id), err
+	if err != nil {
+		return EndpointID{}, fmt.Errorf("%w: %w", ErrInvalidID, err)
+	}
+	return EndpointID(id), nil
 }
 
 func (id EndpointID) String() string { return uuid.UUID(id).String() }
 
 func (id EndpointID) MarshalText() ([]byte, error) { return uuid.UUID(id).MarshalText() }
 
-func (id *EndpointID) UnmarshalText(b []byte) error { return (*uuid.UUID)(id).UnmarshalText(b) }
+func (id *EndpointID) UnmarshalText(b []byte) error {
+	if err := (*uuid.UUID)(id).UnmarshalText(b); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidID, err)
+	}
+	return nil
+}
 
 // Tenant is whoever owns an endpoint in the application: an account, an organisation.
 // herald only keeps tenants apart.
 type Tenant string
 
-func (t Tenant) valid() bool { return t != "" && len(t) <= 255 && utf8.ValidString(string(t)) }
+// Postgres text holds no NUL, so the checks here refuse what the database would.
+func (t Tenant) valid() bool { return t != "" && len(t) <= 255 && validText(string(t)) }
+
+func validText(s string) bool { return utf8.ValidString(s) && !strings.ContainsRune(s, 0) }
 
 // EventType names a kind of event, such as "invoice.paid".
 type EventType string
@@ -110,7 +121,7 @@ func (c *Client) checked(in EndpointInput) ([]string, error) {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidURL, err)
 		}
 	}
-	if len(in.Description) > maxDescription || !utf8.ValidString(in.Description) {
+	if len(in.Description) > maxDescription || !validText(in.Description) {
 		return nil, ErrInvalidDescription
 	}
 	if len(in.EventTypes) == 0 || len(in.EventTypes) > maxEventTypes {
@@ -141,14 +152,15 @@ func (c *Client) CreateEndpoint(ctx context.Context, tenant Tenant, in EndpointI
 	if err != nil {
 		return Endpoint{}, "", err
 	}
-	secret, sealed, err := c.newSecret(ctx)
+	id := EndpointID(uuid.NewV7())
+	secret, sealed, err := c.newSecret(ctx, SecretOwner{Tenant: tenant, Endpoint: id})
 	if err != nil {
 		return Endpoint{}, "", err
 	}
 	var e Endpoint
 	err = c.inTx(ctx, func(tx templated) error {
 		row, err := c.queries.CreateEndpoint(ctx, tx, dbsqlc.CreateEndpointParams{
-			ID:          uuid.NewV7(),
+			ID:          uuid.UUID(id),
 			Tenant:      string(tenant),
 			Url:         in.URL,
 			Description: in.Description,
@@ -171,6 +183,9 @@ func (c *Client) CreateEndpoint(ctx context.Context, tenant Tenant, in EndpointI
 
 // GetEndpoint returns the tenant's endpoint, or ErrNotFound.
 func (c *Client) GetEndpoint(ctx context.Context, tenant Tenant, id EndpointID) (Endpoint, error) {
+	if !tenant.valid() {
+		return Endpoint{}, ErrNotFound
+	}
 	return found(c.queries.GetEndpoint(ctx, c.conn(), dbsqlc.GetEndpointParams{
 		ID: uuid.UUID(id), Tenant: string(tenant),
 	}))
@@ -180,6 +195,9 @@ func (c *Client) GetEndpoint(ctx context.Context, tenant Tenant, id EndpointID) 
 // first. Pass the zero EndpointID for the first page, then the last one returned. A limit
 // of 0 is 50.
 func (c *Client) ListEndpoints(ctx context.Context, tenant Tenant, after EndpointID, limit int) ([]Endpoint, error) {
+	if !tenant.valid() {
+		return nil, ErrInvalidTenant
+	}
 	if limit < 0 || limit > maxListLimit {
 		return nil, ErrInvalidLimit
 	}
@@ -202,6 +220,9 @@ func (c *Client) ListEndpoints(ctx context.Context, tenant Tenant, after Endpoin
 // UpdateEndpoint replaces what the application set on the endpoint. Its state and
 // secrets are unchanged.
 func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointID, in EndpointInput) (Endpoint, error) {
+	if !tenant.valid() {
+		return Endpoint{}, ErrNotFound
+	}
 	types, err := c.checked(in)
 	if err != nil {
 		return Endpoint{}, err
@@ -219,6 +240,9 @@ func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 // DisableEndpoint stops sending to an enabled endpoint. One herald disabled already keeps
 // its state, so the reason isn't lost.
 func (c *Client) DisableEndpoint(ctx context.Context, tenant Tenant, id EndpointID) (Endpoint, error) {
+	if !tenant.valid() {
+		return Endpoint{}, ErrNotFound
+	}
 	return found(c.queries.DisableEndpoint(ctx, c.conn(), dbsqlc.DisableEndpointParams{
 		ID: uuid.UUID(id), Tenant: string(tenant), Now: c.clock(),
 	}))
@@ -227,6 +251,9 @@ func (c *Client) DisableEndpoint(ctx context.Context, tenant Tenant, id Endpoint
 // EnableEndpoint resumes sending to the endpoint, whatever disabled it. Nothing missed
 // while it was disabled is sent by enabling it.
 func (c *Client) EnableEndpoint(ctx context.Context, tenant Tenant, id EndpointID) (Endpoint, error) {
+	if !tenant.valid() {
+		return Endpoint{}, ErrNotFound
+	}
 	return found(c.queries.EnableEndpoint(ctx, c.conn(), dbsqlc.EnableEndpointParams{
 		ID: uuid.UUID(id), Tenant: string(tenant), Now: c.clock(),
 	}))
@@ -234,6 +261,9 @@ func (c *Client) EnableEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 
 // DeleteEndpoint deletes the endpoint and its secrets, or returns ErrNotFound.
 func (c *Client) DeleteEndpoint(ctx context.Context, tenant Tenant, id EndpointID) error {
+	if !tenant.valid() {
+		return ErrNotFound
+	}
 	n, err := c.queries.DeleteEndpoint(ctx, c.conn(), dbsqlc.DeleteEndpointParams{
 		ID: uuid.UUID(id), Tenant: string(tenant),
 	})

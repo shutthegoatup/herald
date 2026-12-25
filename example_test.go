@@ -12,8 +12,8 @@ import (
 // An application seals secrets with its own key ring.
 type keyRing struct{}
 
-func (keyRing) Seal(context.Context, string) (string, error) { return "", nil }
-func (keyRing) Open(context.Context, string) (string, error) { return "", nil }
+func (keyRing) Seal(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
+func (keyRing) Open(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
 
 func Example() {
 	ctx := context.Background()

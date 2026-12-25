@@ -12,9 +12,9 @@ import (
 	"github.com/shutthegoatup/herald/webhooks"
 )
 
-func (c *Client) newSecret(ctx context.Context) (secret, sealed string, err error) {
+func (c *Client) newSecret(ctx context.Context, owner SecretOwner) (secret, sealed string, err error) {
 	secret = webhooks.NewSecret()
-	sealed, err = c.sealer.Seal(ctx, secret)
+	sealed, err = c.sealer.Seal(ctx, owner, secret)
 	if err != nil {
 		return "", "", fmt.Errorf("herald: sealing a secret: %w", err)
 	}
@@ -26,7 +26,10 @@ func (c *Client) newSecret(ctx context.Context) (secret, sealed string, err erro
 // missing a webhook. At most three secrets sign at once; rotating more often than that
 // within the overlap retires the oldest early.
 func (c *Client) RotateSecret(ctx context.Context, tenant Tenant, id EndpointID) (string, error) {
-	secret, sealed, err := c.newSecret(ctx)
+	if !tenant.valid() {
+		return "", ErrNotFound
+	}
+	secret, sealed, err := c.newSecret(ctx, SecretOwner{Tenant: tenant, Endpoint: id})
 	if err != nil {
 		return "", err
 	}
@@ -58,15 +61,15 @@ func (c *Client) RotateSecret(ctx context.Context, tenant Tenant, id EndpointID)
 	return secret, nil
 }
 
-// liveSecrets returns the endpoint's unexpired secrets, opened, newest first.
-func (c *Client) liveSecrets(ctx context.Context, db templated, id EndpointID) ([]string, error) {
-	sealed, err := c.queries.LiveSecrets(ctx, db, dbsqlc.LiveSecretsParams{EndpointID: uuid.UUID(id), Now: c.clock()})
+// liveSecrets returns the endpoint's unexpired secrets, opened, the current one first.
+func (c *Client) liveSecrets(ctx context.Context, db templated, owner SecretOwner) ([]string, error) {
+	sealed, err := c.queries.LiveSecrets(ctx, db, dbsqlc.LiveSecretsParams{EndpointID: uuid.UUID(owner.Endpoint), Now: c.clock()})
 	if err != nil {
 		return nil, err
 	}
 	secrets := make([]string, len(sealed))
 	for i, s := range sealed {
-		if secrets[i], err = c.sealer.Open(ctx, s); err != nil {
+		if secrets[i], err = c.sealer.Open(ctx, owner, s); err != nil {
 			return nil, fmt.Errorf("herald: opening a secret: %w", err)
 		}
 	}

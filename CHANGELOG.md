@@ -5,7 +5,8 @@
 - `herald`: endpoints on Postgres. `New` and `Migrate` (or `Migrations`, for hosts with their
   own tooling) keep herald's tables in one schema. Endpoints are created, listed, updated,
   disabled, enabled and deleted per tenant, with an explicit state (`enabled`, `disabled`,
-  `gone`, `failed`). Signing secrets are sealed by the application's `Sealer`, and
+  `gone`, `failed`). Signing secrets are sealed by the application's `Sealer`, told which
+  endpoint each is for so it can bind the sealed text to it, and
   `RotateSecret` keeps the old one signing for an overlap, at most three at once. `With`
   runs any of it in the caller's transaction.
 - `webhooks`: `Sender.ParseURL` reports whether the sender would post to a URL.

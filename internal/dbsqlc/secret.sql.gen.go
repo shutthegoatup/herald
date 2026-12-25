@@ -44,7 +44,7 @@ WITH clock AS (
 )
 SELECT s.sealed FROM /* TEMPLATE: schema */endpoint_secret AS s, clock AS c
 WHERE s.endpoint_id = $1 AND (s.expires_at IS NULL OR s.expires_at > c.now)
-ORDER BY s.created_at DESC, s.id DESC
+ORDER BY s.expires_at DESC NULLS FIRST, s.id DESC
 `
 
 type LiveSecretsParams struct {
@@ -52,7 +52,7 @@ type LiveSecretsParams struct {
 	Now        *time.Time
 }
 
-// Newest first.
+// The current secret first, then by when each stops signing.
 func (q *Queries) LiveSecrets(ctx context.Context, db DBTX, arg LiveSecretsParams) ([]string, error) {
 	rows, err := db.Query(ctx, liveSecrets, arg.EndpointID, arg.Now)
 	if err != nil {
@@ -80,7 +80,7 @@ WITH clock AS (
 kept AS (
     SELECT s.id FROM /* TEMPLATE: schema */endpoint_secret AS s, clock AS c
     WHERE s.endpoint_id = $1 AND (s.expires_at IS NULL OR s.expires_at > c.now)
-    ORDER BY s.created_at DESC, s.id DESC
+    ORDER BY s.expires_at DESC NULLS FIRST, s.id DESC
     LIMIT $3
 )
 DELETE FROM /* TEMPLATE: schema */endpoint_secret AS s
@@ -93,8 +93,9 @@ type PruneSecretsParams struct {
 	Keep       int32
 }
 
-// Drops expired secrets, and the oldest live ones beyond keep, so frequent rotation can't
-// grow the signature header without bound.
+// Drops expired secrets, and beyond keep the live ones that would expire first, so frequent
+// rotation can't grow the signature header without bound. Ranking by expiry, not creation,
+// keeps the current secret even if a clock stepped back between rotations.
 func (q *Queries) PruneSecrets(ctx context.Context, db DBTX, arg PruneSecretsParams) error {
 	_, err := db.Exec(ctx, pruneSecrets, arg.EndpointID, arg.Now, arg.Keep)
 	return err

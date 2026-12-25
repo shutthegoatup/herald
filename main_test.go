@@ -57,22 +57,32 @@ func (c *testClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// testSealer seals by reversing, so a test can tell sealed text from a secret.
-type testSealer struct{ fail error }
+// testSealer seals by reversing, bound to the owner, so a test can tell sealed text from a
+// secret and a secret moved to another endpoint won't open.
+type testSealer struct{ failSeal, failOpen error }
 
-func (s testSealer) Seal(_ context.Context, secret string) (string, error) {
-	if s.fail != nil {
-		return "", s.fail
+func (s testSealer) Seal(_ context.Context, owner SecretOwner, secret string) (string, error) {
+	if s.failSeal != nil {
+		return "", s.failSeal
 	}
-	return "sealed:" + reverse(secret), nil
+	return sealedPrefix(owner) + reverse(secret), nil
 }
 
-func (s testSealer) Open(_ context.Context, sealed string) (string, error) {
-	body, ok := strings.CutPrefix(sealed, "sealed:")
+func (s testSealer) Open(_ context.Context, owner SecretOwner, sealed string) (string, error) {
+	if s.failOpen != nil {
+		return "", s.failOpen
+	}
+	body, ok := strings.CutPrefix(sealed, sealedPrefix(owner))
 	if !ok {
-		return "", errors.New("not sealed")
+		return "", errSealedElsewhere
 	}
 	return reverse(body), nil
+}
+
+var errSealedElsewhere = errors.New("sealed for another owner")
+
+func sealedPrefix(o SecretOwner) string {
+	return "sealed:" + string(o.Tenant) + "/" + o.Endpoint.String() + ":"
 }
 
 func reverse(s string) string {
@@ -87,16 +97,28 @@ func reverse(s string) string {
 // and the clock its statements read.
 func newClient(t testing.TB, cfg Config) (*Client, *testClock) {
 	t.Helper()
-	p := pool(t)
 	clock := &testClock{now: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}
+	if cfg.Now == nil {
+		cfg.Now = clock.Now
+	}
+	return newSchemaClient(t, cfg), clock
+}
+
+// newDBClockClient is newClient on the database's own clock, as in production.
+func newDBClockClient(t testing.TB, cfg Config) *Client {
+	t.Helper()
+	cfg.Now = nil
+	return newSchemaClient(t, cfg)
+}
+
+func newSchemaClient(t testing.TB, cfg Config) *Client {
+	t.Helper()
+	p := pool(t)
 	if cfg.Schema == "" {
 		cfg.Schema = fmt.Sprintf("herald_test_%x", rand.Uint64())
 	}
 	if cfg.Sealer == nil {
 		cfg.Sealer = testSealer{}
-	}
-	if cfg.Now == nil {
-		cfg.Now = clock.Now
 	}
 	c, err := New(p, cfg)
 	if err != nil {
@@ -110,7 +132,7 @@ func newClient(t testing.TB, cfg Config) (*Client, *testClock) {
 	if err := c.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return c, clock
+	return c
 }
 
 func create(t testing.TB, c *Client, tenant Tenant, types ...EventType) (Endpoint, string) {
@@ -125,9 +147,9 @@ func create(t testing.TB, c *Client, tenant Tenant, types ...EventType) (Endpoin
 	return e, secret
 }
 
-func live(t testing.TB, c *Client, id EndpointID) []string {
+func live(t testing.TB, c *Client, e Endpoint) []string {
 	t.Helper()
-	secrets, err := c.liveSecrets(t.Context(), c.conn(), id)
+	secrets, err := c.liveSecrets(t.Context(), c.conn(), SecretOwner{Tenant: e.Tenant, Endpoint: e.ID})
 	if err != nil {
 		t.Fatal(err)
 	}

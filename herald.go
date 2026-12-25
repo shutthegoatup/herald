@@ -25,11 +25,18 @@ type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
+// SecretOwner is the endpoint a secret signs for. A Sealer can bind the sealed text to it,
+// as an AEAD's associated data, so a sealed secret copied to another endpoint won't open.
+type SecretOwner struct {
+	Tenant   Tenant
+	Endpoint EndpointID
+}
+
 // Sealer encrypts endpoint secrets for storage, so herald never holds a key. Open reverses
-// Seal.
+// Seal for the same owner.
 type Sealer interface {
-	Seal(ctx context.Context, secret string) (string, error)
-	Open(ctx context.Context, sealed string) (string, error)
+	Seal(ctx context.Context, owner SecretOwner, secret string) (string, error)
+	Open(ctx context.Context, owner SecretOwner, sealed string) (string, error)
 }
 
 // Hooks let the application add its own rules.

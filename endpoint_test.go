@@ -39,14 +39,14 @@ func TestCreateEndpoint(t *testing.T) {
 	if _, err := webhooks.Sign("msg_1", time.Now(), nil, []string{secret}); err != nil {
 		t.Errorf("the secret doesn't sign: %v", err)
 	}
-	if got := live(t, c, e.ID); !slices.Equal(got, []string{secret}) {
+	if got := live(t, c, e); !slices.Equal(got, []string{secret}) {
 		t.Errorf("live secrets = %v, want the new one", got)
 	}
 	var stored string
 	if err := pool(t).QueryRow(ctx, "SELECT sealed FROM "+c.Schema()+".endpoint_secret").Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(stored, secret) || !strings.HasPrefix(stored, "sealed:") {
+	if strings.Contains(stored, secret) || !strings.HasPrefix(stored, sealedPrefix(SecretOwner{Tenant: "acme", Endpoint: e.ID})) {
 		t.Errorf("stored %q, want it sealed", stored)
 	}
 	got, err := c.GetEndpoint(ctx, "acme", e.ID)
@@ -88,6 +88,7 @@ func TestCreateEndpointRejectsInput(t *testing.T) {
 		{"empty tenant", "", ok, ErrInvalidTenant},
 		{"long tenant", Tenant(strings.Repeat("t", 256)), ok, ErrInvalidTenant},
 		{"invalid UTF-8 tenant", "\xff", ok, ErrInvalidTenant},
+		{"NUL in tenant", "a\x00b", ok, ErrInvalidTenant},
 		{"http", "t", with(func(in *EndpointInput) { in.URL = "http://example.com/hook" }), ErrInvalidURL},
 		{"relative", "t", with(func(in *EndpointInput) { in.URL = "/hook" }), ErrInvalidURL},
 		{"unparsable", "t", with(func(in *EndpointInput) { in.URL = "https://exa mple.com" }), ErrInvalidURL},
@@ -95,6 +96,9 @@ func TestCreateEndpointRejectsInput(t *testing.T) {
 		{"hook refuses", "t", with(func(in *EndpointInput) { in.URL = "https://chat.example/x" }), refused},
 		{"long description", "t", with(func(in *EndpointInput) { in.Description = strings.Repeat("d", 1025) }), ErrInvalidDescription},
 		{"invalid UTF-8 description", "t", with(func(in *EndpointInput) { in.Description = "\xff" }), ErrInvalidDescription},
+		{"NUL in description", "t", with(func(in *EndpointInput) { in.Description = "x\x00y" }), ErrInvalidDescription},
+		{"no host name", "t", with(func(in *EndpointInput) { in.URL = "https://:443/x" }), ErrInvalidURL},
+		{"credentials", "t", with(func(in *EndpointInput) { in.URL = "https://user:pw@example.com/x" }), ErrInvalidURL},
 		{"no event types", "t", with(func(in *EndpointInput) { in.EventTypes = nil }), ErrInvalidEventTypes},
 		{"all and others", "t", with(func(in *EndpointInput) { in.EventTypes = []EventType{AllEvents, "a"} }), ErrInvalidEventTypes},
 		{"empty event type", "t", with(func(in *EndpointInput) { in.EventTypes = []EventType{""} }), ErrInvalidEventTypes},
@@ -126,9 +130,21 @@ func TestSenderOptionsDecideURLs(t *testing.T) {
 func TestSealerFailure(t *testing.T) {
 	t.Parallel()
 	broken := errors.New("key ring unavailable")
-	c, _ := newClient(t, Config{Sealer: testSealer{fail: broken}})
+	c, _ := newClient(t, Config{Sealer: testSealer{failSeal: broken}})
 	if _, _, err := c.CreateEndpoint(t.Context(), "t", EndpointInput{URL: "https://example.com", EventTypes: []EventType{"a"}}); !errors.Is(err, broken) {
 		t.Errorf("err = %v, want the sealer's", err)
+	}
+	works, _ := newClient(t, Config{})
+	e, first := create(t, works, "t")
+	failing, err := New(pool(t), Config{Schema: works.Schema(), Sealer: testSealer{failSeal: broken}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := failing.RotateSecret(t.Context(), "t", e.ID); !errors.Is(err, broken) {
+		t.Errorf("RotateSecret: err = %v, want the sealer's", err)
+	}
+	if got := live(t, works, e); !slices.Equal(got, []string{first}) {
+		t.Errorf("live = %v after a failed rotation, want the secret unchanged", got)
 	}
 	if got, err := c.ListEndpoints(t.Context(), "t", EndpointID{}, 0); err != nil || len(got) != 0 {
 		t.Errorf("endpoints = %v, %v; want none created", got, err)
@@ -141,6 +157,17 @@ func TestTenantsAreApart(t *testing.T) {
 	c, _ := newClient(t, Config{})
 	theirs, _ := create(t, c, "theirs")
 	in := EndpointInput{URL: "https://example.com/mine", EventTypes: []EventType{AllEvents}}
+	for _, tenant := range []Tenant{"", "\xff", "a\x00"} {
+		if _, err := c.GetEndpoint(ctx, tenant, theirs.ID); !errors.Is(err, ErrNotFound) {
+			t.Errorf("GetEndpoint as %q: err = %v, want ErrNotFound", tenant, err)
+		}
+		if _, err := c.RotateSecret(ctx, tenant, theirs.ID); !errors.Is(err, ErrNotFound) {
+			t.Errorf("RotateSecret as %q: err = %v, want ErrNotFound", tenant, err)
+		}
+		if _, err := c.ListEndpoints(ctx, tenant, EndpointID{}, 0); !errors.Is(err, ErrInvalidTenant) {
+			t.Errorf("ListEndpoints as %q: err = %v, want ErrInvalidTenant", tenant, err)
+		}
+	}
 	for _, id := range []EndpointID{theirs.ID, {}} {
 		if _, err := c.GetEndpoint(ctx, "mine", id); !errors.Is(err, ErrNotFound) {
 			t.Errorf("GetEndpoint: err = %v", err)
@@ -165,7 +192,7 @@ func TestTenantsAreApart(t *testing.T) {
 		t.Errorf("ListEndpoints = %v, %v; want none", got, err)
 	}
 	got, err := c.GetEndpoint(ctx, "theirs", theirs.ID)
-	if err != nil || !equalEndpoints(got, theirs) || len(live(t, c, theirs.ID)) != 1 {
+	if err != nil || !equalEndpoints(got, theirs) || len(live(t, c, theirs)) != 1 {
 		t.Errorf("their endpoint changed: %+v, %v", got, err)
 	}
 }
@@ -224,7 +251,7 @@ func TestUpdateEndpoint(t *testing.T) {
 	if got.State != EndpointDisabled || !got.UpdatedAt.Equal(clock.Now()) || !got.CreatedAt.Equal(e.CreatedAt) {
 		t.Errorf("state or times = %+v", got)
 	}
-	if !slices.Equal(live(t, c, e.ID), []string{secret}) {
+	if !slices.Equal(live(t, c, e), []string{secret}) {
 		t.Error("the secret changed")
 	}
 }
@@ -324,7 +351,10 @@ func TestEndpointIDText(t *testing.T) {
 	if parsed, err := ParseEndpointID(e.ID.String()); err != nil || parsed != e.ID {
 		t.Errorf("ParseEndpointID = %v, %v", parsed, err)
 	}
-	if _, err := ParseEndpointID("nope"); err == nil {
-		t.Error("ParseEndpointID accepted nope")
+	if _, err := ParseEndpointID("nope"); !errors.Is(err, ErrInvalidID) {
+		t.Errorf("ParseEndpointID(nope): err = %v, want ErrInvalidID", err)
+	}
+	if err := json.Unmarshal([]byte(`"nope"`), &back); !errors.Is(err, ErrInvalidID) {
+		t.Errorf("unmarshalling nope: err = %v, want ErrInvalidID", err)
 	}
 }
