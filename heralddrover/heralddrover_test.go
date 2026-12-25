@@ -197,7 +197,7 @@ func TestHeraldsFaultsCountOnceTheyRunOn(t *testing.T) {
 	}
 }
 
-func TestTimeLimitCountsAndShutdownDoesnt(t *testing.T) {
+func TestShutdownDoesntCount(t *testing.T) {
 	t.Parallel()
 	q, c := newQueue(t, herald.Config{Sender: webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true})})
 	var cancel context.CancelCauseFunc
@@ -223,7 +223,6 @@ func TestTimeLimitCountsAndShutdownDoesnt(t *testing.T) {
 		cause error
 		check func(error) bool
 	}{
-		{drover.ErrTimeLimit, func(err error) bool { return errors.Is(err, drover.ErrTimeLimit) }},
 		{drover.ErrShutdown, func(err error) bool { var s *drover.SnoozeError; return errors.As(err, &s) && s.Delay == 0 }},
 	} {
 		ctx, c := context.WithCancelCause(t.Context())
@@ -237,5 +236,48 @@ func TestTimeLimitCountsAndShutdownDoesnt(t *testing.T) {
 func TestResultRefusesAnUnsetNext(t *testing.T) {
 	if err := result(herald.Next{}); err == nil {
 		t.Error("an unset Next settled a job")
+	}
+}
+
+// An application's queue defaults don't reach what herald relies on: a time limit would
+// cut a slow endpoint short as herald's fault, never counted against it.
+func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
+	t.Parallel()
+	pool := heraldtest.Pool(t)
+	d, err := drover.New(pool, drover.Config{
+		Schema: heraldtest.Schema(t, "herald_drover"),
+		Logger: heraldtest.Quiet,
+		QueueDefaults: drover.QueueConfig{
+			TimeLimit: 300 * time.Millisecond, MaxAttempts: 1, Lease: time.Hour, RetryDelay: -1,
+			Backoff: drover.Exponential, RetryDelayMax: -1, MaxRunning: 1, RateLimit: 1, RatePeriod: time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c, err := herald.New(pool, herald.Config{Schema: heraldtest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: New(d, Config{}), Logger: heraldtest.Quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	q := New(d, Config{})
+	if err := q.Declare(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	for name, attempts := range map[string]int{q.name: c.MaxAttempts() + crashAllowance, q.abandoned(): crashAllowance} {
+		info, err := d.Queue(t.Context(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := info.Config
+		if got.TimeLimit > 0 || got.MaxAttempts != attempts || got.Lease != time.Minute || got.RetryDelay != herald.FaultWait ||
+			got.Backoff != drover.Constant || got.MaxRunning > 0 || got.RateLimit > 0 {
+			t.Errorf("%s = %+v; want herald's settings, %d attempts", name, got, attempts)
+		}
 	}
 }

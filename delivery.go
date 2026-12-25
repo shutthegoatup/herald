@@ -149,6 +149,7 @@ func (c *Client) MaxAttempts() int {
 // does next. An error is herald's own: see FaultWait.
 func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	d, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: uuid.UUID(run), Now: c.clock()})
+	read := time.Now()
 	if errors.Is(err, pgx.ErrNoRows) {
 		return settled(Next{Kind: Done}) // sent again since, or deleted with its endpoint or message
 	}
@@ -196,7 +197,10 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	if t.mac, err = c.ticketMAC(ctx, t); err != nil {
 		return Prepared{}, err
 	}
-	signed := time.Now()
+	// The database's clock, as the envelope's: a receiver checks the time against its own,
+	// and a host's clock may be off. Moved on by the time spent since it was read, such
+	// as in StillWanted, so the signature isn't stale when it's sent.
+	signed := d.Now.Add(time.Since(read))
 	h, err := webhooks.Sign(d.MessageID, signed, d.Body, secrets)
 	if err == nil {
 		// Checked here too, so a worker's Sender can't post where this client's wouldn't.
@@ -210,7 +214,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return settled(next)
 	}
 	return Prepared{Kind: Post, Request: Request{
-		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: signed.Add(RequestLifetime),
+		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: time.Now().Add(RequestLifetime), // this host's clock, as Post reads
 	}}, nil
 }
 
