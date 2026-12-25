@@ -185,13 +185,24 @@ func TestRecoverFailedInBatches(t *testing.T) {
 	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".delivery SET status = 'delivered', delivered_at = now() WHERE message_id = $1", string(delivered)); err != nil {
 		t.Fatal(err)
 	}
-	var after MessageID
-	for _, want := range []Recovered{{Queued: 2, Next: recent[1]}, {Queued: 1}} {
-		got, err := c.RecoverFailed(ctx, "t", e.ID, since, after, 2)
-		if err != nil || got != want {
-			t.Fatalf("RecoverFailed = %+v, %v; want %+v", got, err, want)
+	first, err := c.RecoverFailed(ctx, "t", e.ID, since, "", 2)
+	if err != nil || first != (Recovered{Queued: 2, Next: recent[1]}) {
+		t.Fatalf("the first batch = %+v, %v", first, err)
+	}
+	// The first batch failing again before the next must not bring it back.
+	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".delivery SET status = 'failed', failure = 'exhausted' WHERE status = 'queued'"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.RecoverFailed(ctx, "t", e.ID, since, first.Next, 2); err != nil || got != (Recovered{Queued: 1}) {
+		t.Fatalf("the second batch = %+v, %v; want only the last", got, err)
+	}
+	if d := deliveryOf(t, c, recent[2]); d.Status != "queued" {
+		t.Errorf("the last: %+v, want queued", d)
+	}
+	for _, id := range recent[:2] {
+		if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".delivery SET status = 'queued', failure = NULL WHERE message_id = $1", string(id)); err != nil {
+			t.Fatal(err)
 		}
-		after = got.Next
 	}
 	for _, id := range recent {
 		if d := deliveryOf(t, c, id); d.Status != "queued" {
