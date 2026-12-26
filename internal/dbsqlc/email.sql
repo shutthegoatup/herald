@@ -268,3 +268,6 @@ FROM /* TEMPLATE: schema */email_event AS v
 JOIN /* TEMPLATE: schema */email AS e ON e.id = v.email_id
 WHERE e.tenant = @tenant AND e.id = @id
 ORDER BY v.received_at, v.id;
+
+-- name: ClearProviderSuppression :execrows
+DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = @address AND reason = 'provider';

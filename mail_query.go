@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"slices"
 	"time"
 	"uuid"
 
@@ -108,6 +109,9 @@ const (
 	SuppressedRejected SuppressionReason = "rejected"
 	// SuppressedManual is an address the application suppressed.
 	SuppressedManual SuppressionReason = "manual"
+	// SuppressedProvider is an address the provider stopped sending to, as an event's
+	// ProviderSuppressed says, and for no reason herald holds of its own.
+	SuppressedProvider SuppressionReason = "provider"
 )
 
 // Suppression is a reason no email is sent to an address, whichever tenant sends it. An
@@ -154,11 +158,26 @@ var ErrComplaint = errors.New("herald: the address's owner complained of email f
 // was for a complaint, which only ClearComplaint clears: the person who complained can't
 // ask for email again by the means they would use to ask for any other.
 //
-// It clears herald's suppressions, not the relay's own, which the relay may also keep.
+// With MailerConfig.ProviderSuppressions it clears the provider's suppression first, as
+// herald's own may stand for it, and clears nothing of herald's if that fails: a relay
+// that won't send to the address would only make it bounce again. The provider's is
+// cleared even when herald held none.
 func (m *Mailer) Unsuppress(ctx context.Context, addr string) error {
 	key, err := suppressionKey(addr)
 	if err != nil {
 		return err
+	}
+	if m.provider != nil {
+		ss, err := m.queries.EmailSuppressions(ctx, m.conn(), key)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(ss, func(s dbsqlc.EmailSuppression) bool { return s.Reason == dbsqlc.EmailSuppressionReasonComplaint }) {
+			return ErrComplaint
+		}
+		if err := m.provider.Unsuppress(ctx, key); err != nil {
+			return fmt.Errorf("herald: clearing the provider's suppression of the address: %w", err)
+		}
 	}
 	row, err := m.queries.UnsuppressEmailAddress(ctx, m.conn(), key)
 	switch {
@@ -175,6 +194,9 @@ func (m *Mailer) Unsuppress(ctx context.Context, addr string) error {
 // ClearComplaint clears the address's suppression for its owner's complaint, as an
 // administrator decides on the owner's word, or returns ErrNotFound if there is none. Its
 // other suppressions stay: a mailbox that bounced is gone whatever its owner says.
+//
+// It clears herald's alone: providers keep a complaint's suppression until their own
+// support clears it, as Postmark does.
 func (m *Mailer) ClearComplaint(ctx context.Context, addr string) error {
 	key, err := suppressionKey(addr)
 	if err != nil {

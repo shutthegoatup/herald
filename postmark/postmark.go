@@ -1,5 +1,6 @@
-// Package postmark reads Postmark's webhooks into herald's email events, and tags what
-// herald sends through Postmark so that its webhooks name the email.
+// Package postmark reads Postmark's webhooks into herald's email events, tags what herald
+// sends through Postmark so that its webhooks name the email, and clears Postmark's
+// suppressions with herald's.
 //
 // Postmark replaces the Message-ID herald sets, and its webhooks carry only its own
 // identifier and the message's metadata. Send through [Sender], which sets the metadata,
@@ -167,12 +168,16 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 		}
 	case "SubscriptionChange":
 		ev.Recipient, at = w.Recipient, w.ChangedAt
-		ev.Kind = herald.EventOther
 		// A change for a bounce or a complaint follows the bounce's or the complaint's own
-		// webhook, and a reactivation is Postmark's to tell of; only the recipient's
-		// unsubscribing is news.
-		if w.SuppressSending && w.Origin == "Recipient" && w.SuppressionReason == "ManualSuppression" {
+		// webhook, and one by the account is the account's: of the suppressions, only the
+		// recipient's unsubscribing is news.
+		switch {
+		case !w.SuppressSending:
+			ev.Kind = herald.EventReactivated
+		case w.Origin == "Recipient" && w.SuppressionReason == "ManualSuppression":
 			ev.Kind = herald.EventUnsubscribed
+		default:
+			ev.Kind = herald.EventOther
 		}
 	default:
 		ev.Kind, ev.Recipient = herald.EventOther, cmp.Or(w.Recipient, w.Email)

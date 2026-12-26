@@ -142,6 +142,18 @@ func (q *Queries) ClearEmailSending(ctx context.Context, db DBTX, arg ClearEmail
 	return err
 }
 
+const clearProviderSuppression = `-- name: ClearProviderSuppression :execrows
+DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = $1 AND reason = 'provider'
+`
+
+func (q *Queries) ClearProviderSuppression(ctx context.Context, db DBTX, address string) (int64, error) {
+	result, err := db.Exec(ctx, clearProviderSuppression, address)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const clearSoftBounceSuppression = `-- name: ClearSoftBounceSuppression :exec
 DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = $1 AND reason = 'soft_bounces'
 `

@@ -36,8 +36,8 @@ type EmailEvent struct {
 	Detail string
 	// ProviderSuppressed says the provider stopped sending to the recipient on this event.
 	// Its word is final, as a relay that won't send to the address won't: herald suppresses
-	// the address too, as rejected, unless the event suppresses it for a reason as lasting.
-	// herald's suppression stays when the provider later lifts its own.
+	// the address too, as SuppressedProvider, unless the event suppresses it for a reason
+	// as lasting, until the provider's EventReactivated.
 	ProviderSuppressed bool
 	// OccurredAt is when the provider says the event happened; zero if it didn't. herald
 	// orders nothing by it: providers' clocks and retries make it unreliable.
@@ -67,6 +67,10 @@ const (
 	// EventUnsubscribed is the recipient unsubscribing through the provider. herald keeps
 	// it and tells OnEvent: what unsubscribing means is the application's.
 	EventUnsubscribed EmailEventKind = "unsubscribed"
+	// EventReactivated is the provider lifting its own suppression of the recipient: it
+	// is of the address, not an email, and clears the suppression herald holds on the
+	// provider's word alone, SuppressedProvider. herald's own, as a hard bounce, stay.
+	EventReactivated EmailEventKind = "reactivated"
 	// EventOther is an event herald keeps and doesn't act on, as one of a type it doesn't
 	// know.
 	EventOther EmailEventKind = "other"
@@ -74,7 +78,8 @@ const (
 
 func (k EmailEventKind) valid() bool {
 	switch k {
-	case EventDelivered, EventHardBounce, EventSoftBounce, EventComplaint, EventRejected, EventUnsubscribed, EventOther:
+	case EventDelivered, EventHardBounce, EventSoftBounce, EventComplaint, EventRejected, EventUnsubscribed,
+		EventReactivated, EventOther:
 		return true
 	}
 	return false
@@ -96,8 +101,10 @@ func (id EmailEventID) String() string { return uuid.UUID(id).String() }
 
 // AppliedEvent is an event OnEvent is told of.
 type AppliedEvent struct {
-	ID        EmailEventID
-	Kind      EmailEventKind
+	ID   EmailEventID
+	Kind EmailEventKind
+	// Email and Tenant are the email's; zero for an event of the address alone, as a
+	// reactivation.
 	Email     EmailID
 	Tenant    Tenant
 	Recipient string
@@ -110,6 +117,9 @@ type AppliedEvent struct {
 	// Suppressed is the reason the event newly suppressed the address for, its own before
 	// the provider's; "" if it suppressed it for none it wasn't already.
 	Suppressed SuppressionReason
+	// Unsuppressed is the reason a reactivation cleared, SuppressedProvider; "" if herald
+	// held none. The address may still be suppressed for another reason.
+	Unsuppressed SuppressionReason
 }
 
 // ErrNoEventQueue is a RecordEvent on a Mailer with no MailerConfig.Events.
@@ -281,6 +291,9 @@ type applying struct {
 func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailEventRow) (applying, error) {
 	q := m.on(tx)
 	left := func(r dbsqlc.EmailEventResult) (applying, error) { return applying{result: r, kind: ev.Kind}, nil }
+	if ev.Kind == dbsqlc.EmailEventKindReactivated {
+		return m.applyReactivation(ctx, tx, ev)
+	}
 	if ev.EmailID == nil {
 		return left(dbsqlc.EmailEventResultUnmatched)
 	}
@@ -380,7 +393,7 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 	reasons := []dbsqlc.EmailSuppressionReason{reason}
 	// The provider's word outlasts a suppression that a delivery clears.
 	if ev.ProviderSuppressed && (reason == "" || reason == dbsqlc.EmailSuppressionReasonSoftBounces) {
-		reasons = append(reasons, dbsqlc.EmailSuppressionReasonRejected)
+		reasons = append(reasons, dbsqlc.EmailSuppressionReasonProvider)
 	}
 	var suppressed SuppressionReason
 	for _, r := range reasons {
@@ -407,6 +420,29 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 		}
 	}
 	return applying{result: dbsqlc.EmailEventResultApplied, kind: kind, counts: counts}, nil
+}
+
+// applyReactivation clears the address's suppression on the provider's word, whatever email
+// the event names.
+func (m *Mailer) applyReactivation(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailEventRow) (applying, error) {
+	q := m.on(tx)
+	if err := m.queries.LockEmailAddress(ctx, q, ev.Recipient); err != nil {
+		return applying{}, err
+	}
+	n, err := m.queries.ClearProviderSuppression(ctx, q, ev.Recipient)
+	if err != nil {
+		return applying{}, err
+	}
+	if m.hooks.OnEvent != nil {
+		applied := AppliedEvent{ID: EmailEventID(ev.ID), Kind: EventReactivated, Recipient: ev.Recipient, Detail: ev.Detail}
+		if n > 0 {
+			applied.Unsuppressed = SuppressedProvider
+		}
+		if err := m.hooks.OnEvent(ctx, tx, applied); err != nil {
+			return applying{}, err
+		}
+	}
+	return applying{result: dbsqlc.EmailEventResultApplied, kind: ev.Kind}, nil
 }
 
 // EmailEventResult says what applying a stored event did. A stored event of no email

@@ -179,17 +179,18 @@ func TestOnlyAnAddressPostmarkDeactivatedIsSuppressedForIt(t *testing.T) {
 	}
 }
 
-func TestOnlyARecipientsOwnUnsubscribingIsNews(t *testing.T) {
+func TestASubscriptionChangeIsNewsOnlyAsAnUnsubscribeOrAReactivation(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		body string
 		want herald.EmailEventKind
 	}{
-		"the recipient unsubscribed": {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, herald.EventUnsubscribed},
-		"for a hard bounce":          {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"HardBounce"`, herald.EventOther},
-		"for a complaint":            {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"SpamComplaint"`, herald.EventOther},
-		"by the account":             {`"Origin":"Customer","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, herald.EventOther},
-		"a reactivation":             {`"Origin":"Admin","SuppressSending":false,"SuppressionReason":null`, herald.EventOther},
+		"the recipient unsubscribed":  {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, herald.EventUnsubscribed},
+		"for a hard bounce":           {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"HardBounce"`, herald.EventOther},
+		"for a complaint":             {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"SpamComplaint"`, herald.EventOther},
+		"by the account":              {`"Origin":"Customer","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, herald.EventOther},
+		"a reactivation":              {`"Origin":"Admin","SuppressSending":false,"SuppressionReason":null`, herald.EventReactivated},
+		"a recipient's resubscribing": {`"Origin":"Recipient","SuppressSending":false,"SuppressionReason":null`, herald.EventReactivated},
 	} {
 		ev := parseOne(t, `{"RecordType":"SubscriptionChange","Recipient":"a@example.org","MessageID":null,`+tc.body+`}`)
 		if ev.Kind != tc.want || ev.ProviderSuppressed {

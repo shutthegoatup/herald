@@ -44,7 +44,8 @@ Status: v0.x. The API may change in a minor release until v1.
   documentation, which gives no example webhook, and is not yet proven against smtp2go's
   own; each event is kept as it came. `herald/postmark` reads Postmark's, matched to each
   email by metadata its `Sender` sets, as Postmark replaces the Message-ID; an address
-  Postmark stops sending to is suppressed in herald too. It is built from Postmark's
+  Postmark stops sending to is suppressed in herald too, until Postmark reactivates it,
+  and herald's `Unsuppress` clears Postmark's suppression with its own. It is built from Postmark's
   documented examples, not yet its live webhooks.
 
 herald handles no signals: end the workers' context on one, as the examples do with

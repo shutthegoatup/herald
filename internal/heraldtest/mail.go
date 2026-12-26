@@ -226,7 +226,8 @@ func providerEventsSettleEmails(t *testing.T, h MailHarness) {
 
 // Postmark's webhooks name an email only by the metadata postmark.Sender gave it on its way
 // to the relay: a delivery settles its email, a hard bounce and a complaint suppress theirs,
-// and a soft bounce Postmark deactivated the address for suppresses it as Postmark did.
+// a soft bounce Postmark deactivated the address for suppresses it as Postmark did, and
+// Postmark's reactivation clears that.
 func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	sender := &countingSender{delay: time.Millisecond}
 	s := newMailSuiteVia(t, h, sender, postmark.Sender(sender))
@@ -270,7 +271,7 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	s.waitFor(deactivated, herald.EmailBounced)
 	s.waitFor(complained, herald.EmailComplained)
 	for addr, want := range map[string]herald.SuppressionReason{
-		"grace@example.org": herald.SuppressedHardBounce, "alan@example.org": herald.SuppressedRejected,
+		"grace@example.org": herald.SuppressedHardBounce, "alan@example.org": herald.SuppressedProvider,
 		"linus@example.org": herald.SuppressedComplaint,
 	} {
 		if got, err := s.m.Suppressions(t.Context(), addr); err != nil || len(got) != 1 || got[0].Reason != want {
@@ -282,5 +283,24 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	}
 	if evs, err := s.m.EmailEvents(t.Context(), "acme", complained); err != nil || len(evs) != 1 {
 		t.Errorf("the complaint sent twice: %+v, %v; want stored once", evs, err)
+	}
+	// Postmark's reactivation clears what herald held on its word alone, and only that.
+	for _, to := range []string{"alan@example.org", "grace@example.org"} {
+		post(fmt.Sprintf(`{"RecordType":"SubscriptionChange","Recipient":%q,"Origin":"Admin","SuppressSending":false,"SuppressionReason":null,"ChangedAt":"2030-01-02T00:00:00Z","MessageID":null,"Metadata":{}}`, to))
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got, err := s.m.Suppressions(t.Context(), "alan@example.org")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a reactivated address is still suppressed: %+v", got)
+		}
+	}
+	if got, err := s.m.Suppressions(t.Context(), "grace@example.org"); err != nil || len(got) != 1 || got[0].Reason != herald.SuppressedHardBounce {
+		t.Errorf("a hard bounce reactivated at Postmark: %+v, %v; want herald's kept", got, err)
 	}
 }

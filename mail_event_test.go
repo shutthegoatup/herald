@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -673,7 +674,7 @@ func TestAComplaintOfAnEmailNeverAcceptedDoesNothing(t *testing.T) {
 }
 
 // An address the provider stopped sending to is suppressed whatever herald makes of the
-// event: as rejected, unless the event suppresses it for a reason of its own.
+// event: as the provider did, unless the event suppresses it for a reason of its own.
 func TestTheProvidersSuppressionWins(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -682,10 +683,10 @@ func TestTheProvidersSuppressionWins(t *testing.T) {
 		want   SuppressionReason
 		state  EmailState
 	}{
-		"a full mailbox, called hard": {EventHardBounce, "5.2.2", SuppressedRejected, EmailBounced},
-		"a policy block":              {EventHardBounce, "5.7.1", SuppressedRejected, EmailBounced},
-		"one soft bounce":             {EventSoftBounce, "4.4.1", SuppressedRejected, EmailBounced},
-		"an event herald ignores":     {EventOther, "", SuppressedRejected, EmailAccepted},
+		"a full mailbox, called hard": {EventHardBounce, "5.2.2", SuppressedProvider, EmailBounced},
+		"a policy block":              {EventHardBounce, "5.7.1", SuppressedProvider, EmailBounced},
+		"one soft bounce":             {EventSoftBounce, "4.4.1", SuppressedProvider, EmailBounced},
+		"an event herald ignores":     {EventOther, "", SuppressedProvider, EmailAccepted},
 		"a hard bounce":               {EventHardBounce, "5.1.1", SuppressedHardBounce, EmailBounced},
 		"a complaint":                 {EventComplaint, "", SuppressedComplaint, EmailComplained},
 	} {
@@ -720,14 +721,95 @@ func TestTheProvidersSuppressionOutlastsADelivery(t *testing.T) {
 	ev := event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1")
 	ev.ProviderSuppressed = true
 	mt.apply(t, ev)
-	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedSoftBounces, SuppressedRejected}; !slices.Equal(got, want) {
+	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedSoftBounces, SuppressedProvider}; !slices.Equal(got, want) {
 		t.Fatalf("suppressed %q, want %q", got, want)
 	}
 	if got := mt.log.events[len(mt.log.events)-1].Suppressed; got != SuppressedSoftBounces {
 		t.Errorf("OnEvent told %q, want the event's own reason", got)
 	}
 	mt.apply(t, event(late, to, EventDelivered, ""))
-	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedRejected}; !slices.Equal(got, want) {
+	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedProvider}; !slices.Equal(got, want) {
 		t.Errorf("after a delivery: suppressed %q, want %q", got, want)
+	}
+}
+
+// A reactivation clears only the suppression herald holds on the provider's word: of the
+// address, whatever email it names, and herald's own suppressions stay.
+func TestAReactivationClearsOnlyTheProvidersSuppression(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const deactivated, bounced = "ada@example.org", "grace@example.org"
+	ev := event(mt.accepted(t, deactivated), deactivated, EventSoftBounce, "4.4.1")
+	ev.ProviderSuppressed = true
+	mt.apply(t, ev)
+	ev = event(mt.accepted(t, bounced), bounced, EventHardBounce, "5.1.1")
+	ev.ProviderSuppressed = true
+	mt.apply(t, ev)
+	for _, to := range []string{deactivated, bounced} {
+		mt.apply(t, event(EmailID{}, strings.ToUpper(to), EventReactivated, ""))
+	}
+	if got := mt.suppressed(t, deactivated); len(got) != 0 {
+		t.Errorf("a deactivation reactivated: suppressed %q", got)
+	}
+	if got, want := mt.suppressed(t, bounced), []SuppressionReason{SuppressedHardBounce}; !slices.Equal(got, want) {
+		t.Errorf("a hard bounce reactivated: suppressed %q, want %q", got, want)
+	}
+	told := mt.log.events[len(mt.log.events)-2:]
+	if told[0].Kind != EventReactivated || told[0].Unsuppressed != SuppressedProvider || told[0].Recipient != deactivated ||
+		told[0].Email != (EmailID{}) || told[1].Unsuppressed != "" {
+		t.Errorf("OnEvent told %+v; want the first reactivation to clear the provider's suppression, the second nothing", told)
+	}
+}
+
+// providerSuppressions is a provider's suppression list that records what it clears.
+type providerSuppressions struct {
+	mu      sync.Mutex
+	cleared []string
+	err     error
+}
+
+func (p *providerSuppressions) Unsuppress(_ context.Context, addr string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil {
+		return p.err
+	}
+	p.cleared = append(p.cleared, addr)
+	return nil
+}
+
+func TestUnsuppressClearsTheProvidersFirst(t *testing.T) {
+	t.Parallel()
+	provider := &providerSuppressions{err: errors.New("provider down")}
+	mt := newMailer(t, MailerConfig{ProviderSuppressions: provider})
+	const to = "ada@example.org"
+	if err := mt.Suppress(t.Context(), to, "asked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mt.Unsuppress(t.Context(), "Ada@Example.org"); err == nil || !strings.Contains(err.Error(), "provider down") {
+		t.Errorf("Unsuppress with the provider down = %v, want its error", err)
+	}
+	if got := mt.suppressed(t, to); !slices.Equal(got, []SuppressionReason{SuppressedManual}) {
+		t.Errorf("a failed provider clear left %q, want herald's kept", got)
+	}
+	provider.err = nil
+	if err := mt.Unsuppress(t.Context(), "Ada@Example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mt.suppressed(t, to); len(got) != 0 {
+		t.Errorf("Unsuppress left %q", got)
+	}
+	if err := mt.Unsuppress(t.Context(), "grace@example.org"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Unsuppress of one herald doesn't hold = %v, want ErrNotFound", err)
+	}
+	if want := []string{to, "grace@example.org"}; !slices.Equal(provider.cleared, want) {
+		t.Errorf("the provider cleared %q, want %q", provider.cleared, want)
+	}
+	mt.apply(t, event(mt.accepted(t, "linus@example.org"), "linus@example.org", EventComplaint, ""))
+	if err := mt.Unsuppress(t.Context(), "linus@example.org"); !errors.Is(err, ErrComplaint) || len(provider.cleared) != 2 {
+		t.Errorf("Unsuppress of a complaint = %v, provider cleared %q; want ErrComplaint, the provider untouched", err, provider.cleared)
+	}
+	if err := mt.ClearComplaint(t.Context(), "linus@example.org"); err != nil || len(provider.cleared) != 2 {
+		t.Errorf("ClearComplaint = %v, provider cleared %q; want herald's alone", err, provider.cleared)
 	}
 }
