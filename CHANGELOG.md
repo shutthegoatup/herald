@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.2.0 (2026-12-26)
+
+Breaking: `MaxFaults` is removed. Run `Client.Migrate`: migrations 006 and 007 add columns.
+
 - `herald`: an endpoint that throttles, answering 429, 502 or 504, or that answers with a
   `Retry-After`, is held: its other deliveries wait, uncounted, until then, and come back
   over as long again so a backlog doesn't return at once. A hold lasts as long as
