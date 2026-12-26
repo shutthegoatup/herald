@@ -41,7 +41,8 @@ type EmailEvent struct {
 	// as lasting, until the provider's EventReactivated.
 	ProviderSuppressed bool
 	// OccurredAt is when the provider says the event happened; zero if it didn't. herald
-	// orders nothing by it: providers' clocks and retries make it unreliable.
+	// orders an email's events as they come, not by it, but for the provider's own word on
+	// whether it sends to the address, which its clock orders.
 	OccurredAt time.Time
 	// Payload is the callback's body as the provider sent it, kept with the event.
 	Payload []byte
@@ -62,8 +63,10 @@ const (
 	// EventComplaint is the recipient marking the email as spam. It applies to an email
 	// the provider accepted whatever came of it after, the provider's rejection included.
 	EventComplaint EmailEventKind = "complaint"
-	// EventRejected is the provider refusing to deliver an email it accepted, as to an
-	// address it suppresses itself: herald suppresses it too.
+	// EventRejected is the provider refusing to deliver an email it accepted. It fails the
+	// email. It suppresses the address as SuppressedProvider if ProviderSuppressed says the
+	// provider refused it for its own suppression, and otherwise as rejected unless for the
+	// sender's reputation.
 	EventRejected EmailEventKind = "rejected"
 	// EventUnsubscribed is the recipient unsubscribing through the provider. herald keeps
 	// it and tells OnEvent: what unsubscribing means is the application's.
@@ -443,8 +446,13 @@ func (m *Mailer) newerProviderWord(ctx context.Context, q templated, ev dbsqlc.L
 	if ev.OccurredAt == nil {
 		return false, nil
 	}
-	return m.queries.NewerProviderWord(ctx, q, dbsqlc.NewerProviderWordParams{
-		Recipient: ev.Recipient, Provider: ev.Provider, OccurredAt: ev.OccurredAt, Reactivation: reactivation,
+	if reactivation {
+		return m.queries.NewerProviderSuppression(ctx, q, dbsqlc.NewerProviderSuppressionParams{
+			Recipient: ev.Recipient, Provider: ev.Provider, OccurredAt: ev.OccurredAt,
+		})
+	}
+	return m.queries.NewerReactivation(ctx, q, dbsqlc.NewerReactivationParams{
+		Recipient: ev.Recipient, Provider: ev.Provider, OccurredAt: ev.OccurredAt,
 	})
 }
 
