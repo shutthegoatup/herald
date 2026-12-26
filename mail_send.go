@@ -33,7 +33,7 @@ var errQueueGaveUpOnEmail = errors.New("herald: the queue gave up on the email")
 // Send stores the email for its one recipient, msg.To, and queues it to be sent, in the
 // Mailer's transaction when it is bound to one by With. Its Message-ID is the EmailID,
 // whatever msg.ID says. An error wrapping email.ErrMessage is a message that can't be sent
-// as it is, and ErrInvalidTenant an empty tenant.
+// as it is, and ErrInvalidTenant a tenant that isn't one.
 func (m *Mailer) Send(ctx context.Context, tenant Tenant, msg email.Message, opts SendOptions) (EmailID, error) {
 	if !tenant.valid() {
 		return EmailID{}, ErrInvalidTenant

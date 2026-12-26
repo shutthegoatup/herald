@@ -2,8 +2,8 @@
 //
 // herald keeps the retry schedule; drover only catches runs that never reported back, as
 // when a worker dies mid-attempt. A run drover gives up on goes to its queue's dead-letter
-// queue, whose handler abandons it: a delivery or an email event fails as abandoned, and an
-// email that may have been sent becomes unknown.
+// queue, whose handler abandons it: a delivery, an email or an email event fails as
+// abandoned, or an email that may have been sent becomes unknown.
 package heralddrover
 
 import (

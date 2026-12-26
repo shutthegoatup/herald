@@ -69,8 +69,8 @@ type Swept struct {
 	Failed int
 }
 
-// Sweep asks the provider about up to limit emails whose lookup is due (0 is 50, at most
-// 500: ErrInvalidLimit past it), and records what it says as its callbacks would have, so
+// Sweep asks the provider about up to limit emails whose lookup is due (0 is 50;
+// ErrInvalidLimit if negative or over 500), and records what it says as its callbacks would have, so
 // an email whose callback was lost still settles: an unknown one it has as accepted, and
 // each one by its events. An email the provider has no
 // outcome for is asked about again on the MailerConfig.LookupAfter schedule, and then left;
