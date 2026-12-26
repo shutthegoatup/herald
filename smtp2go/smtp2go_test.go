@@ -13,6 +13,7 @@ import (
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
+	"github.com/shutthegoatup/herald/internal/callback"
 )
 
 const secret = "s3cret"
@@ -115,26 +116,6 @@ func TestEventTypesMapToHeraldsKinds(t *testing.T) {
 	}
 }
 
-func TestAStatusIsReadOnlyAfterAReplyCodeOfItsClass(t *testing.T) {
-	t.Parallel()
-	for text, want := range map[string]email.Status{
-		"550 5.1.1 user unknown":              {Class: 5, Subject: 1, Detail: 1},
-		"550 4.1.1 then 550 5.1.2 bad domain": {Class: 5, Subject: 1, Detail: 2},
-		`550 "5.7.1 blocked"`:                 {Class: 5, Subject: 7, Detail: 1},
-		"host said: 552-5.2.2 mailbox full":   {Class: 5, Subject: 2, Detail: 2},
-		"421 4.7.0 try later":                 {Class: 4, Subject: 7, Detail: 0},
-		"550 4.1.1 mismatched classes":        {},
-		"user 5.1.1@example.org unknown":      {},
-		"rejected by v2.1.1 filter":           {},
-		"5.1.1 with no code":                  {},
-		"":                                    {},
-	} {
-		if got := replyStatus(text); got != want {
-			t.Errorf("%q: %v, want %v", text, got, want)
-		}
-	}
-}
-
 func TestOnlyHeraldsMessageIDsNameAnEmail(t *testing.T) {
 	t.Parallel()
 	want, _ := herald.ParseEmailID(id)
@@ -193,7 +174,7 @@ func TestAWebhookIsAnsweredByWhatCameOfStoringIt(t *testing.T) {
 		"not JSON":       {`{"event":`, nil, http.StatusBadRequest},
 		"no event":       {`{"rcpt":"a@example.org"}`, nil, http.StatusBadRequest},
 		"no recipient":   {`{"event":"delivered"}`, nil, http.StatusBadRequest},
-		"too large":      {`{"event":"delivered","rcpt":"a@example.org","message":"` + strings.Repeat("x", maxBody) + `"}`, nil, http.StatusRequestEntityTooLarge},
+		"too large":      {`{"event":"delivered","rcpt":"a@example.org","message":"` + strings.Repeat("x", callback.MaxBody) + `"}`, nil, http.StatusRequestEntityTooLarge},
 	} {
 		if w := post(t, newHandler(t, &recorder{err: tc.err}), "Bearer "+secret, "application/json", tc.body); w.Code != tc.want {
 			t.Errorf("%s: %d, want %d", name, w.Code, tc.want)

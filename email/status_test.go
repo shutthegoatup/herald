@@ -55,3 +55,24 @@ func TestStatusCause(t *testing.T) {
 		}
 	}
 }
+
+func TestAReplyStatusIsReadOnlyAfterAReplyCodeOfItsClass(t *testing.T) {
+	t.Parallel()
+	for text, want := range map[string]Status{
+		"550 5.1.1 user unknown":              {Class: 5, Subject: 1, Detail: 1},
+		"550 4.1.1 then 550 5.1.2 bad domain": {Class: 5, Subject: 1, Detail: 2},
+		`550 "5.7.1 blocked"`:                 {Class: 5, Subject: 7, Detail: 1},
+		"host said: 552-5.2.2 mailbox full":   {Class: 5, Subject: 2, Detail: 2},
+		"421 4.7.0 try later":                 {Class: 4, Subject: 7, Detail: 0},
+		"550 4.1.1 mismatched classes":        {},
+		"user 5.1.1@example.org unknown":      {},
+		"rejected by v2.1.1 filter":           {},
+		"5.1.1 with no code":                  {},
+		"":                                    {},
+	} {
+		got, ok := ReplyStatus(text)
+		if got != want || ok != (want != Status{}) {
+			t.Errorf("%q: %v, %t; want %v", text, got, ok, want)
+		}
+	}
+}

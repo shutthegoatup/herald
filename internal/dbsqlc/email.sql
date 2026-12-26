@@ -178,16 +178,16 @@ WHERE d.id IN (
 -- Stores the event, unless the provider sent it before. Returns whether it is new.
 WITH i AS (
     INSERT INTO /* TEMPLATE: schema */email_event
-        (id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload, run_id, received_at)
+        (id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload, run_id, received_at, provider_suppressed)
     VALUES (@id, @provider, @key, @kind, sqlc.narg('email_id'), @recipient, sqlc.narg('status'), @detail,
-        sqlc.narg('occurred_at'), @payload, @run_id, coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()))
+        sqlc.narg('occurred_at'), @payload, @run_id, coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()), @provider_suppressed)
     ON CONFLICT (provider, key) DO NOTHING
     RETURNING 1
 )
 SELECT EXISTS (SELECT 1 FROM i)::boolean AS stored;
 
 -- name: LockEmailEvent :one
-SELECT id, provider, kind, email_id, recipient, status, detail, received_at,
+SELECT id, provider, kind, email_id, recipient, status, detail, received_at, provider_suppressed,
     coalesce(sqlc.narg('now')::timestamptz, statement_timestamp())::timestamptz AS now
 FROM /* TEMPLATE: schema */email_event
 WHERE run_id = @run_id AND applied_at IS NULL
@@ -263,7 +263,7 @@ SELECT pg_advisory_xact_lock(hashtextextended('herald.email_address:' || @addres
 -- name: ListEmailEvents :many
 -- The tenant's email's events, in the order they came.
 SELECT v.id, v.provider, v.kind, v.recipient, v.status, v.detail, v.occurred_at, v.payload,
-    v.received_at, v.applied_at, v.result
+    v.received_at, v.applied_at, v.result, v.provider_suppressed
 FROM /* TEMPLATE: schema */email_event AS v
 JOIN /* TEMPLATE: schema */email AS e ON e.id = v.email_id
 WHERE e.tenant = @tenant AND e.id = @id

@@ -42,7 +42,10 @@ Status: v0.x. The API may change in a minor release until v1.
   clearing it leaves a bounce in place.
   `herald/smtp2go` reads smtp2go's webhooks into those events. It follows smtp2go's
   documentation, which gives no example webhook, and is not yet proven against smtp2go's
-  own; each event is kept as it came. Postmark is next.
+  own; each event is kept as it came. `herald/postmark` reads Postmark's, matched to each
+  email by metadata its `Sender` sets, as Postmark replaces the Message-ID; an address
+  Postmark stops sending to is suppressed in herald too. It is built from Postmark's
+  documented examples, not yet its live webhooks.
 
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.

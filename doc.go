@@ -35,7 +35,8 @@
 // it; a send not yet begun waits for the next worker.
 //
 // What the relay says after accepting an email comes as an [EmailEvent], read from its
-// callback by a provider's package such as [github.com/shutthegoatup/herald/smtp2go].
+// callback by a provider's package, [github.com/shutthegoatup/herald/smtp2go] or
+// [github.com/shutthegoatup/herald/postmark].
 // [Mailer.RecordEvent] stores each once, and the workers of MailerConfig.Events apply it,
 // through [Mailer.Events]: the email moves only towards its worst outcome, the address is
 // suppressed as the event says, and MailerHooks.OnEvent is told. An address is suppressed

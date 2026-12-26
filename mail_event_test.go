@@ -671,3 +671,38 @@ func TestAComplaintOfAnEmailNeverAcceptedDoesNothing(t *testing.T) {
 		t.Errorf("result %q, told %d; want unsent, untold", got, len(mt.log.events))
 	}
 }
+
+// An address the provider stopped sending to is suppressed whatever herald makes of the
+// event: as rejected, unless the event suppresses it for a reason of its own.
+func TestTheProvidersSuppressionWins(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		kind   EmailEventKind
+		status string
+		want   SuppressionReason
+		state  EmailState
+	}{
+		"a full mailbox, called hard": {EventHardBounce, "5.2.2", SuppressedRejected, EmailBounced},
+		"a policy block":              {EventHardBounce, "5.7.1", SuppressedRejected, EmailBounced},
+		"one soft bounce":             {EventSoftBounce, "4.4.1", SuppressedRejected, EmailBounced},
+		"an event herald ignores":     {EventOther, "", SuppressedRejected, EmailAccepted},
+		"a hard bounce":               {EventHardBounce, "5.1.1", SuppressedHardBounce, EmailBounced},
+		"a complaint":                 {EventComplaint, "", SuppressedComplaint, EmailComplained},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		id := mt.accepted(t, "ada@example.org")
+		ev := event(id, "ada@example.org", tc.kind, tc.status)
+		ev.ProviderSuppressed = true
+		mt.apply(t, ev)
+		if got := mt.suppressed(t, "ada@example.org"); !slices.Equal(got, []SuppressionReason{tc.want}) {
+			t.Errorf("%s: suppressed %q, want %q", name, got, tc.want)
+		}
+		if e := mt.get(t, id); e.State != tc.state {
+			t.Errorf("%s: email %s, want %s", name, e.State, tc.state)
+		}
+		evs, err := mt.EmailEvents(t.Context(), "acme", id)
+		if err != nil || len(evs) != 1 || !evs[0].ProviderSuppressed || evs[0].Result != ResultApplied {
+			t.Errorf("%s: events %+v, %v; want the one, applied, provider suppressed", name, evs, err)
+		}
+	}
+}

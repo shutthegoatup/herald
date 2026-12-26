@@ -34,6 +34,10 @@ type EmailEvent struct {
 	Status email.Status
 	// Detail is what the provider said, such as a bounce's reply.
 	Detail string
+	// ProviderSuppressed says the provider stopped sending to the recipient on this event.
+	// Its word is final, as a relay that won't send to the address won't: herald suppresses
+	// the address too, as rejected, if the event doesn't suppress it for another reason.
+	ProviderSuppressed bool
 	// OccurredAt is when the provider says the event happened; zero if it didn't. herald
 	// orders nothing by it: providers' clocks and retries make it unreliable.
 	OccurredAt time.Time
@@ -133,6 +137,7 @@ func (m *Mailer) RecordEvent(ctx context.Context, ev EmailEvent) (bool, error) {
 	params := dbsqlc.InsertEmailEventParams{
 		ID: uuid.NewV7(), Provider: ev.Provider, Key: ev.Key, Kind: dbsqlc.EmailEventKind(ev.Kind),
 		Recipient: recipient, Detail: ev.Detail, Payload: ev.Payload, RunID: uuid.NewV7(), Now: m.clock(),
+		ProviderSuppressed: ev.ProviderSuppressed,
 	}
 	if params.Payload == nil {
 		params.Payload = []byte{}
@@ -302,7 +307,7 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 			return left(dbsqlc.EmailEventResultUnsent)
 		}
 	}
-	if ev.Kind == dbsqlc.EmailEventKindOther {
+	if ev.Kind == dbsqlc.EmailEventKindOther && !ev.ProviderSuppressed {
 		return left(dbsqlc.EmailEventResultIgnored)
 	}
 	// Events of the address's other emails count its soft bounces and suppress it: one at a
@@ -371,6 +376,9 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 			return applying{}, err
 		}
 	}
+	if reason == "" && ev.ProviderSuppressed {
+		reason = dbsqlc.EmailSuppressionReasonRejected
+	}
 	var suppressed SuppressionReason
 	if reason != "" {
 		n, err := m.queries.SuppressEmailAddress(ctx, q, dbsqlc.SuppressEmailAddressParams{
@@ -423,6 +431,8 @@ type StoredEmailEvent struct {
 	Recipient string
 	Status    email.Status
 	Detail    string
+	// ProviderSuppressed says the provider stopped sending to the recipient on it.
+	ProviderSuppressed bool
 	// OccurredAt is when the provider says it happened; zero if it didn't say.
 	OccurredAt time.Time
 	ReceivedAt time.Time
@@ -451,7 +461,7 @@ func (m *Mailer) EmailEvents(ctx context.Context, tenant Tenant, id EmailID) ([]
 	for i, r := range rows {
 		e := StoredEmailEvent{
 			ID: EmailEventID(r.ID), Provider: r.Provider, Kind: EmailEventKind(r.Kind), Recipient: r.Recipient,
-			Detail: r.Detail, ReceivedAt: r.ReceivedAt, Payload: r.Payload,
+			Detail: r.Detail, ProviderSuppressed: r.ProviderSuppressed, ReceivedAt: r.ReceivedAt, Payload: r.Payload,
 		}
 		if r.Status != nil {
 			e.Status, _ = email.ParseStatus(*r.Status)

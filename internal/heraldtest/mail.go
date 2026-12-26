@@ -14,6 +14,7 @@ import (
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
+	"github.com/shutthegoatup/herald/postmark"
 	"github.com/shutthegoatup/herald/smtp2go"
 )
 
@@ -42,6 +43,7 @@ func RunMail(t *testing.T, h MailHarness) {
 		"EmailsAreSentOnceEach":         emailsAreSentOnceEach,
 		"AShutdownMidSendRecordsItOnce": aShutdownMidSendRecordsItOnce,
 		"ProviderEventsSettleEmails":    providerEventsSettleEmails,
+		"PostmarkEventsSettleEmails":    postmarkEventsSettleEmails,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -57,14 +59,16 @@ type countingSender struct {
 	once    sync.Once
 	mu      sync.Mutex
 	sends   map[string]int
+	headers map[string]map[string]string
 }
 
 func (s *countingSender) Send(ctx context.Context, m email.Message) email.Result {
 	s.mu.Lock()
 	if s.sends == nil {
-		s.sends = map[string]int{}
+		s.sends, s.headers = map[string]int{}, map[string]map[string]string{}
 	}
 	s.sends[m.ID]++
+	s.headers[m.ID] = m.Header
 	s.mu.Unlock()
 	if s.started != nil {
 		s.once.Do(func() { close(s.started) })
@@ -75,6 +79,13 @@ func (s *countingSender) Send(ctx context.Context, m email.Message) email.Result
 	case <-ctx.Done():
 		return email.Result{Outcome: email.Unknown, Step: email.StepMessage, Err: ctx.Err()}
 	}
+}
+
+// header is the header the email was last sent with.
+func (s *countingSender) header(id herald.EmailID, name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.headers[id.String()][name]
 }
 
 func (s *countingSender) count(id herald.EmailID) int {
@@ -92,9 +103,15 @@ type mailSuite struct {
 
 func newMailSuite(t *testing.T, h MailHarness, sender *countingSender) *mailSuite {
 	t.Helper()
+	return newMailSuiteVia(t, h, sender, sender)
+}
+
+// newMailSuiteVia sends through via, which sends on through sender.
+func newMailSuiteVia(t *testing.T, h MailHarness, sender *countingSender, via herald.MailSender) *mailSuite {
+	t.Helper()
 	p := Pool(t)
 	q := h.MailQueue(t, p)
-	m, err := herald.NewMailer(p, herald.MailerConfig{Schema: Schema(t, "herald_mail"), Queue: q, Events: q.Events(), Sender: sender, Logger: Quiet})
+	m, err := herald.NewMailer(p, herald.MailerConfig{Schema: Schema(t, "herald_mail"), Queue: q, Events: q.Events(), Sender: via, Logger: Quiet})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,5 +221,66 @@ func providerEventsSettleEmails(t *testing.T, h MailHarness) {
 	}
 	if got, err := s.m.Suppressions(t.Context(), "ada@example.org"); err != nil || len(got) != 0 {
 		t.Errorf("a delivered address: %+v, %v; want not suppressed", got, err)
+	}
+}
+
+// Postmark's webhooks name an email only by the metadata postmark.Sender gave it on its way
+// to the relay: a delivery settles its email, a hard bounce and a complaint suppress theirs,
+// and a soft bounce Postmark deactivated the address for suppresses it as Postmark did.
+func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
+	sender := &countingSender{delay: time.Millisecond}
+	s := newMailSuiteVia(t, h, sender, postmark.Sender(sender))
+	s.queue.Work(t, s.m, 2)
+	handler, err := postmark.Handler(s.m, postmark.Config{Secret: "s3cret", Logger: Quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.SetBasicAuth("herald", "s3cret")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("webhook answered %d: %s", w.Code, w.Body)
+		}
+	}
+	tag := func(id herald.EmailID) string { return sender.header(id, "X-PM-Metadata-"+postmark.MetadataKey) }
+	bounce := func(n int, typ string, id herald.EmailID, to string, inactive bool) string {
+		return fmt.Sprintf(`{"RecordType":"Bounce","ID":%d,"Type":%q,"Email":%q,"Inactive":%t,"Details":"550 5.1.1 unknown","Metadata":{%q:%q}}`,
+			n, typ, to, inactive, postmark.MetadataKey, tag(id))
+	}
+	delivered, bounced, deactivated, complained := s.send("ada@example.org"), s.send("grace@example.org"), s.send("alan@example.org"), s.send("linus@example.org")
+	for _, id := range []herald.EmailID{delivered, bounced, deactivated, complained} {
+		s.waitFor(id, herald.EmailAccepted)
+		if tag(id) != id.String() {
+			t.Fatalf("email %s reached the relay tagged %q", id, tag(id))
+		}
+	}
+	post(fmt.Sprintf(`{"RecordType":"Delivery","Recipient":"ada@example.org","DeliveredAt":"2030-01-01T12:00:00.1234567Z","Metadata":{%q:%q}}`,
+		postmark.MetadataKey, tag(delivered)))
+	post(bounce(1, "HardBounce", bounced, "grace@example.org", true))
+	post(bounce(2, "SoftBounce", deactivated, "alan@example.org", true))
+	complaint := fmt.Sprintf(`{"RecordType":"SpamComplaint","ID":3,"Type":"SpamComplaint","Email":"linus@example.org","Inactive":true,"Metadata":{%q:%q}}`,
+		postmark.MetadataKey, tag(complained))
+	post(complaint)
+	post(complaint)
+	s.waitFor(delivered, herald.EmailDelivered)
+	s.waitFor(bounced, herald.EmailBounced)
+	s.waitFor(deactivated, herald.EmailBounced)
+	s.waitFor(complained, herald.EmailComplained)
+	for addr, want := range map[string]herald.SuppressionReason{
+		"grace@example.org": herald.SuppressedHardBounce, "alan@example.org": herald.SuppressedRejected,
+		"linus@example.org": herald.SuppressedComplaint,
+	} {
+		if got, err := s.m.Suppressions(t.Context(), addr); err != nil || len(got) != 1 || got[0].Reason != want {
+			t.Errorf("%s: %+v, %v; want suppressed for %s", addr, got, err, want)
+		}
+	}
+	if got, err := s.m.Suppressions(t.Context(), "ada@example.org"); err != nil || len(got) != 0 {
+		t.Errorf("a delivered address: %+v, %v; want not suppressed", got, err)
+	}
+	if evs, err := s.m.EmailEvents(t.Context(), "acme", complained); err != nil || len(evs) != 1 {
+		t.Errorf("the complaint sent twice: %+v, %v; want stored once", evs, err)
 	}
 }
