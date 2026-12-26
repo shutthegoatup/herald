@@ -144,8 +144,8 @@ func (c *Client) RecoverFailed(ctx context.Context, tenant Tenant, endpoint Endp
 // be enabled.
 //
 // It sees only committed messages. A publish in flight as the endpoint was enabled, which
-// read it as disabled, commits a message it misses: run it again a little later from the
-// same time to find those. Enabling doesn't wait for them, so that it can't be held up
+// read it as disabled, commits a message it misses: run it again a little later with the
+// same Since to find those. Enabling doesn't wait for them, so that it can't be held up
 // by a busy tenant's publishes.
 func (c *Client) ReplayMissing(ctx context.Context, tenant Tenant, endpoint EndpointID, q RecoverQuery) (Recovered, error) {
 	if !tenant.valid() {
@@ -228,7 +228,12 @@ func (c *Client) requeueSpread(ctx context.Context, tx pgx.Tx, ids []uuid.UUID, 
 	}
 	queued := make([]Run, len(due))
 	for i, d := range due {
-		queued[i] = Run{ID: RunID(d.RunID), At: d.NextAttemptAt}
+		queued[i] = Run{ID: RunID(d.RunID)}
+		// Zero for one due now: a queue such as River holds any run given a time for its
+		// scheduler, even one already past.
+		if after > 0 || spread > 0 {
+			queued[i].At = d.NextAttemptAt
+		}
 	}
 	return c.queue.Enqueue(ctx, tx, queued)
 }

@@ -27,8 +27,8 @@ type Queue interface {
 // Run is a run for a queue to start.
 type Run struct {
 	ID RunID
-	// At is when the run is due, by herald's clock; zero is now. A queue that starts it
-	// sooner costs an attempt that waits, counting nothing.
+	// At is when the run is due, by herald's clock, which the queue must share; zero is
+	// now. A queue that starts it sooner costs an attempt that waits, counting nothing.
 	At time.Time
 }
 

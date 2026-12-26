@@ -56,6 +56,10 @@ func TestResendStartsANewRun(t *testing.T) {
 	if again.Status != "queued" || again.Failure != nil || again.RunID == first.RunID || again.Attempts != 2 {
 		t.Fatalf("after Resend: %+v", again)
 	}
+	runs := c.queue.(*fakeQueue).queuedRuns()
+	if last := runs[len(runs)-1]; !last.At.IsZero() {
+		t.Errorf("the new run is queued due at %v, want now: a queue holds a run given a time", last.At)
+	}
 	queued := c.queue.(*fakeQueue).queued()
 	if got := queued[len(queued)-1]; got != RunID(again.RunID) {
 		t.Errorf("queued %v, want the new run %v", got, again.RunID)
