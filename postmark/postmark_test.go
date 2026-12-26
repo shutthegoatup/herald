@@ -144,7 +144,7 @@ func TestBounceTypesMapToHeraldsKinds(t *testing.T) {
 		"VirusNotification":       {herald.EventOther, email.Status{}},
 		"ChallengeVerification":   {herald.EventOther, email.Status{}},
 		"Unconfirmed":             {herald.EventOther, email.Status{}},
-		"SMTPApiError":            {herald.EventOther, email.Status{}},
+		"SMTPApiError":            {herald.EventRejected, email.Status{}},
 		"InboundError":            {herald.EventOther, email.Status{}},
 		"TemplateRenderingFailed": {herald.EventOther, email.Status{}},
 		"a type yet to come":      {herald.EventOther, email.Status{}},

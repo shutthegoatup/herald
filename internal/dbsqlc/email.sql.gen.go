@@ -755,32 +755,46 @@ func (q *Queries) MarkEmailSending(ctx context.Context, db DBTX, arg MarkEmailSe
 	return err
 }
 
-const newerProviderWord = `-- name: NewerProviderWord :one
+const newerProviderSuppression = `-- name: NewerProviderSuppression :one
 SELECT EXISTS (
     SELECT 1 FROM /* TEMPLATE: schema */email_event AS v
     WHERE v.recipient = $1 AND v.provider = $2 AND v.result = 'applied'
-        AND v.occurred_at > $3
-        AND CASE WHEN $4::boolean THEN v.provider_suppressed ELSE v.kind = 'reactivated' END
+        AND v.provider_suppressed AND v.occurred_at > $3
 )::boolean AS newer
 `
 
-type NewerProviderWordParams struct {
-	Recipient    string
-	Provider     string
-	OccurredAt   *time.Time
-	Reactivation bool
+type NewerProviderSuppressionParams struct {
+	Recipient  string
+	Provider   string
+	OccurredAt *time.Time
 }
 
-// Whether the provider said otherwise of the address since: a reactivation since it stopped
-// sending to it, or its stopping since a reactivation. Its webhooks come out of order, and
-// its own clock orders them.
-func (q *Queries) NewerProviderWord(ctx context.Context, db DBTX, arg NewerProviderWordParams) (bool, error) {
-	row := db.QueryRow(ctx, newerProviderWord,
-		arg.Recipient,
-		arg.Provider,
-		arg.OccurredAt,
-		arg.Reactivation,
-	)
+// Whether the provider stopped sending to the address since it reactivated it.
+func (q *Queries) NewerProviderSuppression(ctx context.Context, db DBTX, arg NewerProviderSuppressionParams) (bool, error) {
+	row := db.QueryRow(ctx, newerProviderSuppression, arg.Recipient, arg.Provider, arg.OccurredAt)
+	var newer bool
+	err := row.Scan(&newer)
+	return newer, err
+}
+
+const newerReactivation = `-- name: NewerReactivation :one
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */email_event AS v
+    WHERE v.recipient = $1 AND v.provider = $2 AND v.result = 'applied'
+        AND v.kind = 'reactivated' AND v.occurred_at > $3
+)::boolean AS newer
+`
+
+type NewerReactivationParams struct {
+	Recipient  string
+	Provider   string
+	OccurredAt *time.Time
+}
+
+// Whether the provider reactivated the address since it stopped sending to it. Its
+// webhooks come out of order, and its own clock orders them.
+func (q *Queries) NewerReactivation(ctx context.Context, db DBTX, arg NewerReactivationParams) (bool, error) {
+	row := db.QueryRow(ctx, newerReactivation, arg.Recipient, arg.Provider, arg.OccurredAt)
 	var newer bool
 	err := row.Scan(&newer)
 	return newer, err

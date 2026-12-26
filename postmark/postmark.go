@@ -6,6 +6,10 @@
 // identifier and the message's metadata. Send through [Sender], which sets the metadata,
 // or no event names its email.
 //
+// Postmark takes an SMTP message before checking it, and refuses one to an address it
+// suppresses afterwards, as an SMTP API error bounce: turn the server's SMTP API error
+// webhooks on (EnableSmtpApiErrorHooks), or such an email stays accepted.
+//
 // Set the webhook up in Postmark for bounces, spam complaints, deliveries and subscription
 // changes, with Config.Secret as the password of basic credentials in its URL, as in
 // https://herald:secret@example.com/callbacks/postmark. Leave "include content" off: the
@@ -159,7 +163,10 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 		ev.Recipient, at = w.Email, w.BouncedAt
 		ev.Kind = bounceKind(w.Type)
 		// What unsubscribing means is the application's, whatever Postmark does of it.
-		ev.ProviderSuppressed = (w.Inactive || w.Type == "ManuallyDeactivated") && ev.Kind != herald.EventUnsubscribed
+		// Postmark refuses an SMTP message after taking it, as SMTPApiError, for an address it
+		// suppresses: its word alone, which its reactivation takes back.
+		refused := w.Type == "ManuallyDeactivated" || w.Type == "SMTPApiError"
+		ev.ProviderSuppressed = (w.Inactive || refused) && ev.Kind != herald.EventUnsubscribed
 		if w.RecordType == "SpamComplaint" {
 			ev.Kind = herald.EventComplaint
 		}
@@ -200,7 +207,7 @@ func bounceKind(typ string) herald.EmailEventKind {
 		return herald.EventSoftBounce
 	case "SpamComplaint":
 		return herald.EventComplaint
-	case "ManuallyDeactivated":
+	case "ManuallyDeactivated", "SMTPApiError":
 		return herald.EventRejected
 	case "Unsubscribe":
 		return herald.EventUnsubscribed

@@ -262,6 +262,9 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 		postmark.MetadataKey, tag(delivered)))
 	post(bounce(1, "HardBounce", bounced, "grace@example.org", true))
 	post(bounce(2, "SoftBounce", deactivated, "alan@example.org", true))
+	refused := s.send("edsger@example.org")
+	s.waitFor(refused, herald.EmailAccepted)
+	post(bounce(4, "SMTPApiError", refused, "edsger@example.org", false))
 	complaint := fmt.Sprintf(`{"RecordType":"SpamComplaint","ID":3,"Type":"SpamComplaint","Email":"linus@example.org","Inactive":true,"Metadata":{%q:%q}}`,
 		postmark.MetadataKey, tag(complained))
 	post(complaint)
@@ -270,9 +273,12 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	s.waitFor(bounced, herald.EmailBounced)
 	s.waitFor(deactivated, herald.EmailBounced)
 	s.waitFor(complained, herald.EmailComplained)
+	if e := s.waitFor(refused, herald.EmailFailed); e.Failure != herald.EmailRejected {
+		t.Errorf("an email Postmark refused after taking it: %+v, want rejected", e)
+	}
 	for addr, want := range map[string]herald.SuppressionReason{
 		"grace@example.org": herald.SuppressedHardBounce, "alan@example.org": herald.SuppressedProvider,
-		"linus@example.org": herald.SuppressedComplaint,
+		"linus@example.org": herald.SuppressedComplaint, "edsger@example.org": herald.SuppressedProvider,
 	} {
 		if got, err := s.m.Suppressions(t.Context(), addr); err != nil || len(got) != 1 || got[0].Reason != want {
 			t.Errorf("%s: %+v, %v; want suppressed for %s", addr, got, err, want)

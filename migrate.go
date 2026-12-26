@@ -59,8 +59,8 @@ type Migration struct {
 }
 
 // Migrations returns the steps Migrate applies to an empty database, for a host that runs
-// its DDL through its own tooling. Run each in a transaction, in order; Migrate then finds
-// the work done.
+// its DDL through its own tooling. Run each in a transaction of its own, in order, as one
+// may use an enum value an earlier one added; Migrate then finds the work done.
 func (c *Client) Migrations() ([]Migration, error) { return schemaMigrations(c.schema, c.sql) }
 
 func schemaMigrations(schemaName string, sql *schemaSQL) ([]Migration, error) {

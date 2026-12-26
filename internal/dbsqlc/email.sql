@@ -272,13 +272,19 @@ ORDER BY v.received_at, v.id;
 -- name: ClearProviderSuppression :execrows
 DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = @address AND reason = 'provider';
 
--- name: NewerProviderWord :one
--- Whether the provider said otherwise of the address since: a reactivation since it stopped
--- sending to it, or its stopping since a reactivation. Its webhooks come out of order, and
--- its own clock orders them.
+-- name: NewerReactivation :one
+-- Whether the provider reactivated the address since it stopped sending to it. Its
+-- webhooks come out of order, and its own clock orders them.
 SELECT EXISTS (
     SELECT 1 FROM /* TEMPLATE: schema */email_event AS v
     WHERE v.recipient = @recipient AND v.provider = @provider AND v.result = 'applied'
-        AND v.occurred_at > @occurred_at
-        AND CASE WHEN @reactivation::boolean THEN v.provider_suppressed ELSE v.kind = 'reactivated' END
+        AND v.kind = 'reactivated' AND v.occurred_at > @occurred_at
+)::boolean AS newer;
+
+-- name: NewerProviderSuppression :one
+-- Whether the provider stopped sending to the address since it reactivated it.
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */email_event AS v
+    WHERE v.recipient = @recipient AND v.provider = @provider AND v.result = 'applied'
+        AND v.provider_suppressed AND v.occurred_at > @occurred_at
 )::boolean AS newer;
