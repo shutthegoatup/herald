@@ -97,7 +97,8 @@ func TestPostmarksExampleWebhooksAreRead(t *testing.T) {
 			Kind: herald.EventComplaint, Key: "SpamComplaint:692560174", Detail: "Test spam complaint details", ProviderSuppressed: true,
 		},
 		"delivery": {
-			Kind: herald.EventDelivered, Status: email.Status{Class: 2}, Detail: "250 2.0.0 OK  1762360434 x12-20020a05 - gsmtp",
+			Kind: herald.EventDelivered, Key: "Delivery:883953f4-6105-42a2-a16a-77a8eac79483:margareth@nasa.com",
+			Status: email.Status{Class: 2}, Detail: "250 2.0.0 OK  1762360434 x12-20020a05 - gsmtp",
 		},
 		"subscription_change": {Kind: herald.EventUnsubscribed},
 	} {

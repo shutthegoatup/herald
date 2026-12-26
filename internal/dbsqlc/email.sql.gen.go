@@ -65,6 +65,27 @@ func (q *Queries) AbandonEmailEvent(ctx context.Context, db DBTX, arg AbandonEma
 	return err
 }
 
+const acceptUnknownEmail = `-- name: AcceptUnknownEmail :execrows
+UPDATE /* TEMPLATE: schema */email SET
+    state = 'accepted', sending_at = NULL, answer = NULL,
+    accepted_at = coalesce(accepted_at, $1), updated_at = $1
+WHERE id = $2 AND state = 'unknown'
+`
+
+type AcceptUnknownEmailParams struct {
+	Now time.Time
+	ID  uuid.UUID
+}
+
+// Settles an unknown email the provider has as accepted.
+func (q *Queries) AcceptUnknownEmail(ctx context.Context, db DBTX, arg AcceptUnknownEmailParams) (int64, error) {
+	result, err := db.Exec(ctx, acceptUnknownEmail, arg.Now, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const applyEmailEvent = `-- name: ApplyEmailEvent :exec
 UPDATE /* TEMPLATE: schema */email_event
 SET kind = $1, counts = $2, applied_at = $3::timestamptz, result = $4::/* TEMPLATE: schema */email_event_result
@@ -90,6 +111,69 @@ func (q *Queries) ApplyEmailEvent(ctx context.Context, db DBTX, arg ApplyEmailEv
 		arg.ID,
 	)
 	return err
+}
+
+const claimEmailLookups = `-- name: ClaimEmailLookups :many
+WITH clock AS (
+    SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
+), due AS (
+    SELECT m.id FROM /* TEMPLATE: schema */email AS m, clock AS c
+    WHERE m.lookup_at <= c.now
+    ORDER BY m.lookup_at
+    LIMIT $3
+    FOR UPDATE OF m SKIP LOCKED
+)
+UPDATE /* TEMPLATE: schema */email AS e SET
+    lookups = e.lookups + 1,
+    lookup_at = c.now + $1::interval
+FROM due, clock AS c
+WHERE e.id = due.id
+RETURNING e.id, e.recipient, e.state, e.lookups,
+    coalesce(e.accepted_at, e.sending_at, e.updated_at)::timestamptz AS sent_at, c.now::timestamptz AS now
+`
+
+type ClaimEmailLookupsParams struct {
+	Lease     time.Duration
+	Now       *time.Time
+	MaxEmails int32
+}
+
+type ClaimEmailLookupsRow struct {
+	ID        uuid.UUID
+	Recipient string
+	State     EmailState
+	Lookups   int32
+	SentAt    time.Time
+	Now       time.Time
+}
+
+// Claims the emails whose lookup is due, counting the lookup, and moves each one's next to
+// lease_until, so another Sweep passes it by while this one asks.
+func (q *Queries) ClaimEmailLookups(ctx context.Context, db DBTX, arg ClaimEmailLookupsParams) ([]ClaimEmailLookupsRow, error) {
+	rows, err := db.Query(ctx, claimEmailLookups, arg.Lease, arg.Now, arg.MaxEmails)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ClaimEmailLookupsRow
+	for rows.Next() {
+		var i ClaimEmailLookupsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Recipient,
+			&i.State,
+			&i.Lookups,
+			&i.SentAt,
+			&i.Now,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const clearEmailComplaint = `-- name: ClearEmailComplaint :execrows
@@ -916,6 +1000,38 @@ func (q *Queries) RelayAccepted(ctx context.Context, db DBTX) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
+const retryEmailLookup = `-- name: RetryEmailLookup :exec
+UPDATE /* TEMPLATE: schema */email SET lookups = lookups - 1, lookup_at = $1::timestamptz
+WHERE id = $2 AND state IN ('accepted', 'unknown')
+`
+
+type RetryEmailLookupParams struct {
+	LookupAt time.Time
+	ID       uuid.UUID
+}
+
+// Gives a lookup that failed back, to be tried again at lookup_at.
+func (q *Queries) RetryEmailLookup(ctx context.Context, db DBTX, arg RetryEmailLookupParams) error {
+	_, err := db.Exec(ctx, retryEmailLookup, arg.LookupAt, arg.ID)
+	return err
+}
+
+const scheduleEmailLookup = `-- name: ScheduleEmailLookup :exec
+UPDATE /* TEMPLATE: schema */email SET lookup_at = $1
+WHERE id = $2 AND state IN ('accepted', 'unknown')
+`
+
+type ScheduleEmailLookupParams struct {
+	LookupAt *time.Time
+	ID       uuid.UUID
+}
+
+// Sets when the email is next looked up, or that it isn't, unless an outcome came meanwhile.
+func (q *Queries) ScheduleEmailLookup(ctx context.Context, db DBTX, arg ScheduleEmailLookupParams) error {
+	_, err := db.Exec(ctx, scheduleEmailLookup, arg.LookupAt, arg.ID)
+	return err
+}
+
 const settleEmail = `-- name: SettleEmail :exec
 UPDATE /* TEMPLATE: schema */email SET
     state = $1::/* TEMPLATE: schema */email_state,
@@ -930,8 +1046,9 @@ UPDATE /* TEMPLATE: schema */email SET
     response = $8,
     error = $9,
     accepted_at = CASE WHEN $1::/* TEMPLATE: schema */email_state = 'accepted' THEN $10::timestamptz END,
+    lookup_at = $11,
     updated_at = $10
-WHERE id = $11
+WHERE id = $12
 `
 
 type SettleEmailParams struct {
@@ -945,6 +1062,7 @@ type SettleEmailParams struct {
 	Response      *string
 	Error         *string
 	Now           time.Time
+	LookupAt      *time.Time
 	ID            uuid.UUID
 }
 
@@ -962,6 +1080,7 @@ func (q *Queries) SettleEmail(ctx context.Context, db DBTX, arg SettleEmailParam
 		arg.Response,
 		arg.Error,
 		arg.Now,
+		arg.LookupAt,
 		arg.ID,
 	)
 	return err
@@ -976,6 +1095,8 @@ UPDATE /* TEMPLATE: schema */email SET
     answer = NULL,
     -- An unknown email the relay has news of was accepted.
     accepted_at = coalesce(accepted_at, $4),
+    -- An outcome ends the lookups.
+    lookup_at = NULL,
     updated_at = $4
 WHERE id = $5
 `

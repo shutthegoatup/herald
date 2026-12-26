@@ -44,6 +44,7 @@ func RunMail(t *testing.T, h MailHarness) {
 		"AShutdownMidSendRecordsItOnce": aShutdownMidSendRecordsItOnce,
 		"ProviderEventsSettleEmails":    providerEventsSettleEmails,
 		"PostmarkEventsSettleEmails":    postmarkEventsSettleEmails,
+		"LostCallbacksAreSweptUp":       lostCallbacksAreSweptUp,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -109,9 +110,20 @@ func newMailSuite(t *testing.T, h MailHarness, sender *countingSender) *mailSuit
 // newMailSuiteVia sends through via, which sends on through sender.
 func newMailSuiteVia(t *testing.T, h MailHarness, sender *countingSender, via herald.MailSender) *mailSuite {
 	t.Helper()
+	return newMailSuiteWith(t, h, sender, herald.MailerConfig{Sender: via})
+}
+
+// newMailSuiteWith makes the suite's Mailer from cfg, sending through sender unless cfg
+// names another.
+func newMailSuiteWith(t *testing.T, h MailHarness, sender *countingSender, cfg herald.MailerConfig) *mailSuite {
+	t.Helper()
 	p := Pool(t)
 	q := h.MailQueue(t, p)
-	m, err := herald.NewMailer(p, herald.MailerConfig{Schema: Schema(t, "herald_mail"), Queue: q, Events: q.Events(), Sender: via, Logger: Quiet})
+	cfg.Schema, cfg.Queue, cfg.Events, cfg.Logger = Schema(t, "herald_mail"), q, q.Events(), Quiet
+	if cfg.Sender == nil {
+		cfg.Sender = sender
+	}
+	m, err := herald.NewMailer(p, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,5 +320,39 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	}
 	if got, err := s.m.Suppressions(t.Context(), "grace@example.org"); err != nil || len(got) != 1 || got[0].Reason != herald.SuppressedHardBounce {
 		t.Errorf("a hard bounce reactivated at Postmark: %+v, %v; want herald's kept", got, err)
+	}
+}
+
+// deliveredLookup is a provider that delivered every email it is asked about.
+type deliveredLookup struct{}
+
+func (deliveredLookup) LookupEmail(_ context.Context, e herald.SentEmail) (herald.LookedUp, error) {
+	return herald.LookedUp{Found: true, Events: []herald.EmailEvent{{
+		Provider: "test", Key: "delivered:" + e.ID.String(), Kind: herald.EventDelivered, Email: e.ID,
+		Recipient: e.Recipient, Payload: []byte(`{}`),
+	}}}, nil
+}
+
+// An email whose callbacks never came is settled by Sweep's lookup, applied on the events
+// queue as a callback's events are, and asked about no more.
+func lostCallbacksAreSweptUp(t *testing.T, h MailHarness) {
+	sender := &countingSender{delay: time.Millisecond}
+	s := newMailSuiteWith(t, h, sender, herald.MailerConfig{Lookup: deliveredLookup{}, LookupAfter: []time.Duration{time.Millisecond}})
+	s.queue.Work(t, s.m, 2)
+	ids := []herald.EmailID{s.send("ada@example.org"), s.send("grace@example.org")}
+	for _, id := range ids {
+		s.waitFor(id, herald.EmailAccepted)
+	}
+	time.Sleep(5 * time.Millisecond)
+	swept, err := s.m.Sweep(t.Context(), 10)
+	if err != nil || swept.LookedUp != 2 || swept.Events != 2 {
+		t.Fatalf("Sweep = %+v, %v; want both looked up", swept, err)
+	}
+	for _, id := range ids {
+		s.waitFor(id, herald.EmailDelivered)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if swept, err := s.m.Sweep(t.Context(), 10); err != nil || swept.LookedUp != 0 {
+		t.Errorf("a second Sweep = %+v, %v; want nothing due", swept, err)
 	}
 }

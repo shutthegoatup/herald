@@ -524,6 +524,8 @@ type Email struct {
 	UpdatedAt     time.Time
 	AcceptedAt    *time.Time
 	Bounce        *EmailBounce
+	Lookups       int32
+	LookupAt      *time.Time
 }
 
 type EmailEvent struct {

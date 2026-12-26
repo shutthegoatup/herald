@@ -20,7 +20,7 @@ type MailSender interface {
 }
 
 // ProviderSuppressions clears the relay provider's own suppression of an address, as
-// postmark.Suppressions does.
+// postmark.API does.
 type ProviderSuppressions interface {
 	// Unsuppress clears the provider's suppression of the address, and succeeds if there
 	// was none.
@@ -46,6 +46,14 @@ type MailerConfig struct {
 
 	// ProviderSuppressions, if set, is cleared by Unsuppress with herald's own.
 	ProviderSuppressions ProviderSuppressions
+
+	// Lookup, if set, is how Sweep asks the provider what came of an email whose events
+	// haven't come.
+	Lookup EmailLookup
+
+	// LookupAfter is when Sweep asks about an email accepted or unknown with no outcome:
+	// the first after it settled so, each next after the last. Nil is DefaultLookupAfter().
+	LookupAfter []time.Duration
 
 	// Retry is how long to wait after each send the relay defers before sending again.
 	// Nil is DefaultEmailRetry: about three days in all. An email deferred once more fails
@@ -155,16 +163,18 @@ const (
 // Mailer stores emails and sends them through a Queue and a relay, one recipient each. It
 // is safe for concurrent use.
 type Mailer struct {
-	db        DB
-	queries   *dbsqlc.Queries
-	schema    string
-	sql       *schemaSQL
-	queue     Queue
-	events    Queue
-	provider  ProviderSuppressions
-	sender    MailSender
-	retry     []time.Duration
-	sendLimit time.Duration
+	db          DB
+	queries     *dbsqlc.Queries
+	schema      string
+	sql         *schemaSQL
+	queue       Queue
+	events      Queue
+	provider    ProviderSuppressions
+	lookup      EmailLookup
+	lookupAfter []time.Duration
+	sender      MailSender
+	retry       []time.Duration
+	sendLimit   time.Duration
 	// grace is negative for none.
 	grace time.Duration
 	// retention is negative to keep emails for ever.
@@ -199,6 +209,14 @@ func NewMailer(db DB, cfg MailerConfig) (*Mailer, error) {
 			return nil, fmt.Errorf("herald: MailerConfig.Retry holds %v: each wait must be positive", d)
 		}
 	}
+	if cfg.LookupAfter == nil {
+		cfg.LookupAfter = DefaultLookupAfter()
+	}
+	for _, d := range cfg.LookupAfter {
+		if d <= 0 {
+			return nil, fmt.Errorf("herald: MailerConfig.LookupAfter holds %v: each wait must be positive", d)
+		}
+	}
 	if cfg.SendLimit <= 0 {
 		cfg.SendLimit = defaultSendLimit
 	}
@@ -213,7 +231,7 @@ func NewMailer(db DB, cfg MailerConfig) (*Mailer, error) {
 	}
 	return &Mailer{
 		db: db, queries: dbsqlc.New(), schema: cfg.Schema, sql: newSchemaSQL(cfg.Schema),
-		queue: cfg.Queue, events: cfg.Events, provider: cfg.ProviderSuppressions, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
+		queue: cfg.Queue, events: cfg.Events, provider: cfg.ProviderSuppressions, lookup: cfg.Lookup, lookupAfter: cfg.LookupAfter, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
 		grace: cfg.ShutdownGrace, retention: cfg.Retention, logger: cfg.Logger, hooks: cfg.Hooks,
 		now: cfg.Now,
 	}, nil

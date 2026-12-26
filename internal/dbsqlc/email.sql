@@ -67,6 +67,7 @@ UPDATE /* TEMPLATE: schema */email SET
     response = sqlc.narg('response'),
     error = sqlc.narg('error'),
     accepted_at = CASE WHEN @state::/* TEMPLATE: schema */email_state = 'accepted' THEN @now::timestamptz END,
+    lookup_at = sqlc.narg('lookup_at'),
     updated_at = @now
 WHERE id = @id;
 
@@ -208,6 +209,8 @@ UPDATE /* TEMPLATE: schema */email SET
     answer = NULL,
     -- An unknown email the relay has news of was accepted.
     accepted_at = coalesce(accepted_at, @now),
+    -- An outcome ends the lookups.
+    lookup_at = NULL,
     updated_at = @now
 WHERE id = @id;
 
@@ -288,3 +291,40 @@ SELECT EXISTS (
     WHERE v.recipient = @recipient AND v.provider = @provider AND v.result = 'applied'
         AND v.provider_suppressed AND v.occurred_at > @occurred_at
 )::boolean AS newer;
+
+-- name: ClaimEmailLookups :many
+-- Claims the emails whose lookup is due, counting the lookup, and moves each one's next to
+-- lease_until, so another Sweep passes it by while this one asks.
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+), due AS (
+    SELECT m.id FROM /* TEMPLATE: schema */email AS m, clock AS c
+    WHERE m.lookup_at <= c.now
+    ORDER BY m.lookup_at
+    LIMIT @max_emails
+    FOR UPDATE OF m SKIP LOCKED
+)
+UPDATE /* TEMPLATE: schema */email AS e SET
+    lookups = e.lookups + 1,
+    lookup_at = c.now + @lease::interval
+FROM due, clock AS c
+WHERE e.id = due.id
+RETURNING e.id, e.recipient, e.state, e.lookups,
+    coalesce(e.accepted_at, e.sending_at, e.updated_at)::timestamptz AS sent_at, c.now::timestamptz AS now;
+
+-- name: ScheduleEmailLookup :exec
+-- Sets when the email is next looked up, or that it isn't, unless an outcome came meanwhile.
+UPDATE /* TEMPLATE: schema */email SET lookup_at = sqlc.narg('lookup_at')
+WHERE id = @id AND state IN ('accepted', 'unknown');
+
+-- name: RetryEmailLookup :exec
+-- Gives a lookup that failed back, to be tried again at lookup_at.
+UPDATE /* TEMPLATE: schema */email SET lookups = lookups - 1, lookup_at = sqlc.arg('lookup_at')::timestamptz
+WHERE id = @id AND state IN ('accepted', 'unknown');
+
+-- name: AcceptUnknownEmail :execrows
+-- Settles an unknown email the provider has as accepted.
+UPDATE /* TEMPLATE: schema */email SET
+    state = 'accepted', sending_at = NULL, answer = NULL,
+    accepted_at = coalesce(accepted_at, @now), updated_at = @now
+WHERE id = @id AND state = 'unknown';
