@@ -706,3 +706,28 @@ func TestTheProvidersSuppressionWins(t *testing.T) {
 		}
 	}
 }
+
+// A soft bounce the provider stopped sending for, that is also the address's third, keeps
+// the provider's suppression when a late delivery clears the soft bounces'.
+func TestTheProvidersSuppressionOutlastsADelivery(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	late := mt.accepted(t, to)
+	for range softBounces - 1 {
+		mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
+	}
+	ev := event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1")
+	ev.ProviderSuppressed = true
+	mt.apply(t, ev)
+	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedSoftBounces, SuppressedRejected}; !slices.Equal(got, want) {
+		t.Fatalf("suppressed %q, want %q", got, want)
+	}
+	if got := mt.log.events[len(mt.log.events)-1].Suppressed; got != SuppressedSoftBounces {
+		t.Errorf("OnEvent told %q, want the event's own reason", got)
+	}
+	mt.apply(t, event(late, to, EventDelivered, ""))
+	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedRejected}; !slices.Equal(got, want) {
+		t.Errorf("after a delivery: suppressed %q, want %q", got, want)
+	}
+}

@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,7 +43,8 @@ const Provider = "postmark"
 const MetadataKey = "herald-email"
 
 // Sender sends through s, setting each message's MetadataKey to its email's ID, as the
-// X-PM-Metadata- header Postmark reads and doesn't send on.
+// X-PM-Metadata- header Postmark reads and doesn't send on. Postmark keeps ten metadata
+// fields of a message: leave room for this one.
 func Sender(s herald.MailSender) herald.MailSender { return sender{next: s} }
 
 type sender struct{ next herald.MailSender }
@@ -153,8 +155,10 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 	case "Delivery":
 		ev.Kind, ev.Recipient, at = herald.EventDelivered, w.Recipient, w.DeliveredAt
 	case "Bounce", "SpamComplaint":
-		ev.Recipient, at, ev.ProviderSuppressed = w.Email, w.BouncedAt, w.Inactive
+		ev.Recipient, at = w.Email, w.BouncedAt
 		ev.Kind = bounceKind(w.Type)
+		// What unsubscribing means is the application's, whatever Postmark does of it.
+		ev.ProviderSuppressed = w.Inactive && ev.Kind != herald.EventUnsubscribed
 		if w.RecordType == "SpamComplaint" {
 			ev.Kind = herald.EventComplaint
 		}
@@ -202,21 +206,22 @@ func bounceKind(typ string) herald.EmailEventKind {
 	}
 }
 
-// emailID reads the email's ID from the metadata Sender set, whatever case its key came
-// back in; zero if it is missing or isn't one.
+// emailID reads the email's ID from the metadata Sender set, under its key as set or, if
+// that is missing, in another case; zero if it is missing or isn't one.
 func (w webhook) emailID() herald.EmailID {
-	for k, v := range w.Metadata {
-		if !strings.EqualFold(k, MetadataKey) {
-			continue
+	v, ok := w.Metadata[MetadataKey]
+	if !ok {
+		keys := slices.Sorted(maps.Keys(w.Metadata))
+		if i := slices.IndexFunc(keys, func(k string) bool { return strings.EqualFold(k, MetadataKey) }); i >= 0 {
+			v = w.Metadata[keys[i]]
 		}
-		s, _ := v.(string)
-		id, err := herald.ParseEmailID(strings.TrimSpace(s))
-		if err != nil {
-			return herald.EmailID{}
-		}
-		return id
 	}
-	return herald.EmailID{}
+	s, _ := v.(string)
+	id, err := herald.ParseEmailID(strings.TrimSpace(s))
+	if err != nil {
+		return herald.EmailID{}
+	}
+	return id
 }
 
 // parseTime reads Postmark's ISO 8601 times, which carry seven fractional digits; zero if

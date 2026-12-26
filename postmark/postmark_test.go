@@ -164,6 +164,21 @@ func TestBounceTypesMapToHeraldsKinds(t *testing.T) {
 	}
 }
 
+func TestOnlyAnAddressPostmarkDeactivatedIsSuppressedForIt(t *testing.T) {
+	t.Parallel()
+	for body, want := range map[string]bool{
+		`"Type":"SoftBounce","Inactive":true`:  true,
+		`"Type":"SoftBounce","Inactive":false`: false,
+		`"Type":"SoftBounce","Inactive":null`:  false,
+		`"Type":"SoftBounce"`:                  false,
+		`"Type":"Unsubscribe","Inactive":true`: false,
+	} {
+		if ev := parseOne(t, `{"RecordType":"Bounce","ID":1,"Email":"a@example.org",`+body+`}`); ev.ProviderSuppressed != want {
+			t.Errorf("%s: provider suppressed %t, want %t", body, ev.ProviderSuppressed, want)
+		}
+	}
+}
+
 func TestOnlyARecipientsOwnUnsubscribingIsNews(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -207,6 +222,7 @@ func TestOnlyHeraldsMetadataNamesAnEmail(t *testing.T) {
 		`{"other":"` + id + `"}`:          {},
 		`{}`:                              {},
 		`null`:                            {},
+		`{"Herald-Email":"not-an-id","herald-email":"` + id + `"}`: want,
 	} {
 		ev := parseOne(t, `{"RecordType":"Delivery","Recipient":"a@example.org","Metadata":`+metadata+`}`)
 		if ev.Email != wantID {

@@ -36,7 +36,8 @@ type EmailEvent struct {
 	Detail string
 	// ProviderSuppressed says the provider stopped sending to the recipient on this event.
 	// Its word is final, as a relay that won't send to the address won't: herald suppresses
-	// the address too, as rejected, if the event doesn't suppress it for another reason.
+	// the address too, as rejected, unless the event suppresses it for a reason as lasting.
+	// herald's suppression stays when the provider later lifts its own.
 	ProviderSuppressed bool
 	// OccurredAt is when the provider says the event happened; zero if it didn't. herald
 	// orders nothing by it: providers' clocks and retries make it unreliable.
@@ -106,8 +107,8 @@ type AppliedEvent struct {
 	// the worst outcome stands, a complaint over a bounce, a hard bounce over a delivery,
 	// a delivery over a soft bounce.
 	State EmailState
-	// Suppressed is the reason the event suppressed the address for; "" if it didn't, or
-	// the address already was for that reason.
+	// Suppressed is the reason the event newly suppressed the address for, its own before
+	// the provider's; "" if it suppressed it for none it wasn't already.
 	Suppressed SuppressionReason
 }
 
@@ -376,19 +377,24 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 			return applying{}, err
 		}
 	}
-	if reason == "" && ev.ProviderSuppressed {
-		reason = dbsqlc.EmailSuppressionReasonRejected
+	reasons := []dbsqlc.EmailSuppressionReason{reason}
+	// The provider's word outlasts a suppression that a delivery clears.
+	if ev.ProviderSuppressed && (reason == "" || reason == dbsqlc.EmailSuppressionReasonSoftBounces) {
+		reasons = append(reasons, dbsqlc.EmailSuppressionReasonRejected)
 	}
 	var suppressed SuppressionReason
-	if reason != "" {
+	for _, r := range reasons {
+		if r == "" {
+			continue
+		}
 		n, err := m.queries.SuppressEmailAddress(ctx, q, dbsqlc.SuppressEmailAddressParams{
-			Address: row.Recipient, Reason: reason, EmailID: &row.ID, Detail: ev.Detail, Now: &ev.Now,
+			Address: row.Recipient, Reason: r, EmailID: &row.ID, Detail: ev.Detail, Now: &ev.Now,
 		})
 		if err != nil {
 			return applying{}, err
 		}
-		if n > 0 {
-			suppressed = SuppressionReason(reason)
+		if n > 0 && suppressed == "" {
+			suppressed = SuppressionReason(r)
 		}
 	}
 	if m.hooks.OnEvent != nil {
