@@ -10,7 +10,7 @@ require (
 	github.com/riverqueue/river v0.51.3
 	github.com/riverqueue/river/riverdriver/riverpgxv5 v0.51.3
 	github.com/riverqueue/river/rivertype v0.51.3
-	github.com/shutthegoatup/drover v0.28.0
+	github.com/shutthegoatup/drover v0.28.2
 	github.com/standard-webhooks/standard-webhooks/libraries v1.4.2
 	github.com/wneessen/go-mail v0.8.2
 )
