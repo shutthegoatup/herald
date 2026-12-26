@@ -2,6 +2,7 @@ package herald
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -866,5 +867,20 @@ func TestTheProvidersLatestWordStands(t *testing.T) {
 	}
 	if got := mt.suppressed(t, "linus@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedProvider}) {
 		t.Errorf("another address's deactivation: suppressed %q", got)
+	}
+}
+
+func TestAStoredEventsIDReadsAsText(t *testing.T) {
+	t.Parallel()
+	id := EmailEventID(uuid.NewV7())
+	b, err := json.Marshal(StoredEmailEvent{ID: id})
+	if err != nil || !strings.Contains(string(b), `"ID":"`+id.String()+`"`) {
+		t.Fatalf("encoded %s, %v; want the ID as text", b, err)
+	}
+	if got, err := ParseEmailEventID(id.String()); err != nil || got != id {
+		t.Errorf("ParseEmailEventID = %v, %v", got, err)
+	}
+	if _, err := ParseEmailEventID("nope"); !errors.Is(err, ErrInvalidID) {
+		t.Errorf("ParseEmailEventID(nope) = %v, want ErrInvalidID", err)
 	}
 }

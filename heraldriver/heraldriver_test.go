@@ -281,3 +281,16 @@ func TestNeitherATimeoutNorAStopCounts(t *testing.T) {
 		t.Errorf("timed out on the last attempt: %v after %d posts, want a %v snooze that counts nothing", err, posts.Load(), herald.FaultWait)
 	}
 }
+
+func TestEachQueueKindHasItsRescueTime(t *testing.T) {
+	t.Parallel()
+	if got := (Config{}).RescueAfter(); got != defaultTimeout+time.Minute {
+		t.Errorf("RescueAfter = %v", got)
+	}
+	if got := (Config{}).EmailRescueAfter(); got != defaultEmailTimeout+time.Minute {
+		t.Errorf("EmailRescueAfter = %v, want past the email queue's timeout", got)
+	}
+	if got := (Config{Timeout: time.Hour}).EmailRescueAfter(); got != time.Hour+time.Minute {
+		t.Errorf("EmailRescueAfter with a Timeout = %v", got)
+	}
+}

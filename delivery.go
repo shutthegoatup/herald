@@ -126,7 +126,8 @@ func (c *Client) Attempt(ctx context.Context, run RunID) (Next, error) {
 // queue gave up on them. A queue calls it for each run it gives up on; a delivery that is
 // no longer queued, or was sent again since, is left alone, so calling it again is
 // harmless. Each run is abandoned in its own transaction, so one that fails, as on an
-// OnFailed error, holds up none of the others.
+// OnFailed error, holds up none of the others: in a client bound to a transaction by With,
+// a savepoint of it.
 func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 	if len(runs) == 0 {
 		return nil

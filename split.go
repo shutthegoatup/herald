@@ -208,8 +208,8 @@ type Remote interface {
 	Abandon(ctx context.Context, runs ...RunID) error
 }
 
-// Deliverer makes and abandons runs' attempts, for a queue's workers: a *Client, or what
-// Via returns.
+// Deliverer makes and abandons runs' attempts, for a queue's workers: a *Client, what Via
+// returns, a *Mailer, or its *MailEvents.
 type Deliverer interface {
 	Attempt(ctx context.Context, run RunID) (Next, error)
 	Abandon(ctx context.Context, runs ...RunID) error

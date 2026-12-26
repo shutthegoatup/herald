@@ -52,6 +52,7 @@ const (
 
 // Delivery is a message's delivery to one endpoint.
 type Delivery struct {
+	ID        DeliveryID
 	Message   MessageID
 	Endpoint  EndpointID
 	EventType EventType
@@ -227,7 +228,7 @@ func (c *Client) endpointExists(ctx context.Context, tenant Tenant, endpoint End
 
 func deliveryFrom(r dbsqlc.GetDeliveryRow) Delivery {
 	d := Delivery{
-		Message: MessageID(r.MessageID), Endpoint: EndpointID(r.EndpointID), EventType: EventType(r.EventType),
+		ID: DeliveryID(r.ID), Message: MessageID(r.MessageID), Endpoint: EndpointID(r.EndpointID), EventType: EventType(r.EventType),
 		Test: r.Test, Status: DeliveryStatus(r.Status), Attempts: int(r.Attempts), CreatedAt: r.CreatedAt, Body: r.Body,
 	}
 	if r.Failure != nil {

@@ -101,7 +101,25 @@ const (
 // EmailEventID identifies a stored event.
 type EmailEventID uuid.UUID
 
+// ParseEmailEventID parses the text form of an EmailEventID.
+func ParseEmailEventID(s string) (EmailEventID, error) {
+	id, err := uuid.Parse(s)
+	if err != nil {
+		return EmailEventID{}, fmt.Errorf("%w: %w", ErrInvalidID, err)
+	}
+	return EmailEventID(id), nil
+}
+
 func (id EmailEventID) String() string { return uuid.UUID(id).String() }
+
+func (id EmailEventID) MarshalText() ([]byte, error) { return uuid.UUID(id).MarshalText() }
+
+func (id *EmailEventID) UnmarshalText(b []byte) error {
+	if err := (*uuid.UUID)(id).UnmarshalText(b); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidID, err)
+	}
+	return nil
+}
 
 // AppliedEvent is an event OnEvent is told of.
 type AppliedEvent struct {

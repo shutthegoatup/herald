@@ -48,17 +48,27 @@ type Config struct {
 
 const defaultTimeout = 2 * time.Minute
 
-// RescueAfter is the least RescueStuckJobsAfter for every River client started on
-// herald's database, since the rescuer runs on whichever is leader. A worker that dies
-// mid-attempt leaves its delivery waiting this long, where River's default is an hour;
-// any shorter, and River would rescue attempts still being made. River refuses one
-// shorter than the client's JobTimeout: set the larger of the two.
-func (c Config) RescueAfter() time.Duration {
-	if c.Timeout <= 0 {
-		c.Timeout = defaultTimeout
+// RescueAfter is the least RescueStuckJobsAfter for a River client started on herald's
+// database while it has New's queue of this Config, since the rescuer runs on whichever
+// client is leader. A worker that dies mid-attempt leaves its delivery waiting this long,
+// where River's default is an hour; any shorter, and River would rescue attempts still
+// being made. River refuses one shorter than the client's JobTimeout: set the larger of the
+// two, and with a Mailer's queue too, the larger of this and EmailRescueAfter.
+func (c Config) RescueAfter() time.Duration { return rescueAfter(c.Timeout, defaultTimeout) }
+
+// EmailRescueAfter is RescueAfter for NewEmail's queue of this Config, whose Timeout
+// defaults longer.
+func (c Config) EmailRescueAfter() time.Duration {
+	return rescueAfter(c.Timeout, defaultEmailTimeout)
+}
+
+func rescueAfter(timeout, fallback time.Duration) time.Duration {
+	if timeout <= 0 {
+		timeout = fallback
 	}
-	// An attempt can outlast Timeout by the 15 seconds its record or a fault's writes take.
-	return c.Timeout + time.Minute
+	// An attempt can outlast its timeout by the 15 seconds its record or a fault's writes
+	// take.
+	return timeout + time.Minute
 }
 
 // crashAllowance is how many runs River may count as failed, as when a worker dies
@@ -108,7 +118,7 @@ func New(client *river.Client[pgx.Tx], cfg Config) *Queue {
 // RescueAfter is the least RescueStuckJobsAfter for a River client that works the queue:
 // see Config.RescueAfter. For a client that works a Client's queue and a Mailer's, set the
 // larger.
-func (q *Queue) RescueAfter() time.Duration { return Config{Timeout: q.timeout}.RescueAfter() }
+func (q *Queue) RescueAfter() time.Duration { return rescueAfter(q.timeout, defaultTimeout) }
 
 // defaultEmailTimeout outlasts a Mailer's default SendLimit and ShutdownGrace, and its
 // record.
@@ -224,8 +234,9 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 	return err
 }
 
-// Register adds the workers that run d's attempts and the sweep. d is a *herald.Client, or
-// herald.Via one in another process. Every River
+// Register adds the workers that run d's attempts and the sweep. d is what the queue was
+// made for: a *herald.Client, or herald.Via one in another process; a *herald.Mailer; or its
+// MailEvents. Every River
 // client that is started on herald's database must have them, and SweepJob among its
 // periodic jobs: River's rescuer and periodic jobs run on whichever client is elected
 // leader, and its rescuer discards a stuck job whose kind the leader can't work.

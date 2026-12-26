@@ -119,6 +119,7 @@ type Config struct {
 	// Schema holds herald's tables. Default "herald". It must be a lower-case SQL identifier.
 	Schema string
 
+	// Sealer encrypts endpoint secrets for storage. Required.
 	Sealer Sealer
 
 	// Queue runs herald's attempts. It must be on herald's database, so that a message
@@ -157,10 +158,13 @@ type Config struct {
 	// https and public addresses only, keeping the first KiB of each answer.
 	Sender *webhooks.Sender
 
+	// Hooks are told what becomes of deliveries and endpoints, and asked if a message is
+	// still wanted.
 	Hooks Hooks
 
 	// RotationOverlap is how long a rotated-out secret keeps signing, so receivers can
-	// switch. Default 24 hours.
+	// switch. Default 24 hours; negative is an error, as a secret can't stop signing
+	// before it is rotated out.
 	RotationOverlap time.Duration
 
 	// Now replaces the database's clock, for tests. Nil uses the database's clock, which
