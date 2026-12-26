@@ -191,7 +191,7 @@ func (m *Mailer) RecordEvent(ctx context.Context, ev EmailEvent) (bool, error) {
 		if stored, err = m.queries.InsertEmailEvent(ctx, m.on(tx), params); err != nil || !stored {
 			return err
 		}
-		return m.events.Enqueue(ctx, tx, []RunID{RunID(params.RunID)})
+		return m.events.Enqueue(ctx, tx, []Run{{ID: RunID(params.RunID)}})
 	})
 	if err != nil {
 		return false, err

@@ -119,16 +119,17 @@ func (q *testQueue) Run(t testing.TB, r herald.RunID) heraldtest.Status {
 	t.Helper()
 	var state string
 	var at time.Time
-	if err := q.pool.QueryRow(t.Context(), `SELECT state::text, scheduled_at FROM `+q.schema+`.river_job
-		WHERE kind = $1 AND args->>'run' = $2`, attemptArgs{}.Kind(), r.String()).Scan(&state, &at); err != nil {
+	var started bool
+	if err := q.pool.QueryRow(t.Context(), `SELECT state::text, scheduled_at, attempted_at IS NOT NULL FROM `+q.schema+`.river_job
+		WHERE kind = $1 AND args->>'run' = $2`, attemptArgs{}.Kind(), r.String()).Scan(&state, &at, &started); err != nil {
 		t.Fatal(err)
 	}
 	switch state {
 	case "available", "scheduled", "retryable", "pending":
 		if at.After(q.now()) {
-			return heraldtest.Status{State: heraldtest.Waiting, At: at}
+			return heraldtest.Status{State: heraldtest.Waiting, At: at, Started: started}
 		}
-		return heraldtest.Status{State: heraldtest.Ready, At: at}
+		return heraldtest.Status{State: heraldtest.Ready, At: at, Started: started}
 	case "running":
 		return heraldtest.Status{State: heraldtest.Running}
 	case "completed":
@@ -198,7 +199,7 @@ func TestSweepAbandonsWhatRiverDiscarded(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
+	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	// Two discarded, by the rescuer and by an operator's cancel; one still running.
@@ -257,7 +258,7 @@ func TestNeitherATimeoutNorAStopCounts(t *testing.T) {
 	if _, _, err := c.CreateEndpoint(ctx, "t", herald.EndpointInput{URL: slow.URL, EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
+	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var d herald.RunID

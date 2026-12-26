@@ -60,6 +60,8 @@ type Status struct {
 	State RunState
 	// At is when it runs next, if it is Ready or Waiting.
 	At time.Time
+	// Started says the queue has started it before, if it is Ready or Waiting.
+	Started bool
 }
 
 // RunState is a run's state, in terms every queue has.
@@ -384,7 +386,7 @@ func (s *suite) waiting(m herald.MessageID) Status {
 
 func (s *suite) publish(eventType herald.EventType, data any) herald.MessageID {
 	s.t.Helper()
-	id, err := s.c.Publish(s.t.Context(), "t", eventType, func() (any, error) { return data, nil })
+	id, err := s.c.Publish(s.t.Context(), "t", eventType, func() (any, error) { return data, nil }, herald.PublishOptions{})
 	if err != nil {
 		s.t.Fatal(err)
 	}

@@ -79,16 +79,17 @@ func (q *testQueue) Run(t testing.TB, r herald.RunID) heraldtest.Status {
 	t.Helper()
 	var state string
 	var at time.Time
-	if err := q.pool.QueryRow(t.Context(), `SELECT state::text, run_at FROM `+q.drover.Schema()+`.job
-		WHERE queue = $1 AND data->>'run' = $2`, q.name, r.String()).Scan(&state, &at); err != nil {
+	var started bool
+	if err := q.pool.QueryRow(t.Context(), `SELECT state::text, run_at, attempt > 0 FROM `+q.drover.Schema()+`.job
+		WHERE queue = $1 AND data->>'run' = $2`, q.name, r.String()).Scan(&state, &at, &started); err != nil {
 		t.Fatal(err)
 	}
 	switch state {
 	case "available", "scheduled":
 		if at.After(q.now()) {
-			return heraldtest.Status{State: heraldtest.Waiting, At: at}
+			return heraldtest.Status{State: heraldtest.Waiting, At: at, Started: started}
 		}
-		return heraldtest.Status{State: heraldtest.Ready, At: at}
+		return heraldtest.Status{State: heraldtest.Ready, At: at, Started: started}
 	case "running":
 		return heraldtest.Status{State: heraldtest.Running}
 	case "completed", "cancelled":
@@ -174,7 +175,7 @@ func faulting(t *testing.T) (runner, *drover.Job[job]) {
 	if _, _, err := c.CreateEndpoint(t.Context(), "t", herald.EndpointInput{URL: "https://example.com/a", EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }); err != nil {
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var d herald.RunID
@@ -211,7 +212,7 @@ func TestShutdownDoesntCount(t *testing.T) {
 	if _, _, err := c.CreateEndpoint(t.Context(), "t", herald.EndpointInput{URL: slow.URL, EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }); err != nil {
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var d herald.RunID

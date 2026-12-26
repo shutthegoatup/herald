@@ -74,10 +74,13 @@ type job struct {
 func (q *Queue) abandoned() string { return q.name + "_abandoned" }
 
 // Enqueue sends a job for each run, in tx.
-func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) error {
+func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error {
 	jobs := make([]drover.Message, len(runs))
 	for i, r := range runs {
-		jobs[i] = drover.Message{Queue: q.name, Data: job{Run: r}}
+		jobs[i] = drover.Message{Queue: q.name, Data: job{Run: r.ID}}
+		if !r.At.IsZero() {
+			jobs[i].Options = []drover.SendOption{drover.At(r.At)}
+		}
 	}
 	_, err := q.drover.With(tx).SendMany(ctx, jobs...)
 	return err

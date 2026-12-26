@@ -65,7 +65,7 @@ func (m *Mailer) Send(ctx context.Context, tenant Tenant, msg email.Message, opt
 		}); err != nil {
 			return err
 		}
-		return m.queue.Enqueue(ctx, tx, []RunID{RunID(run)})
+		return m.queue.Enqueue(ctx, tx, []Run{{ID: RunID(run)}})
 	})
 	if err != nil {
 		return EmailID{}, err
