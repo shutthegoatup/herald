@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net"
 	"net/textproto"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	gomail "github.com/wneessen/go-mail"
+	"github.com/wneessen/go-mail/smtp"
 )
 
 // Outcome is what a relay's answer means for a message.
@@ -74,11 +76,65 @@ type Result struct {
 	// Response is the text of the relay's answer to an accepted message, after the code,
 	// which often carries its own id for it, such as "2.0.0 OK id=…".
 	Response string
+	// Step is where a send that wasn't accepted stopped, and says whose the fault is: a
+	// failure to connect, secure the connection or log in is the relay's or the sender's
+	// configuration, the same for every message, while one at the envelope or the message
+	// is this message's. StepNone for an accepted, cancelled or invalid message. A 421 is
+	// the relay's at any step, and a 530 to MAIL FROM, asking for a login, is StepLogin.
+	// Other refusals of the envelope may still be the relay's configuration, such as
+	// relaying denied: Status.Cause says.
+	Step Step
 	// Duration is how long the send took.
 	Duration time.Duration
 	// Err says why the message wasn't accepted; nil when it was.
 	Err error
 }
+
+// Step is a step of a send.
+type Step int
+
+const (
+	StepNone Step = iota
+	// StepConnect is connecting, the relay's greeting and EHLO, or checking the connection
+	// before the message.
+	StepConnect
+	// StepTLS is securing the connection: STARTTLS or the TLS handshake.
+	StepTLS
+	// StepLogin is logging in.
+	StepLogin
+	// StepEnvelope is MAIL FROM and RCPT TO.
+	StepEnvelope
+	// StepMessage is DATA, the message and its end.
+	StepMessage
+)
+
+func (s Step) String() string {
+	switch s {
+	case StepNone:
+		return "none"
+	case StepConnect:
+		return "connect"
+	case StepTLS:
+		return "tls"
+	case StepLogin:
+		return "login"
+	case StepEnvelope:
+		return "envelope"
+	case StepMessage:
+		return "message"
+	}
+	return "Step(" + strconv.Itoa(int(s)) + ")"
+}
+
+// Relay says the step is before any message is named: a failure there is the same for
+// every message until the relay or the sender's configuration changes.
+func (s Step) Relay() bool { return s == StepConnect || s == StepTLS || s == StepLogin }
+
+// quitWait bounds saying goodbye to a relay that has accepted the message.
+const quitWait = 5 * time.Second
+
+// ErrNoStartTLS is a relay that doesn't offer STARTTLS to a Sender that requires it.
+var ErrNoStartTLS = errors.New("email: the relay doesn't offer STARTTLS")
 
 // Security is how a Sender protects its connection to the relay.
 type Security int
@@ -99,8 +155,8 @@ type Options struct {
 	// Port is 0 for 587, or 465 with ImplicitTLS.
 	Port     int
 	Security Security
-	// Username and Password log in with SASL PLAIN (RFC 4616), over TLS; none when
-	// Username is empty.
+	// Username and Password log in with SASL PLAIN (RFC 4616), never in the clear but to
+	// the local host; none when Username is empty.
 	Username, Password string
 	// HELO is the name the sender gives itself. "" is the host's name.
 	HELO string
@@ -110,9 +166,13 @@ type Options struct {
 	TLSConfig *tls.Config
 }
 
-// Sender sends messages to a relay, a connection each.
+// Sender sends messages to a relay, a connection each. It is safe for concurrent use.
 type Sender struct {
 	opts Options
+	helo string
+	// mail writes messages on a connection Sender made: go-mail's own dialling can't say
+	// which step of it failed.
+	mail *gomail.Client
 }
 
 // NewSender returns a Sender for the relay.
@@ -129,11 +189,18 @@ func NewSender(opts Options) (*Sender, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = time.Minute
 	}
-	s := &Sender{opts: opts}
-	if _, err := s.client(context.Background()); err != nil {
-		return nil, err
+	helo := opts.HELO
+	if helo == "" {
+		var err error
+		if helo, err = os.Hostname(); err != nil {
+			return nil, fmt.Errorf("email: naming this host for HELO: %w", err)
+		}
 	}
-	return s, nil
+	mail, err := gomail.NewClient(opts.Host, gomail.WithTimeout(opts.Timeout))
+	if err != nil {
+		return nil, fmt.Errorf("email: configuring the relay: %w", err)
+	}
+	return &Sender{opts: opts, helo: helo, mail: mail}, nil
 }
 
 // Send sends the message to the relay and says what its answer means.
@@ -151,29 +218,84 @@ func (s *Sender) send(ctx context.Context, m Message) Result {
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.opts.Timeout)
 	defer cancel()
-	client, err := s.client(ctx)
+	conn, step, err := s.connect(ctx)
 	if err != nil {
-		return notSent(ctx, err)
+		r := notSent(ctx, err)
+		if r.Outcome != Cancelled {
+			r.Step = step
+		}
+		return r
 	}
-	conn, err := client.DialToSMTPClientWithContext(ctx)
-	if err != nil {
-		return notSent(ctx, err)
-	}
-	defer func() { _ = client.CloseWithSMTPClient(conn) }() // after a 250, a failed QUIT changes nothing
-	err = client.SendWithSMTPClient(conn, msg)
+	defer func() { _ = conn.Quit() }() // after a 250, a failed QUIT changes nothing
+	err = s.mail.SendWithSMTPClient(conn, msg)
 	if msg.IsDelivered() {
+		_ = conn.UpdateDeadline(quitWait) // a relay slow to say goodbye doesn't hold the send
 		return Result{Outcome: Accepted, Code: 250, Response: msg.ServerResponse()}
 	}
 	var se *gomail.SendError
 	if !errors.As(err, &se) {
-		return notSent(ctx, err)
+		r := notSent(ctx, err)
+		r.Step = StepConnect
+		return r
 	}
 	return answered(ctx, se)
 }
 
+// connect makes the connection a message is sent on, and says which step failed if one did.
+// The connection is closed when ctx ends, so a cancelled or timed-out send stops at once
+// whatever step it is on.
+func (s *Sender) connect(ctx context.Context) (*smtp.Client, Step, error) {
+	addr := net.JoinHostPort(s.opts.Host, strconv.Itoa(s.opts.Port))
+	nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, StepConnect, err
+	}
+	context.AfterFunc(ctx, func() { _ = nc.Close() })
+	if s.opts.Security == ImplicitTLS {
+		tc := tls.Client(nc, s.tlsConfig())
+		if err := tc.HandshakeContext(ctx); err != nil {
+			return nil, StepTLS, err
+		}
+		nc = tc
+	}
+	c, err := smtp.NewClient(nc, s.opts.Host)
+	if err != nil {
+		return nil, StepConnect, err
+	}
+	if err := c.Hello(s.helo); err != nil {
+		return nil, StepConnect, err
+	}
+	if s.opts.Security == StartTLS {
+		if ok, _ := c.Extension("STARTTLS"); !ok {
+			return nil, StepTLS, ErrNoStartTLS
+		}
+		if err := c.StartTLS(s.tlsConfig()); err != nil {
+			return nil, StepTLS, err
+		}
+	}
+	if s.opts.Username != "" {
+		// PLAIN refuses to send the password over a connection that isn't encrypted but to
+		// the local host.
+		if err := c.Auth(smtp.PlainAuth("", s.opts.Username, s.opts.Password, s.opts.Host, false)); err != nil {
+			return nil, StepLogin, err
+		}
+	}
+	return c, StepNone, nil
+}
+
 // answered reads a send that failed after the connection was made.
 func answered(ctx context.Context, se *gomail.SendError) Result {
-	r := Result{Code: se.ErrorCode(), Err: se, Status: replyStatus(se)}
+	r := Result{Code: se.ErrorCode(), Err: se, Status: replyStatus(se), Step: StepMessage}
+	switch {
+	case r.Code == 421: // the relay is closing the session (RFC 5321 §3.8), whatever the step
+		r.Step = StepConnect
+	case se.Reason == gomail.ErrSMTPMailFrom && r.Code == 530: // login required (RFC 4954 §6)
+		r.Step = StepLogin
+	case se.Reason == gomail.ErrSMTPMailFrom, se.Reason == gomail.ErrSMTPRcptTo:
+		r.Step = StepEnvelope
+	case se.Reason == gomail.ErrConnCheck:
+		r.Step = StepConnect
+	}
 	switch {
 	case r.Code >= 500:
 		r.Outcome = Refused
@@ -191,12 +313,18 @@ func answered(ctx context.Context, se *gomail.SendError) Result {
 		// Lost before the end of the message: a relay discards what it didn't receive whole.
 		r.Outcome = Deferred
 	}
+	if r.Outcome == Cancelled {
+		r.Step = StepNone
+	}
 	return r
 }
 
 // notSent reads a failure before the message was sent, as in connecting, TLS or logging in.
 func notSent(ctx context.Context, err error) Result {
 	r := Result{Outcome: Deferred, Err: err}
+	if errors.Is(err, ErrNoStartTLS) || errors.Is(err, smtp.ErrUnencrypted) {
+		r.Outcome = Refused
+	}
 	var reply *textproto.Error
 	if errors.As(err, &reply) {
 		r.Code = reply.Code
@@ -228,66 +356,14 @@ func replyStatus(se *gomail.SendError) Status {
 	return st
 }
 
-// client configures go-mail for one send. ctx bounds the send through dial, so go-mail's
-// own timeout only guards a step that ctx outlives.
-func (s *Sender) client(ctx context.Context) (*gomail.Client, error) {
-	opts := []gomail.Option{
-		gomail.WithPort(s.opts.Port),
-		gomail.WithTimeout(s.opts.Timeout),
-		gomail.WithDialContextFunc(func(dialCtx context.Context, network, address string) (net.Conn, error) {
-			return s.dial(dialCtx, ctx, network, address)
-		}),
-	}
-	switch s.opts.Security {
-	case StartTLS:
-		opts = append(opts, gomail.WithTLSPolicy(gomail.TLSMandatory))
-	case ImplicitTLS:
-		opts = append(opts, gomail.WithSSL())
-	case Plaintext:
-		opts = append(opts, gomail.WithTLSPolicy(gomail.NoTLS))
-	}
-	if s.opts.TLSConfig != nil {
-		opts = append(opts, gomail.WithTLSConfig(s.opts.TLSConfig))
-	}
-	if s.opts.HELO != "" {
-		opts = append(opts, gomail.WithHELO(s.opts.HELO))
-	}
-	if s.opts.Username != "" {
-		// PLAIN, which every relay offers over TLS. go-mail's discovery would refuse it over
-		// a connection this package dialled, not knowing it is encrypted; PLAIN itself still
-		// refuses to send the password in the clear but to the local host.
-		opts = append(opts, gomail.WithSMTPAuth(gomail.SMTPAuthPlain),
-			gomail.WithUsername(s.opts.Username), gomail.WithPassword(s.opts.Password))
-	}
-	c, err := gomail.NewClient(s.opts.Host, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("email: configuring the relay: %w", err)
-	}
-	return c, nil
-}
-
-// dial connects to the relay within dialCtx, and closes the connection when the send's ctx
-// ends, so a cancelled or timed-out send stops at once whatever step it is on. go-mail ends
-// dialCtx as soon as it has dialled, so it can't be the one that closes the connection.
-func (s *Sender) dial(dialCtx, ctx context.Context, network, address string) (net.Conn, error) {
-	var conn net.Conn
-	var err error
-	d := &net.Dialer{}
-	if s.opts.Security == ImplicitTLS {
-		conn, err = (&tls.Dialer{NetDialer: d, Config: s.tlsConfig()}).DialContext(dialCtx, network, address)
-	} else {
-		conn, err = d.DialContext(dialCtx, network, address)
-	}
-	if err != nil {
-		return nil, err
-	}
-	context.AfterFunc(ctx, func() { _ = conn.Close() })
-	return conn, nil
-}
-
 func (s *Sender) tlsConfig() *tls.Config {
-	if s.opts.TLSConfig != nil {
+	if s.opts.TLSConfig == nil {
+		return &tls.Config{ServerName: s.opts.Host, MinVersion: tls.VersionTLS12}
+	}
+	if s.opts.TLSConfig.ServerName != "" {
 		return s.opts.TLSConfig
 	}
-	return &tls.Config{ServerName: s.opts.Host, MinVersion: tls.VersionTLS12}
+	c := s.opts.TLSConfig.Clone()
+	c.ServerName = s.opts.Host
+	return c
 }
