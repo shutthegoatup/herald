@@ -545,7 +545,7 @@ func (q *Queries) LockEmailAddress(ctx context.Context, db DBTX, address string)
 }
 
 const lockEmailEvent = `-- name: LockEmailEvent :one
-SELECT id, provider, kind, email_id, recipient, status, detail, received_at, provider_suppressed,
+SELECT id, provider, kind, email_id, recipient, status, detail, occurred_at, received_at, provider_suppressed,
     coalesce($1::timestamptz, statement_timestamp())::timestamptz AS now
 FROM /* TEMPLATE: schema */email_event
 WHERE run_id = $2 AND applied_at IS NULL
@@ -565,6 +565,7 @@ type LockEmailEventRow struct {
 	Recipient          string
 	Status             *string
 	Detail             string
+	OccurredAt         *time.Time
 	ReceivedAt         time.Time
 	ProviderSuppressed bool
 	Now                time.Time
@@ -581,6 +582,7 @@ func (q *Queries) LockEmailEvent(ctx context.Context, db DBTX, arg LockEmailEven
 		&i.Recipient,
 		&i.Status,
 		&i.Detail,
+		&i.OccurredAt,
 		&i.ReceivedAt,
 		&i.ProviderSuppressed,
 		&i.Now,
@@ -751,6 +753,37 @@ type MarkEmailSendingParams struct {
 func (q *Queries) MarkEmailSending(ctx context.Context, db DBTX, arg MarkEmailSendingParams) error {
 	_, err := db.Exec(ctx, markEmailSending, arg.Now, arg.ID)
 	return err
+}
+
+const newerProviderWord = `-- name: NewerProviderWord :one
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */email_event AS v
+    WHERE v.recipient = $1 AND v.provider = $2 AND v.result = 'applied'
+        AND v.occurred_at > $3
+        AND CASE WHEN $4::boolean THEN v.provider_suppressed ELSE v.kind = 'reactivated' END
+)::boolean AS newer
+`
+
+type NewerProviderWordParams struct {
+	Recipient    string
+	Provider     string
+	OccurredAt   *time.Time
+	Reactivation bool
+}
+
+// Whether the provider said otherwise of the address since: a reactivation since it stopped
+// sending to it, or its stopping since a reactivation. Its webhooks come out of order, and
+// its own clock orders them.
+func (q *Queries) NewerProviderWord(ctx context.Context, db DBTX, arg NewerProviderWordParams) (bool, error) {
+	row := db.QueryRow(ctx, newerProviderWord,
+		arg.Recipient,
+		arg.Provider,
+		arg.OccurredAt,
+		arg.Reactivation,
+	)
+	var newer bool
+	err := row.Scan(&newer)
+	return newer, err
 }
 
 const pruneEmailEvents = `-- name: PruneEmailEvents :execrows

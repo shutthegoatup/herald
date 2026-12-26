@@ -780,13 +780,14 @@ func (p *providerSuppressions) Unsuppress(_ context.Context, addr string) error 
 
 func TestUnsuppressClearsTheProvidersFirst(t *testing.T) {
 	t.Parallel()
-	provider := &providerSuppressions{err: errors.New("provider down")}
+	down := errors.New("provider down")
+	provider := &providerSuppressions{err: down}
 	mt := newMailer(t, MailerConfig{ProviderSuppressions: provider})
 	const to = "ada@example.org"
 	if err := mt.Suppress(t.Context(), to, "asked"); err != nil {
 		t.Fatal(err)
 	}
-	if err := mt.Unsuppress(t.Context(), "Ada@Example.org"); err == nil || !strings.Contains(err.Error(), "provider down") {
+	if err := mt.Unsuppress(t.Context(), "Ada@Example.org"); !errors.Is(err, down) {
 		t.Errorf("Unsuppress with the provider down = %v, want its error", err)
 	}
 	if got := mt.suppressed(t, to); !slices.Equal(got, []SuppressionReason{SuppressedManual}) {
@@ -811,5 +812,59 @@ func TestUnsuppressClearsTheProvidersFirst(t *testing.T) {
 	}
 	if err := mt.ClearComplaint(t.Context(), "linus@example.org"); err != nil || len(provider.cleared) != 2 {
 		t.Errorf("ClearComplaint = %v, provider cleared %q; want herald's alone", err, provider.cleared)
+	}
+}
+
+// A provider's rejection, as of an address its account deactivated, is its word alone,
+// which its reactivation takes back.
+func TestAProvidersRejectionIsClearedByItsReactivation(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	ev := event(mt.accepted(t, to), to, EventRejected, "")
+	ev.ProviderSuppressed = true
+	mt.apply(t, ev)
+	if got := mt.suppressed(t, to); !slices.Equal(got, []SuppressionReason{SuppressedProvider}) {
+		t.Fatalf("suppressed %q, want the provider's", got)
+	}
+	mt.apply(t, event(EmailID{}, to, EventReactivated, ""))
+	if got := mt.suppressed(t, to); len(got) != 0 {
+		t.Errorf("after the reactivation: suppressed %q", got)
+	}
+}
+
+// The provider's webhooks come out of order: its own clock says which word is its latest.
+func TestTheProvidersLatestWordStands(t *testing.T) {
+	t.Parallel()
+	at := func(ev EmailEvent, h int) EmailEvent {
+		ev.OccurredAt = time.Date(2030, 1, 1, h, 0, 0, 0, time.UTC)
+		return ev
+	}
+	deactivation := func(mt mailerTest, to string, h int) EmailEvent {
+		ev := at(event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"), h)
+		ev.ProviderSuppressed = true
+		return ev
+	}
+	mt := newMailer(t, MailerConfig{})
+	// Reactivated at 2, of a deactivation at 1 that comes after it.
+	mt.apply(t, at(event(EmailID{}, "ada@example.org", EventReactivated, ""), 2))
+	mt.apply(t, deactivation(mt, "ada@example.org", 1))
+	if got := mt.suppressed(t, "ada@example.org"); len(got) != 0 {
+		t.Errorf("a deactivation older than the reactivation: suppressed %q", got)
+	}
+	// Deactivated at 2, and a reactivation of 1 comes after it.
+	mt.apply(t, deactivation(mt, "grace@example.org", 2))
+	mt.apply(t, at(event(EmailID{}, "grace@example.org", EventReactivated, ""), 1))
+	if got := mt.suppressed(t, "grace@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedProvider}) {
+		t.Errorf("a reactivation older than the deactivation: suppressed %q, want the provider's", got)
+	}
+	// In order, each stands.
+	mt.apply(t, at(event(EmailID{}, "grace@example.org", EventReactivated, ""), 3))
+	mt.apply(t, deactivation(mt, "linus@example.org", 1))
+	if got := mt.suppressed(t, "grace@example.org"); len(got) != 0 {
+		t.Errorf("a later reactivation: suppressed %q", got)
+	}
+	if got := mt.suppressed(t, "linus@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedProvider}) {
+		t.Errorf("another address's deactivation: suppressed %q", got)
 	}
 }

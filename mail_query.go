@@ -161,7 +161,8 @@ var ErrComplaint = errors.New("herald: the address's owner complained of email f
 // With MailerConfig.ProviderSuppressions it clears the provider's suppression first, as
 // herald's own may stand for it, and clears nothing of herald's if that fails: a relay
 // that won't send to the address would only make it bounce again. The provider's is
-// cleared even when herald held none.
+// cleared even when herald held none, which still returns ErrNotFound, and one the
+// provider keeps, as a complaint herald's ClearComplaint cleared, keeps all of herald's.
 func (m *Mailer) Unsuppress(ctx context.Context, addr string) error {
 	key, err := suppressionKey(addr)
 	if err != nil {

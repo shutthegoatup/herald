@@ -172,6 +172,7 @@ func TestOnlyAnAddressPostmarkDeactivatedIsSuppressedForIt(t *testing.T) {
 		`"Type":"SoftBounce","Inactive":null`:  false,
 		`"Type":"SoftBounce"`:                  false,
 		`"Type":"Unsubscribe","Inactive":true`: false,
+		`"Type":"ManuallyDeactivated"`:         true,
 	} {
 		if ev := parseOne(t, `{"RecordType":"Bounce","ID":1,"Email":"a@example.org",`+body+`}`); ev.ProviderSuppressed != want {
 			t.Errorf("%s: provider suppressed %t, want %t", body, ev.ProviderSuppressed, want)

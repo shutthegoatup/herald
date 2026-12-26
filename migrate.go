@@ -83,7 +83,7 @@ func schemaMigrations(schemaName string, sql *schemaSQL) ([]Migration, error) {
 }
 
 // Migrate creates or upgrades herald's schema. Racing calls are safe: one migrates and the rest find the work
-// done. It returns ErrSchemaVersion if the schema is newer than this version of herald
+// done. Each migration commits on its own: one that fails leaves those before it applied. It returns ErrSchemaVersion if the schema is newer than this version of herald
 // knows.
 func (c *Client) Migrate(ctx context.Context) error { return migrate(ctx, c.db, c.schema, c.sql) }
 
@@ -93,31 +93,39 @@ func migrate(ctx context.Context, db DB, schemaName string, sql *schemaSQL) erro
 		return err
 	}
 	schema := pgx.Identifier{schemaName}.Sanitize()
-	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "herald.migrate."+schemaName); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, createSchema(schema)); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, createMigrationTable(schema)); err != nil {
-			return err
-		}
-		var current int
-		if err := tx.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM "+schema+".migration").Scan(&current); err != nil {
-			return err
-		}
-		if current > len(all) {
-			return fmt.Errorf("%w: schema %q is at version %d, this herald knows %d", ErrSchemaVersion, schemaName, current, len(all))
-		}
-		for _, m := range all[current:] {
+	// Each migration commits on its own, so one can use an enum value an earlier one added,
+	// which Postgres refuses within the transaction that added it.
+	for {
+		var done bool
+		err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "herald.migrate."+schemaName); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, createSchema(schema)); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, createMigrationTable(schema)); err != nil {
+				return err
+			}
+			var current int
+			if err := tx.QueryRow(ctx, "SELECT coalesce(max(version), 0) FROM "+schema+".migration").Scan(&current); err != nil {
+				return err
+			}
+			if current > len(all) {
+				return fmt.Errorf("%w: schema %q is at version %d, this herald knows %d", ErrSchemaVersion, schemaName, current, len(all))
+			}
+			if done = current == len(all); done {
+				return nil
+			}
+			m := all[current]
 			if _, err := tx.Exec(ctx, sql.rewrite(m.sql)); err != nil {
 				return fmt.Errorf("herald: migration %d: %w", m.version, err)
 			}
-			if _, err := tx.Exec(ctx, "INSERT INTO "+schema+".migration (version) VALUES ($1)", m.version); err != nil {
-				return err
-			}
+			_, err := tx.Exec(ctx, "INSERT INTO "+schema+".migration (version) VALUES ($1)", m.version)
+			return err
+		})
+		if err != nil || done {
+			return err
 		}
-		return nil
-	})
+	}
 }

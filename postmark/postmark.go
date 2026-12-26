@@ -159,7 +159,7 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 		ev.Recipient, at = w.Email, w.BouncedAt
 		ev.Kind = bounceKind(w.Type)
 		// What unsubscribing means is the application's, whatever Postmark does of it.
-		ev.ProviderSuppressed = w.Inactive && ev.Kind != herald.EventUnsubscribed
+		ev.ProviderSuppressed = (w.Inactive || w.Type == "ManuallyDeactivated") && ev.Kind != herald.EventUnsubscribed
 		if w.RecordType == "SpamComplaint" {
 			ev.Kind = herald.EventComplaint
 		}

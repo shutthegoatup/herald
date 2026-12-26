@@ -21,7 +21,9 @@ type SuppressionsConfig struct {
 	// Token is the server's API token. Required.
 	Token string
 	// Stream is the message stream the server sends on. Default "outbound", the default
-	// transactional stream.
+	// transactional stream. Postmark suppresses an address on each stream apart, and herald
+	// across them all: a reactivation on any stream clears herald's suppression on
+	// Postmark's word.
 	Stream string
 	// URL is the API's. Default APIURL.
 	URL string

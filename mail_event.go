@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -390,10 +391,23 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 			return applying{}, err
 		}
 	}
+	if ev.ProviderSuppressed && reason == dbsqlc.EmailSuppressionReasonRejected {
+		// The provider's rejection is its word alone, which its reactivation takes back.
+		reason = dbsqlc.EmailSuppressionReasonProvider
+	}
 	reasons := []dbsqlc.EmailSuppressionReason{reason}
 	// The provider's word outlasts a suppression that a delivery clears.
 	if ev.ProviderSuppressed && (reason == "" || reason == dbsqlc.EmailSuppressionReasonSoftBounces) {
 		reasons = append(reasons, dbsqlc.EmailSuppressionReasonProvider)
+	}
+	if slices.Contains(reasons, dbsqlc.EmailSuppressionReasonProvider) {
+		reactivated, err := m.newerProviderWord(ctx, q, ev, false)
+		if err != nil {
+			return applying{}, err
+		}
+		if reactivated {
+			reasons = slices.DeleteFunc(reasons, func(r dbsqlc.EmailSuppressionReason) bool { return r == dbsqlc.EmailSuppressionReasonProvider })
+		}
 	}
 	var suppressed SuppressionReason
 	for _, r := range reasons {
@@ -422,16 +436,34 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 	return applying{result: dbsqlc.EmailEventResultApplied, kind: kind, counts: counts}, nil
 }
 
+// newerProviderWord says whether the provider has since said otherwise of the event's
+// address, by its own clock: stopped sending to it since a reactivation, or reactivated it
+// since it stopped. An event of no time is the provider's latest word.
+func (m *Mailer) newerProviderWord(ctx context.Context, q templated, ev dbsqlc.LockEmailEventRow, reactivation bool) (bool, error) {
+	if ev.OccurredAt == nil {
+		return false, nil
+	}
+	return m.queries.NewerProviderWord(ctx, q, dbsqlc.NewerProviderWordParams{
+		Recipient: ev.Recipient, Provider: ev.Provider, OccurredAt: ev.OccurredAt, Reactivation: reactivation,
+	})
+}
+
 // applyReactivation clears the address's suppression on the provider's word, whatever email
-// the event names.
+// the event names, unless the provider has stopped sending to it again since.
 func (m *Mailer) applyReactivation(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailEventRow) (applying, error) {
 	q := m.on(tx)
 	if err := m.queries.LockEmailAddress(ctx, q, ev.Recipient); err != nil {
 		return applying{}, err
 	}
-	n, err := m.queries.ClearProviderSuppression(ctx, q, ev.Recipient)
+	suppressed, err := m.newerProviderWord(ctx, q, ev, true)
 	if err != nil {
 		return applying{}, err
+	}
+	var n int64
+	if !suppressed {
+		if n, err = m.queries.ClearProviderSuppression(ctx, q, ev.Recipient); err != nil {
+			return applying{}, err
+		}
 	}
 	if m.hooks.OnEvent != nil {
 		applied := AppliedEvent{ID: EmailEventID(ev.ID), Kind: EventReactivated, Recipient: ev.Recipient, Detail: ev.Detail}
