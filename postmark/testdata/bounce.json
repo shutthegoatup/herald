@@ -1,0 +1,22 @@
+{
+  "RecordType": "Bounce",
+  "MessageStream": "outbound",
+  "ID": 692560173,
+  "Type": "HardBounce",
+  "TypeCode": 1,
+  "Name": "Hard bounce",
+  "Tag": "Test",
+  "MessageID": "883953f4-6105-42a2-a16a-77a8eac79483",
+  "Metadata": { "PropA": "some value", "herald-email": "0192d8a4-5b8e-7c1d-9e2f-3a4b5c6d7e8f" },
+  "ServerID": 23,
+  "Description": "The server was unable to deliver your message (ex: unknown user, mailbox not found).",
+  "Details": "smtp;550 5.1.1 The email account that you tried to reach does not exist.",
+  "Email": "margareth@nasa.com",
+  "From": "alanturing@computers.com",
+  "BouncedAt": "2026-11-05T16:33:54.9070259Z",
+  "DumpAvailable": true,
+  "Inactive": true,
+  "CanActivate": true,
+  "Subject": "Saying Hello!",
+  "Content": "<Full dump of bounce>"
+}

@@ -13,31 +13,25 @@ package smtp2go
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
+	"github.com/shutthegoatup/herald/internal/callback"
 )
 
 // Provider is the provider events from smtp2go are stored under.
 const Provider = "smtp2go"
-
-// maxBody bounds a webhook's body: one event, which carries no message content.
-const maxBody = 1 << 20
 
 // Recorder stores email events: a *herald.Mailer.
 type Recorder interface {
@@ -69,79 +63,15 @@ func Handler(r Recorder, cfg Config) (http.Handler, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return handler{recorder: r, secret: []byte(cfg.Secret), logger: cfg.Logger}, nil
-}
-
-type handler struct {
-	recorder Recorder
-	secret   []byte
-	logger   *slog.Logger
-}
-
-func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	if !h.authorized(r) {
-		h.logger.WarnContext(r.Context(), "smtp2go: a webhook without the secret was refused", "remote", r.RemoteAddr)
-		w.Header().Set("WWW-Authenticate", `Bearer, Basic realm="herald"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
-	if err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			http.Error(w, "too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "unreadable body", http.StatusBadRequest)
-		return
-	}
-	events, err := Parse(body)
-	if err != nil {
-		h.logger.WarnContext(r.Context(), "smtp2go: a webhook couldn't be read", "error", err)
-		if len(events) == 0 {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-	for _, ev := range events {
-		if _, err := h.recorder.RecordEvent(r.Context(), ev); err != nil {
-			h.logger.ErrorContext(r.Context(), "smtp2go: a webhook's event couldn't be stored, and smtp2go will send it again", "error", err)
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-			return
-		}
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
-// authorized says whether the request presents the secret, as a bearer token or the
-// password of basic credentials, comparing in constant time.
-func (h handler) authorized(r *http.Request) bool {
-	scheme, cred, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !ok {
-		return false
-	}
-	var presented []byte
-	switch strings.ToLower(scheme) {
-	case "bearer":
-		presented = []byte(strings.TrimSpace(cred))
-	case "basic":
-		dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(cred))
-		if err != nil {
-			return false
-		}
-		_, pass, ok := strings.Cut(string(dec), ":")
-		if !ok {
-			return false
-		}
-		presented = []byte(pass)
-	default:
-		return false
-	}
-	return subtle.ConstantTimeCompare(presented, h.secret) == 1
+	secret := []byte(cfg.Secret)
+	return callback.Handler{
+		Provider: Provider, Recorder: r, Parse: Parse, Logger: cfg.Logger,
+		Challenge: `Bearer, Basic realm="herald"`,
+		Authorized: func(r *http.Request) bool {
+			_, presented, ok := callback.Credentials(r)
+			return ok && callback.Equal(presented, secret)
+		},
+	}, nil
 }
 
 // ErrPayload is a webhook body that isn't one.
@@ -266,7 +196,7 @@ func (f fields) event() (herald.EmailEvent, bool, error) {
 	if ev.Recipient == "" {
 		return herald.EmailEvent{}, false, fmt.Errorf("%w: no rcpt", ErrPayload)
 	}
-	ev.Status = replyStatus(ev.Detail)
+	ev.Status, _ = email.ReplyStatus(ev.Detail)
 	// smtp2go says only "hard" or "soft"; one it doesn't classify is read from its status.
 	if ev.Kind == herald.EventSoftBounce && f["bounce"] == "" && ev.Status.Permanent() {
 		ev.Kind = herald.EventHardBounce
@@ -289,21 +219,6 @@ func emailID(messageID string) herald.EmailID {
 		return herald.EmailID{}
 	}
 	return id
-}
-
-// statusAfterCode finds an enhanced status code that follows a reply code of its class, as
-// in "550 5.1.1 user unknown" or "550-5.1.1", and not one anywhere in the text, such as in
-// an address or a version.
-var statusAfterCode = regexp.MustCompile(`(?:^|[^\d.])([245])\d\d[ -]"?([245]\.\d{1,3}\.\d{1,3})(?:[^\d.]|$)`)
-
-func replyStatus(text string) email.Status {
-	for _, m := range statusAfterCode.FindAllStringSubmatch(text, -1) {
-		if m[1] == m[2][:1] {
-			st, _ := email.ParseStatus(m[2])
-			return st
-		}
-	}
-	return email.Status{}
 }
 
 // parseTime reads the event's time, in whichever of the forms smtp2go may send it; zero if

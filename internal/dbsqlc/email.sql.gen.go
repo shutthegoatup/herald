@@ -411,9 +411,9 @@ func (q *Queries) InsertEmail(ctx context.Context, db DBTX, arg InsertEmailParam
 const insertEmailEvent = `-- name: InsertEmailEvent :one
 WITH i AS (
     INSERT INTO /* TEMPLATE: schema */email_event
-        (id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload, run_id, received_at)
+        (id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload, run_id, received_at, provider_suppressed)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-        $9, $10, $11, coalesce($12::timestamptz, statement_timestamp()))
+        $9, $10, $11, coalesce($12::timestamptz, statement_timestamp()), $13)
     ON CONFLICT (provider, key) DO NOTHING
     RETURNING 1
 )
@@ -421,18 +421,19 @@ SELECT EXISTS (SELECT 1 FROM i)::boolean AS stored
 `
 
 type InsertEmailEventParams struct {
-	ID         uuid.UUID
-	Provider   string
-	Key        string
-	Kind       EmailEventKind
-	EmailID    *uuid.UUID
-	Recipient  string
-	Status     *string
-	Detail     string
-	OccurredAt *time.Time
-	Payload    []byte
-	RunID      uuid.UUID
-	Now        *time.Time
+	ID                 uuid.UUID
+	Provider           string
+	Key                string
+	Kind               EmailEventKind
+	EmailID            *uuid.UUID
+	Recipient          string
+	Status             *string
+	Detail             string
+	OccurredAt         *time.Time
+	Payload            []byte
+	RunID              uuid.UUID
+	Now                *time.Time
+	ProviderSuppressed bool
 }
 
 // Stores the event, unless the provider sent it before. Returns whether it is new.
@@ -450,6 +451,7 @@ func (q *Queries) InsertEmailEvent(ctx context.Context, db DBTX, arg InsertEmail
 		arg.Payload,
 		arg.RunID,
 		arg.Now,
+		arg.ProviderSuppressed,
 	)
 	var stored bool
 	err := row.Scan(&stored)
@@ -458,7 +460,7 @@ func (q *Queries) InsertEmailEvent(ctx context.Context, db DBTX, arg InsertEmail
 
 const listEmailEvents = `-- name: ListEmailEvents :many
 SELECT v.id, v.provider, v.kind, v.recipient, v.status, v.detail, v.occurred_at, v.payload,
-    v.received_at, v.applied_at, v.result
+    v.received_at, v.applied_at, v.result, v.provider_suppressed
 FROM /* TEMPLATE: schema */email_event AS v
 JOIN /* TEMPLATE: schema */email AS e ON e.id = v.email_id
 WHERE e.tenant = $1 AND e.id = $2
@@ -471,17 +473,18 @@ type ListEmailEventsParams struct {
 }
 
 type ListEmailEventsRow struct {
-	ID         uuid.UUID
-	Provider   string
-	Kind       EmailEventKind
-	Recipient  string
-	Status     *string
-	Detail     string
-	OccurredAt *time.Time
-	Payload    []byte
-	ReceivedAt time.Time
-	AppliedAt  *time.Time
-	Result     *EmailEventResult
+	ID                 uuid.UUID
+	Provider           string
+	Kind               EmailEventKind
+	Recipient          string
+	Status             *string
+	Detail             string
+	OccurredAt         *time.Time
+	Payload            []byte
+	ReceivedAt         time.Time
+	AppliedAt          *time.Time
+	Result             *EmailEventResult
+	ProviderSuppressed bool
 }
 
 // The tenant's email's events, in the order they came.
@@ -506,6 +509,7 @@ func (q *Queries) ListEmailEvents(ctx context.Context, db DBTX, arg ListEmailEve
 			&i.ReceivedAt,
 			&i.AppliedAt,
 			&i.Result,
+			&i.ProviderSuppressed,
 		); err != nil {
 			return nil, err
 		}
@@ -529,7 +533,7 @@ func (q *Queries) LockEmailAddress(ctx context.Context, db DBTX, address string)
 }
 
 const lockEmailEvent = `-- name: LockEmailEvent :one
-SELECT id, provider, kind, email_id, recipient, status, detail, received_at,
+SELECT id, provider, kind, email_id, recipient, status, detail, received_at, provider_suppressed,
     coalesce($1::timestamptz, statement_timestamp())::timestamptz AS now
 FROM /* TEMPLATE: schema */email_event
 WHERE run_id = $2 AND applied_at IS NULL
@@ -542,15 +546,16 @@ type LockEmailEventParams struct {
 }
 
 type LockEmailEventRow struct {
-	ID         uuid.UUID
-	Provider   string
-	Kind       EmailEventKind
-	EmailID    *uuid.UUID
-	Recipient  string
-	Status     *string
-	Detail     string
-	ReceivedAt time.Time
-	Now        time.Time
+	ID                 uuid.UUID
+	Provider           string
+	Kind               EmailEventKind
+	EmailID            *uuid.UUID
+	Recipient          string
+	Status             *string
+	Detail             string
+	ReceivedAt         time.Time
+	ProviderSuppressed bool
+	Now                time.Time
 }
 
 func (q *Queries) LockEmailEvent(ctx context.Context, db DBTX, arg LockEmailEventParams) (LockEmailEventRow, error) {
@@ -565,6 +570,7 @@ func (q *Queries) LockEmailEvent(ctx context.Context, db DBTX, arg LockEmailEven
 		&i.Status,
 		&i.Detail,
 		&i.ReceivedAt,
+		&i.ProviderSuppressed,
 		&i.Now,
 	)
 	return i, err

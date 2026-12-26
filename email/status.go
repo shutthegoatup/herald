@@ -122,3 +122,19 @@ func (s Status) Cause() Cause {
 	}
 	return CauseUnknown
 }
+
+// replyStatusPattern finds an enhanced status code that follows a reply code of its class,
+// as in "550 5.1.1 user unknown" or "550-5.1.1", and not one anywhere in the text, such as
+// in an address or a version.
+var replyStatusPattern = regexp.MustCompile(`(?:^|[^\d.])([245])\d\d[ -]"?([245]\.\d{1,3}\.\d{1,3})(?:[^\d.]|$)`)
+
+// ReplyStatus finds the enhanced status code of the first SMTP reply quoted in text, as a
+// provider's account of a bounce quotes the receiving server's.
+func ReplyStatus(text string) (Status, bool) {
+	for _, m := range replyStatusPattern.FindAllStringSubmatch(text, -1) {
+		if m[1] == m[2][:1] {
+			return ParseStatus(m[2])
+		}
+	}
+	return Status{}, false
+}

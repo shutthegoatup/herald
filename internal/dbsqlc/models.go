@@ -525,21 +525,22 @@ type Email struct {
 }
 
 type EmailEvent struct {
-	ID         uuid.UUID
-	Provider   string
-	Key        string
-	Kind       EmailEventKind
-	EmailID    *uuid.UUID
-	Recipient  string
-	Status     *string
-	Detail     string
-	OccurredAt *time.Time
-	Payload    []byte
-	RunID      uuid.UUID
-	ReceivedAt time.Time
-	AppliedAt  *time.Time
-	Result     *EmailEventResult
-	Counts     bool
+	ID                 uuid.UUID
+	Provider           string
+	Key                string
+	Kind               EmailEventKind
+	EmailID            *uuid.UUID
+	Recipient          string
+	Status             *string
+	Detail             string
+	OccurredAt         *time.Time
+	Payload            []byte
+	RunID              uuid.UUID
+	ReceivedAt         time.Time
+	AppliedAt          *time.Time
+	Result             *EmailEventResult
+	Counts             bool
+	ProviderSuppressed bool
 }
 
 type EmailRelay struct {
