@@ -242,6 +242,20 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		}
 		return Prepared{}, cause
 	}
+	if d.HeldUntil != nil && !d.Test && EndpointState(d.EndpointState) == EndpointEnabled {
+		// Released over as long again, so a backlog doesn't all come back at once.
+		if held := d.HeldUntil.Sub(d.Now); held > 0 {
+			wait := held + rand.N(held)
+			// The receiver's hold is no fault of herald's: the fault clock starts again once
+			// the delivery is released from it.
+			if since != nil {
+				if err := c.queries.HoldFaultClock(ctx, c.conn(), dbsqlc.HoldFaultClockParams{RunID: uuid.UUID(run), Attempts: d.Attempts, Released: d.Now.Add(wait)}); err != nil {
+					return fault(err)
+				}
+			}
+			return settled(Next{Kind: Wait, After: wait})
+		}
+	}
 	if d.PostedAt != nil {
 		if pastLimit {
 			return abandon(errUnrecorded)
@@ -249,12 +263,6 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		// Sent again, as at least once demands, but further apart each time.
 		if wait := unrecordedWait(d.Unrecorded) - d.Now.Sub(*d.PostedAt); wait > 0 {
 			return settled(Next{Kind: Wait, After: wait})
-		}
-	}
-	if d.HeldUntil != nil && !d.Test && EndpointState(d.EndpointState) == EndpointEnabled {
-		// Released over as long again, so a backlog doesn't all come back at once.
-		if held := d.HeldUntil.Sub(d.Now); held > 0 {
-			return settled(Next{Kind: Wait, After: held + rand.N(held)})
 		}
 	}
 	if !d.Test && c.hooks.StillWanted != nil {

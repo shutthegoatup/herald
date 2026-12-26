@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -363,5 +364,79 @@ func TestADisabledEndpointsDeliveriesFailWithoutWaitingOutItsHold(t *testing.T) 
 	var holds int
 	if err := pool(t).QueryRow(ctx, "SELECT holds FROM "+c.Schema()+".endpoint").Scan(&holds); err != nil || holds != 0 {
 		t.Errorf("%d holds after enabling, %v; want them forgotten", holds, err)
+	}
+}
+
+// A receiver asking herald to wait is no fault of herald's: an attempt sent and never
+// recorded, then held up by its endpoint's hold for longer than FaultLimit, is sent again
+// once the hold ends.
+func TestAHoldDoesntCountTowardsFaultLimit(t *testing.T) {
+	t.Parallel()
+	// A FaultLimit shorter than the hold's release, spread over as long again as the hold.
+	c, clock := newDeliveryClient(t, Config{FaultLimit: time.Minute})
+	r := newReceiver(t, always(http.StatusOK))
+	createAt(t, c, "t", r.URL, AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	prepared(t, c, deliveryOf(t, c, id).RunID) // sent, as far as herald knows, and never recorded
+	if _, err := pool(t).Exec(t.Context(), "UPDATE "+c.Schema()+".endpoint SET held_until = $1, holds = 1", clock.Now().Add(defaultFaultLimit)); err != nil {
+		t.Fatal(err)
+	}
+	took := runUntilSettled(t, c, clock, id)
+	if d := deliveryOf(t, c, id); d.Status != "delivered" || r.count() != 1 {
+		t.Errorf("delivery %+v after %v, %d requests; want it sent again once the hold ended, and delivered", d, took, r.count())
+	}
+}
+
+// A new URL is a new receiver: the deliveries that failed at the old one start their
+// schedule again there, now, in a new run.
+func TestANewURLStartsTheScheduleAgain(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newDeliveryClient(t, Config{})
+	old := newReceiver(t, always(http.StatusInternalServerError))
+	var broken atomic.Bool
+	fixed := newReceiver(t, func(int) (int, string) {
+		if broken.Load() {
+			return http.StatusInternalServerError, ""
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := createAt(t, c, "t", old.URL, AllEvents)
+	retrying, fresh := publish(t, c, "t", "a", nil), publish(t, c, "t", "a", nil)
+	var first time.Duration
+	for i := range 3 {
+		v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, retrying).RunID))
+		if err != nil || v.Kind != Retry {
+			t.Fatalf("at the old URL: %+v, %v; want a retry", v, err)
+		}
+		if i == 0 {
+			first = v.After
+		}
+		clock.Advance(v.After)
+	}
+	before, untried := deliveryOf(t, c, retrying), deliveryOf(t, c, fresh)
+	if _, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: e.URL, Description: "renamed", EventTypes: e.EventTypes}); err != nil {
+		t.Fatal(err)
+	}
+	if d := deliveryOf(t, c, retrying); d.RunID != before.RunID {
+		t.Errorf("the same URL started a new run: %+v", d)
+	}
+	if _, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: fixed.URL, EventTypes: e.EventTypes}); err != nil {
+		t.Fatal(err)
+	}
+	moved := deliveryOf(t, c, retrying)
+	if moved.RunID == before.RunID || !moved.NextAttemptAt.Equal(clock.Now()) || moved.Attempts != 3 {
+		t.Fatalf("after a new URL: %+v, want a new run due now, its attempts kept", moved)
+	}
+	if d := deliveryOf(t, c, fresh); d.RunID != untried.RunID {
+		t.Errorf("a delivery yet to fail at the old URL started a new run: %+v", d)
+	}
+	if v, err := attemptOnce(ctx, c, RunID(before.RunID)); err != nil || v.Kind != Done {
+		t.Errorf("the old run: %+v, %v; want it done", v, err)
+	}
+	// Failing at the new URL, its schedule is from the start: the first retry's wait.
+	broken.Store(true)
+	if v, err := attemptOnce(ctx, c, RunID(moved.RunID)); err != nil || v.Kind != Retry || v.After != first {
+		t.Errorf("failing at the new URL: %+v, %v; want the schedule's first wait, %v", v, err, first)
 	}
 }

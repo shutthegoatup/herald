@@ -5,6 +5,11 @@
 // when a worker dies mid-attempt. River has no dead-letter queue, and its rescuer discards
 // a job stuck that often without telling anyone, so a periodic sweep hands every attempt
 // River discarded, or that was cancelled, to herald's Abandon.
+//
+// River times a snooze by the worker's clock, where herald times its waits by the
+// database's: a worker whose clock is behind runs a wait late by as much, and one whose
+// clock is ahead runs it early, when herald waits out the rest. Keep the workers' clocks
+// set, as NTP does.
 package heraldriver
 
 import (

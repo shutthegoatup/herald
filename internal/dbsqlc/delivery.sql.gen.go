@@ -465,6 +465,27 @@ func (q *Queries) HoldEndpoint(ctx context.Context, db DBTX, arg HoldEndpointPar
 	return err
 }
 
+const holdFaultClock = `-- name: HoldFaultClock :exec
+UPDATE /* TEMPLATE: schema */delivery SET
+    faulting_since = greatest(coalesce(faulting_since, posted_at), $1::timestamptz)
+WHERE run_id = $2 AND status = 'queued' AND attempts = $3
+    AND coalesce(faulting_since, posted_at) IS NOT NULL
+`
+
+type HoldFaultClockParams struct {
+	Released time.Time
+	RunID    uuid.UUID
+	Attempts int32
+}
+
+// Starts the delivery's fault clock again when it is released from its endpoint's hold,
+// which is no fault of herald's, if it is running: as for an attempt sent and never
+// recorded.
+func (q *Queries) HoldFaultClock(ctx context.Context, db DBTX, arg HoldFaultClockParams) error {
+	_, err := db.Exec(ctx, holdFaultClock, arg.Released, arg.RunID, arg.Attempts)
+	return err
+}
+
 const insertAttempt = `-- name: InsertAttempt :exec
 INSERT INTO /* TEMPLATE: schema */attempt (delivery_id, n, started_at, duration, outcome, http_status, error, body)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)

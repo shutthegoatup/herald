@@ -231,6 +231,15 @@ SELECT key FROM /* TEMPLATE: schema */ticket_key;
 UPDATE /* TEMPLATE: schema */delivery SET faulting_since = coalesce(faulting_since, posted_at, @now)
 WHERE run_id = @run_id AND status = 'queued' AND attempts = @attempts;
 
+-- name: HoldFaultClock :exec
+-- Starts the delivery's fault clock again when it is released from its endpoint's hold,
+-- which is no fault of herald's, if it is running: as for an attempt sent and never
+-- recorded.
+UPDATE /* TEMPLATE: schema */delivery SET
+    faulting_since = greatest(coalesce(faulting_since, posted_at), @released::timestamptz)
+WHERE run_id = @run_id AND status = 'queued' AND attempts = @attempts
+    AND coalesce(faulting_since, posted_at) IS NOT NULL;
+
 -- name: MarkPosting :execrows
 -- Marks the delivery as sent before it is: if the attempt is never recorded, the next run
 -- knows. An earlier attempt never recorded starts the fault clock, and counts.

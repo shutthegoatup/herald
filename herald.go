@@ -139,7 +139,8 @@ type Config struct {
 	// then its queue waits FaultWait between runs and counts nothing, so an outage shorter
 	// than this delivers late, not never; past it, the delivery is abandoned at its next run.
 	// An outage that keeps herald from reading the delivery at all starts no clock, unless
-	// an attempt was in flight as it began. Writes
+	// an attempt was in flight as it began; an endpoint's hold starts it again at its end,
+	// as the receiver's asking to wait is no fault of herald's. Writes
 	// herald makes in an application's transaction, through With, go with it if it rolls
 	// back. Default 24 hours. Negative never abandons one.
 	FaultLimit time.Duration

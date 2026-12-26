@@ -76,6 +76,15 @@ WHERE d.endpoint_id = @id
 ORDER BY d.id
 FOR UPDATE OF d;
 
+-- name: LockEndpointRetries :many
+-- The endpoint's deliveries part way through their schedule, if the URL is a new one: locked
+-- before the endpoint, as an attempt's record takes them.
+SELECT d.id FROM /* TEMPLATE: schema */delivery AS d
+WHERE d.endpoint_id = @id AND d.status = 'queued' AND d.attempts > d.round_base
+    AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = @id AND e.tenant = @tenant AND e.url <> @url)
+ORDER BY d.id
+FOR UPDATE OF d;
+
 -- name: DeleteEndpoint :execrows
 DELETE FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant;
 

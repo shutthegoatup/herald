@@ -282,6 +282,42 @@ func (q *Queries) LockEndpointDeliveries(ctx context.Context, db DBTX, arg LockE
 	return err
 }
 
+const lockEndpointRetries = `-- name: LockEndpointRetries :many
+SELECT d.id FROM /* TEMPLATE: schema */delivery AS d
+WHERE d.endpoint_id = $1 AND d.status = 'queued' AND d.attempts > d.round_base
+    AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $2 AND e.url <> $3)
+ORDER BY d.id
+FOR UPDATE OF d
+`
+
+type LockEndpointRetriesParams struct {
+	ID     uuid.UUID
+	Tenant string
+	Url    string
+}
+
+// The endpoint's deliveries part way through their schedule, if the URL is a new one: locked
+// before the endpoint, as an attempt's record takes them.
+func (q *Queries) LockEndpointRetries(ctx context.Context, db DBTX, arg LockEndpointRetriesParams) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, lockEndpointRetries, arg.ID, arg.Tenant, arg.Url)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const updateEndpoint = `-- name: UpdateEndpoint :one
 WITH clock AS (
     SELECT coalesce($6::timestamptz, statement_timestamp()) AS now

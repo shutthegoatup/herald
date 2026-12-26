@@ -225,7 +225,9 @@ func (c *Client) ListEndpoints(ctx context.Context, tenant Tenant, after Endpoin
 }
 
 // UpdateEndpoint replaces what the application set on the endpoint. Its state and
-// secrets are unchanged.
+// secrets are unchanged. A new URL is a new receiver: the endpoint's failures and hold are
+// forgotten, and each delivery that failed at the old URL and is still to be retried is
+// sent now, in a new run, with the schedule from its start.
 func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointID, in EndpointInput) (Endpoint, error) {
 	if !tenant.valid() {
 		return Endpoint{}, ErrNotFound
@@ -234,14 +236,29 @@ func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 	if err != nil {
 		return Endpoint{}, err
 	}
-	return found(c.queries.UpdateEndpoint(ctx, c.conn(), dbsqlc.UpdateEndpointParams{
-		ID:          uuid.UUID(id),
-		Tenant:      string(tenant),
-		Url:         in.URL,
-		Description: in.Description,
-		EventTypes:  types,
-		Now:         c.clock(),
-	}))
+	var out Endpoint
+	err = c.inTx(ctx, func(tx pgx.Tx) error {
+		retries, err := c.queries.LockEndpointRetries(ctx, c.on(tx), dbsqlc.LockEndpointRetriesParams{ID: uuid.UUID(id), Tenant: string(tenant), Url: in.URL})
+		if err != nil {
+			return err
+		}
+		if out, err = found(c.queries.UpdateEndpoint(ctx, c.on(tx), dbsqlc.UpdateEndpointParams{
+			ID:          uuid.UUID(id),
+			Tenant:      string(tenant),
+			Url:         in.URL,
+			Description: in.Description,
+			EventTypes:  types,
+			Now:         c.clock(),
+		})); err != nil {
+			return err
+		}
+		// A new URL is a new receiver: what failed at the old one starts its schedule again.
+		return c.requeue(ctx, tx, retries)
+	})
+	if err != nil {
+		return Endpoint{}, err
+	}
+	return out, nil
 }
 
 // DisableEndpoint stops sending to an enabled endpoint. One herald disabled already keeps
