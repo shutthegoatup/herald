@@ -105,7 +105,7 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 }
 
 // NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.EventQueue,
-// whose workers are registered with Mailer.Events. Its queue defaults to
+// whose workers are registered with Mailer.EventApplier. Its queue defaults to
 // "herald_email_events".
 func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {

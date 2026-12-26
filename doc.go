@@ -37,10 +37,11 @@
 // What the relay says after accepting an email comes as an [EmailEvent], read from its
 // callback by a provider's package, [github.com/shutthegoatup/herald/smtp2go] or
 // [github.com/shutthegoatup/herald/postmark].
-// [Mailer.RecordEvent] stores each once, and the workers of MailerConfig.EventQueue apply it,
-// through [Mailer.Events]: the email moves only towards its worst outcome, the address is
-// suppressed as the event says, and MailerHooks.OnEventApplied is told. An address is
-// suppressed once for each reason, and is sent to again only when each is cleared.
+// [Mailer.RecordEvent] stores each once, and the workers of MailerConfig.EventQueue apply
+// it, through [Mailer.EventApplier]: the email moves only towards its worst outcome, the
+// address is suppressed as the event says, and MailerHooks.OnEventApplied is told. An
+// address is suppressed once for each reason, and is sent to again only when each is
+// cleared.
 //
 // A callback can be lost. [Mailer.Sweep], called every few minutes, asks the provider
 // through MailerConfig.Lookup what came of each email accepted or unknown with no outcome,

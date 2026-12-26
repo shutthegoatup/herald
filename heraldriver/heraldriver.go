@@ -142,7 +142,7 @@ func NewEmail(client *river.Client[pgx.Tx], cfg Config) *Queue {
 }
 
 // NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.EventQueue,
-// whose workers are registered with Mailer.Events. Its jobs are herald.email.event and
+// whose workers are registered with Mailer.EventApplier. Its jobs are herald.email.event and
 // herald.email.event.sweep, and its queue defaults to "herald_email_events".
 func NewEmailEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	if cfg.Queue == "" {
