@@ -146,6 +146,141 @@ func (ns NullDeliveryStatus) Value() (driver.Value, error) {
 	return string(ns.DeliveryStatus), nil
 }
 
+type EmailBounce string
+
+const (
+	EmailBounceSoft EmailBounce = "soft"
+	EmailBounceHard EmailBounce = "hard"
+)
+
+func (e *EmailBounce) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailBounce(s)
+	case string:
+		*e = EmailBounce(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailBounce: %T", src)
+	}
+	return nil
+}
+
+type NullEmailBounce struct {
+	EmailBounce EmailBounce
+	Valid       bool // Valid is true if EmailBounce is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailBounce) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailBounce, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailBounce.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailBounce) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailBounce), nil
+}
+
+type EmailEventKind string
+
+const (
+	EmailEventKindDelivered    EmailEventKind = "delivered"
+	EmailEventKindHardBounce   EmailEventKind = "hard_bounce"
+	EmailEventKindSoftBounce   EmailEventKind = "soft_bounce"
+	EmailEventKindComplaint    EmailEventKind = "complaint"
+	EmailEventKindRejected     EmailEventKind = "rejected"
+	EmailEventKindUnsubscribed EmailEventKind = "unsubscribed"
+	EmailEventKindOther        EmailEventKind = "other"
+)
+
+func (e *EmailEventKind) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailEventKind(s)
+	case string:
+		*e = EmailEventKind(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailEventKind: %T", src)
+	}
+	return nil
+}
+
+type NullEmailEventKind struct {
+	EmailEventKind EmailEventKind
+	Valid          bool // Valid is true if EmailEventKind is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailEventKind) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailEventKind, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailEventKind.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailEventKind) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailEventKind), nil
+}
+
+type EmailEventResult string
+
+const (
+	EmailEventResultApplied    EmailEventResult = "applied"
+	EmailEventResultUnmatched  EmailEventResult = "unmatched"
+	EmailEventResultMismatched EmailEventResult = "mismatched"
+	EmailEventResultUnsent     EmailEventResult = "unsent"
+	EmailEventResultIgnored    EmailEventResult = "ignored"
+	EmailEventResultAbandoned  EmailEventResult = "abandoned"
+)
+
+func (e *EmailEventResult) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailEventResult(s)
+	case string:
+		*e = EmailEventResult(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailEventResult: %T", src)
+	}
+	return nil
+}
+
+type NullEmailEventResult struct {
+	EmailEventResult EmailEventResult
+	Valid            bool // Valid is true if EmailEventResult is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailEventResult) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailEventResult, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailEventResult.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailEventResult) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailEventResult), nil
+}
+
 type EmailFailure string
 
 const (
@@ -386,6 +521,24 @@ type Email struct {
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 	AcceptedAt    *time.Time
+	Bounce        *EmailBounce
+}
+
+type EmailEvent struct {
+	ID         uuid.UUID
+	Provider   string
+	Key        string
+	Kind       EmailEventKind
+	EmailID    *uuid.UUID
+	Recipient  string
+	Status     *string
+	Detail     string
+	OccurredAt *time.Time
+	Payload    []byte
+	RunID      uuid.UUID
+	ReceivedAt time.Time
+	AppliedAt  *time.Time
+	Result     *EmailEventResult
 }
 
 type EmailRelay struct {

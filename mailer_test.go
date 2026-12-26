@@ -56,6 +56,7 @@ type mailerLog struct {
 	failed, unknown []SettledEmail
 	held            []Relay
 	recovered       int
+	events          []AppliedEvent
 }
 
 func (l *mailerLog) hooks() MailerHooks {
@@ -84,12 +85,19 @@ func (l *mailerLog) hooks() MailerHooks {
 			l.recovered++
 			return nil
 		},
+		OnEvent: func(_ context.Context, _ pgx.Tx, e AppliedEvent) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.events = append(l.events, e)
+			return nil
+		},
 	}
 }
 
 type mailerTest struct {
 	*Mailer
 	queue  *fakeQueue
+	events *fakeQueue
 	sender *scriptedSender
 	clock  *testClock
 	log    *mailerLog
@@ -98,11 +106,11 @@ type mailerTest struct {
 func newMailer(t testing.TB, cfg MailerConfig) mailerTest {
 	t.Helper()
 	p := pool(t)
-	mt := mailerTest{queue: &fakeQueue{}, sender: &scriptedSender{}, clock: &testClock{now: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}, log: &mailerLog{}}
+	mt := mailerTest{queue: &fakeQueue{}, events: &fakeQueue{}, sender: &scriptedSender{}, clock: &testClock{now: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}, log: &mailerLog{}}
 	if cfg.Schema == "" {
 		cfg.Schema = fmt.Sprintf("herald_test_%x", rand.Uint64())
 	}
-	cfg.Queue, cfg.Now, cfg.Logger = mt.queue, mt.clock.Now, quiet
+	cfg.Queue, cfg.Events, cfg.Now, cfg.Logger = mt.queue, mt.events, mt.clock.Now, quiet
 	if cfg.Sender == nil {
 		cfg.Sender = mt.sender
 	}

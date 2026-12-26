@@ -31,6 +31,11 @@ type MailerConfig struct {
 
 	Sender MailSender
 
+	// Events applies the relay's events that RecordEvent stores, as bounces and
+	// complaints: a Queue of its own, so they don't wait behind sends, or share their rate
+	// limit. Required to record events.
+	Events Queue
+
 	// Retry is how long to wait after each send the relay defers before sending again.
 	// Nil is DefaultEmailRetry: about three days in all. An email deferred once more fails
 	// as exhausted.
@@ -85,6 +90,12 @@ type MailerHooks struct {
 	// OnRelayRecovered is told when a held relay next accepts an email, ending the spell
 	// OnRelayHeld told of.
 	OnRelayRecovered func(ctx context.Context, tx pgx.Tx) error
+
+	// OnEvent is told of each event the relay sent of an email herald sent, once applied:
+	// what the email is now, and whether its address was suppressed for it. A bounce whose
+	// status has email.CausePolicy is the sender's reputation, not the address: herald
+	// suppresses nothing for it, and an application would alert whoever sends.
+	OnEvent func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error
 }
 
 // SettledEmail is an email a hook is told of, as it is settled.
@@ -138,6 +149,7 @@ type Mailer struct {
 	schema    string
 	sql       *schemaSQL
 	queue     Queue
+	events    Queue
 	sender    MailSender
 	retry     []time.Duration
 	sendLimit time.Duration
@@ -189,7 +201,7 @@ func NewMailer(db DB, cfg MailerConfig) (*Mailer, error) {
 	}
 	return &Mailer{
 		db: db, queries: dbsqlc.New(), schema: cfg.Schema, sql: newSchemaSQL(cfg.Schema),
-		queue: cfg.Queue, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
+		queue: cfg.Queue, events: cfg.Events, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
 		grace: cfg.ShutdownGrace, retention: cfg.Retention, logger: cfg.Logger, hooks: cfg.Hooks,
 		now: cfg.Now,
 	}, nil

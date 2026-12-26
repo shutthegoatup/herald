@@ -85,12 +85,28 @@ UPDATE /* TEMPLATE: schema */email SET
 WHERE id = @id;
 
 -- name: SuppressEmailAddress :execrows
-INSERT INTO /* TEMPLATE: schema */email_suppression (address, reason, email_id, detail, created_at)
+-- Suppresses the address, unless it is already: a complaint replaces any other reason, as
+-- it is the one the person gave, and is never replaced.
+INSERT INTO /* TEMPLATE: schema */email_suppression AS s (address, reason, email_id, detail, created_at)
 VALUES (@address, @reason, sqlc.narg('email_id'), @detail, coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()))
-ON CONFLICT (address) DO NOTHING;
+ON CONFLICT (address) DO UPDATE SET
+    reason = excluded.reason, email_id = excluded.email_id, detail = excluded.detail, created_at = excluded.created_at
+WHERE excluded.reason = 'complaint' AND s.reason <> 'complaint';
 
--- name: UnsuppressEmailAddress :execrows
-DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = @address;
+-- name: UnsuppressEmailAddress :one
+-- Clears the address's suppression, a complaint only when complaints is true. Returns the
+-- reason it was suppressed for, cleared or not.
+WITH s AS (
+    SELECT o.address, o.reason FROM /* TEMPLATE: schema */email_suppression AS o WHERE o.address = @address FOR UPDATE
+), d AS (
+    DELETE FROM /* TEMPLATE: schema */email_suppression AS x
+    USING s WHERE x.address = s.address AND (s.reason <> 'complaint' OR @complaints::boolean)
+    RETURNING x.address
+)
+SELECT s.reason, EXISTS (SELECT 1 FROM d) AS cleared FROM s;
+
+-- name: ClearSoftBounceSuppression :exec
+DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = @address AND reason = 'soft_bounces';
 
 -- name: EmailSuppression :one
 SELECT address, reason, email_id, detail, created_at
@@ -126,7 +142,7 @@ WHERE id AND held_since IS NOT NULL;
 SELECT held_until, holds, held_since, last_error FROM /* TEMPLATE: schema */email_relay WHERE id;
 
 -- name: GetEmail :one
-SELECT id, tenant, recipient, subject, state, failure, attempts, next_attempt_at, sending_at,
+SELECT id, tenant, recipient, subject, state, failure, bounce, attempts, next_attempt_at, sending_at,
     not_after, code, status, step, response, error, created_at, updated_at, accepted_at
 FROM /* TEMPLATE: schema */email
 WHERE tenant = @tenant AND id = @id;
@@ -153,5 +169,84 @@ WHERE d.id IN (
     WHERE o.created_at < coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) - sqlc.arg('retention')::interval
         AND o.state <> 'queued'
     ORDER BY o.created_at
+    LIMIT @max
+);
+
+-- name: InsertEmailEvent :one
+-- Stores the event, unless the provider sent it before. Returns whether it is new.
+WITH i AS (
+    INSERT INTO /* TEMPLATE: schema */email_event
+        (id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload, run_id, received_at)
+    VALUES (@id, @provider, @key, @kind, sqlc.narg('email_id'), @recipient, sqlc.narg('status'), @detail,
+        sqlc.narg('occurred_at'), @payload, @run_id, coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()))
+    ON CONFLICT (provider, key) DO NOTHING
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM i)::boolean AS stored;
+
+-- name: LockEmailEvent :one
+SELECT id, provider, kind, email_id, recipient, status, detail, received_at,
+    coalesce(sqlc.narg('now')::timestamptz, statement_timestamp())::timestamptz AS now
+FROM /* TEMPLATE: schema */email_event
+WHERE run_id = @run_id AND applied_at IS NULL
+FOR UPDATE;
+
+-- name: LockEmailForEvent :one
+SELECT id, tenant, recipient, state, bounce, sending_at
+FROM /* TEMPLATE: schema */email
+WHERE id = @id
+FOR UPDATE;
+
+-- name: SettleEmailByEvent :exec
+UPDATE /* TEMPLATE: schema */email SET
+    state = @state::/* TEMPLATE: schema */email_state,
+    bounce = sqlc.narg('bounce'),
+    failure = sqlc.narg('failure'),
+    sending_at = NULL,
+    answer = NULL,
+    updated_at = @now
+WHERE id = @id;
+
+-- name: ApplyEmailEvent :exec
+-- Records what applying the event did, and its kind as applied: a hard bounce of a full
+-- mailbox is applied, and counted, as soft.
+UPDATE /* TEMPLATE: schema */email_event
+SET kind = @kind, applied_at = @now::timestamptz, result = @result::/* TEMPLATE: schema */email_event_result
+WHERE id = @id;
+
+-- name: SoftBouncedEmails :one
+-- How many emails to the address, other than this one, soft-bounced in the window, since
+-- it last had one delivered.
+SELECT count(DISTINCT e.email_id)::integer
+FROM /* TEMPLATE: schema */email_event AS e
+WHERE e.recipient = @recipient AND e.kind = 'soft_bounce' AND e.result = 'applied' AND e.email_id <> @email_id
+    AND e.received_at > @since
+    AND e.received_at > coalesce((
+        SELECT max(l.received_at) FROM /* TEMPLATE: schema */email_event AS l
+        WHERE l.recipient = @recipient AND l.kind = 'delivered' AND l.result = 'applied'
+    ), '-infinity');
+
+-- name: QueuedEmailEventRuns :many
+SELECT run_id FROM /* TEMPLATE: schema */email_event
+WHERE run_id = ANY(@runs::uuid[]) AND applied_at IS NULL;
+
+-- name: AbandonEmailEvent :exec
+UPDATE /* TEMPLATE: schema */email_event
+SET applied_at = coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()), result = 'abandoned'
+WHERE run_id = @run_id AND applied_at IS NULL;
+
+-- name: GetEmailEvent :one
+SELECT id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload,
+    received_at, applied_at, result
+FROM /* TEMPLATE: schema */email_event
+WHERE id = @id;
+
+-- name: PruneEmailEvents :execrows
+DELETE FROM /* TEMPLATE: schema */email_event AS d
+WHERE d.id IN (
+    SELECT o.id FROM /* TEMPLATE: schema */email_event AS o
+    WHERE o.received_at < coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) - sqlc.arg('retention')::interval
+        AND o.applied_at IS NOT NULL
+    ORDER BY o.received_at
     LIMIT @max
 );

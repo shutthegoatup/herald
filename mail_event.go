@@ -1,0 +1,383 @@
+package herald
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/mail"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/herald/email"
+	"github.com/shutthegoatup/herald/internal/dbsqlc"
+)
+
+// EmailEvent is what a relay said came of an email after accepting it, as a provider's
+// package, such as [github.com/shutthegoatup/herald/smtp2go], reads it from a callback.
+type EmailEvent struct {
+	// Provider names the relay's provider, such as "smtp2go".
+	Provider string
+	// Key identifies the event within the provider: one sent again, with the same Key, is
+	// stored once.
+	Key  string
+	Kind EmailEventKind
+	// Email is the email the event is of, if herald sent it; zero if the provider named
+	// none herald could read.
+	Email EmailID
+	// Recipient is the address the event is of. An event of an email to another address is
+	// stored, and does nothing.
+	Recipient string
+	// Status is the event's enhanced status code, if it gave one.
+	Status email.Status
+	// Detail is what the provider said, such as a bounce's reply.
+	Detail string
+	// OccurredAt is when the provider says the event happened; zero if it didn't. herald
+	// orders nothing by it: providers' clocks and retries make it unreliable.
+	OccurredAt time.Time
+	// Payload is the callback's body as the provider sent it, kept with the event.
+	Payload []byte
+}
+
+// EmailEventKind is what an event says came of an email.
+type EmailEventKind string
+
+const (
+	EventDelivered EmailEventKind = "delivered"
+	// EventHardBounce is a bounce the provider took to be permanent. A full mailbox
+	// (X.2.2) is applied as a soft bounce whatever the provider called it, and one for
+	// the sender's reputation (email.CausePolicy) suppresses nothing.
+	EventHardBounce EmailEventKind = "hard_bounce"
+	// EventSoftBounce is a bounce the provider took to be temporary. Soft bounces of three
+	// emails to an address within a week, with none delivered since, suppress it.
+	EventSoftBounce EmailEventKind = "soft_bounce"
+	// EventComplaint is the recipient marking the email as spam.
+	EventComplaint EmailEventKind = "complaint"
+	// EventRejected is the provider refusing to deliver an email it accepted, as to an
+	// address it suppresses itself: herald suppresses it too.
+	EventRejected EmailEventKind = "rejected"
+	// EventUnsubscribed is the recipient unsubscribing through the provider. herald keeps
+	// it and tells OnEvent: what unsubscribing means is the application's.
+	EventUnsubscribed EmailEventKind = "unsubscribed"
+	// EventOther is an event herald keeps and doesn't act on, as one of a type it doesn't
+	// know.
+	EventOther EmailEventKind = "other"
+)
+
+func (k EmailEventKind) valid() bool {
+	switch k {
+	case EventDelivered, EventHardBounce, EventSoftBounce, EventComplaint, EventRejected, EventUnsubscribed, EventOther:
+		return true
+	}
+	return false
+}
+
+// EmailBounce says how a bounced email bounced.
+type EmailBounce string
+
+const (
+	// BounceSoft is a temporary bounce, which a later delivery replaces.
+	BounceSoft EmailBounce = "soft"
+	BounceHard EmailBounce = "hard"
+)
+
+// EmailEventID identifies a stored event.
+type EmailEventID uuid.UUID
+
+func (id EmailEventID) String() string { return uuid.UUID(id).String() }
+
+// AppliedEvent is an event OnEvent is told of.
+type AppliedEvent struct {
+	ID        EmailEventID
+	Kind      EmailEventKind
+	Email     EmailID
+	Tenant    Tenant
+	Recipient string
+	Status    email.Status
+	Detail    string
+	// State is the email's state after the event. An event never moves an email back:
+	// the worst outcome stands, a complaint over a bounce, a hard bounce over a delivery,
+	// a delivery over a soft bounce.
+	State EmailState
+	// Suppressed is why the event suppressed the address; "" if it didn't.
+	Suppressed SuppressionReason
+}
+
+// ErrNoEventQueue is a RecordEvent on a Mailer with no MailerConfig.Events.
+var ErrNoEventQueue = errors.New("herald: MailerConfig.Events is required to record events")
+
+// ErrInvalidEvent is an event that can't be stored as it is.
+var ErrInvalidEvent = errors.New("herald: invalid email event")
+
+// RecordEvent stores the event and queues it to be applied, together, and says whether it
+// was new: false is one stored before, which does nothing. A provider's callback handler
+// calls it, and answers the provider once it returns: an error is herald's own, which the
+// provider should be asked to send again.
+func (m *Mailer) RecordEvent(ctx context.Context, ev EmailEvent) (bool, error) {
+	if m.events == nil {
+		return false, ErrNoEventQueue
+	}
+	if ev.Provider == "" || ev.Key == "" || !ev.Kind.valid() {
+		return false, fmt.Errorf("%w: Provider, Key and a known Kind are required", ErrInvalidEvent)
+	}
+	recipient := ev.Recipient
+	if a, err := mail.ParseAddress(ev.Recipient); err == nil {
+		recipient = address(a.Address)
+	} else {
+		recipient = strings.ToLower(strings.TrimSpace(recipient))
+	}
+	params := dbsqlc.InsertEmailEventParams{
+		ID: uuid.NewV7(), Provider: ev.Provider, Key: ev.Key, Kind: dbsqlc.EmailEventKind(ev.Kind),
+		Recipient: recipient, Detail: ev.Detail, Payload: ev.Payload, RunID: uuid.NewV7(), Now: m.clock(),
+	}
+	if params.Payload == nil {
+		params.Payload = []byte{}
+	}
+	if ev.Email != (EmailID{}) {
+		params.EmailID = (*uuid.UUID)(&ev.Email)
+	}
+	if ev.Status != (email.Status{}) {
+		st := ev.Status.String()
+		params.Status = &st
+	}
+	if !ev.OccurredAt.IsZero() {
+		params.OccurredAt = &ev.OccurredAt
+	}
+	var stored bool
+	err := m.inTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		if stored, err = m.queries.InsertEmailEvent(ctx, m.on(tx), params); err != nil || !stored {
+			return err
+		}
+		return m.events.Enqueue(ctx, tx, []RunID{RunID(params.RunID)})
+	})
+	if err != nil {
+		return false, err
+	}
+	return stored, nil
+}
+
+// MailEvents applies a Mailer's recorded events, for the workers of MailerConfig.Events.
+// It is a Deliverer.
+type MailEvents struct{ m *Mailer }
+
+// Events returns what applies the Mailer's recorded events, for the workers of its
+// MailerConfig.Events.
+func (m *Mailer) Events() *MailEvents { return &MailEvents{m: m} }
+
+// eventSendWait is how long an event of an email whose send is still being recorded
+// waits to be applied: the record follows the relay's answer at once, unless it failed.
+const eventSendWait = 30 * time.Second
+
+// softBounces is how many emails to one address may soft-bounce within softBounceWindow,
+// with none delivered since, before it is suppressed.
+const (
+	softBounces      = 3
+	softBounceWindow = 7 * 24 * time.Hour
+)
+
+// Attempt applies the run's event, if it hasn't been. An error is herald's own: see
+// FaultWait.
+func (e *MailEvents) Attempt(ctx context.Context, run RunID) (Next, error) {
+	m := e.m
+	next := Next{Kind: Done}
+	err := m.inTx(ctx, func(tx pgx.Tx) error {
+		q := m.on(tx)
+		ev, err := m.queries.LockEmailEvent(ctx, q, dbsqlc.LockEmailEventParams{RunID: uuid.UUID(run), Now: m.clock()})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		applied, err := m.applyEvent(ctx, tx, ev)
+		if err != nil {
+			return err
+		}
+		if applied.wait > 0 {
+			next = Next{Kind: Wait, After: applied.wait}
+			return nil
+		}
+		return m.queries.ApplyEmailEvent(ctx, q, dbsqlc.ApplyEmailEventParams{ID: ev.ID, Kind: applied.kind, Now: ev.Now, Result: applied.result})
+	})
+	if err != nil {
+		return Next{}, err
+	}
+	return next, nil
+}
+
+// Abandon gives up on the runs' events, as their queue did: they stay stored, unapplied.
+func (e *MailEvents) Abandon(ctx context.Context, runs ...RunID) error {
+	if len(runs) == 0 {
+		return nil
+	}
+	ids := make([]uuid.UUID, len(runs))
+	for i, r := range runs {
+		ids[i] = uuid.UUID(r)
+	}
+	queued, err := e.m.queries.QueuedEmailEventRuns(ctx, e.m.conn(), ids)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, r := range queued {
+		errs = append(errs, e.m.queries.AbandonEmailEvent(ctx, e.m.conn(), dbsqlc.AbandonEmailEventParams{RunID: r, Now: e.m.clock()}))
+	}
+	return errors.Join(errs...)
+}
+
+// outcome is where an event leaves an email: its state, bounce and failure.
+type outcome struct {
+	state   dbsqlc.EmailState
+	bounce  *dbsqlc.EmailBounce
+	failure *dbsqlc.EmailFailure
+}
+
+// rank orders outcomes from best to worst: an event moves an email only towards worse.
+func (o outcome) rank() int {
+	switch o.state {
+	case dbsqlc.EmailStateBounced:
+		if *o.bounce == dbsqlc.EmailBounceSoft {
+			return 1
+		}
+		return 3
+	case dbsqlc.EmailStateDelivered:
+		return 2
+	case dbsqlc.EmailStateFailed:
+		return 3
+	case dbsqlc.EmailStateComplained:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// applying is what applying an event did: its result and its kind as applied, or how long
+// to wait to apply it.
+type applying struct {
+	result dbsqlc.EmailEventResult
+	kind   dbsqlc.EmailEventKind
+	wait   time.Duration
+}
+
+// applyEvent applies the event to its email, holding both.
+func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailEventRow) (applying, error) {
+	q := m.on(tx)
+	left := func(r dbsqlc.EmailEventResult) (applying, error) { return applying{result: r, kind: ev.Kind}, nil }
+	if ev.EmailID == nil {
+		return left(dbsqlc.EmailEventResultUnmatched)
+	}
+	row, err := m.queries.LockEmailForEvent(ctx, q, *ev.EmailID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return left(dbsqlc.EmailEventResultUnmatched)
+	}
+	if err != nil {
+		return applying{}, err
+	}
+	if row.Recipient != ev.Recipient {
+		return left(dbsqlc.EmailEventResultMismatched)
+	}
+	switch row.State {
+	case dbsqlc.EmailStateQueued:
+		if row.SendingAt != nil {
+			// The relay answered and the answer isn't recorded yet: apply the event after it.
+			return applying{wait: eventSendWait}, nil
+		}
+		return left(dbsqlc.EmailEventResultUnsent)
+	case dbsqlc.EmailStateFailed:
+		// Never accepted, or rejected by the provider since: nothing more can come of it.
+		return left(dbsqlc.EmailEventResultUnsent)
+	}
+	if ev.Kind == dbsqlc.EmailEventKindOther {
+		return left(dbsqlc.EmailEventResultIgnored)
+	}
+	var status email.Status
+	if ev.Status != nil {
+		status, _ = email.ParseStatus(*ev.Status)
+	}
+	cause := status.Cause()
+	kind := ev.Kind
+	if kind == dbsqlc.EmailEventKindHardBounce && cause == email.CauseMailbox {
+		kind = dbsqlc.EmailEventKindSoftBounce
+	}
+
+	was := outcome{state: row.State, bounce: row.Bounce}
+	to := was
+	var reason dbsqlc.EmailSuppressionReason
+	switch kind {
+	case dbsqlc.EmailEventKindDelivered:
+		to = outcome{state: dbsqlc.EmailStateDelivered}
+	case dbsqlc.EmailEventKindHardBounce:
+		to = outcome{state: dbsqlc.EmailStateBounced, bounce: ptr(dbsqlc.EmailBounceHard)}
+		if cause != email.CausePolicy {
+			reason = dbsqlc.EmailSuppressionReasonHardBounce
+		}
+	case dbsqlc.EmailEventKindSoftBounce:
+		to = outcome{state: dbsqlc.EmailStateBounced, bounce: ptr(dbsqlc.EmailBounceSoft)}
+	case dbsqlc.EmailEventKindComplaint:
+		to = outcome{state: dbsqlc.EmailStateComplained}
+		reason = dbsqlc.EmailSuppressionReasonComplaint
+	case dbsqlc.EmailEventKindRejected:
+		to = outcome{state: dbsqlc.EmailStateFailed, failure: ptr(dbsqlc.EmailFailureRejected)}
+		if cause != email.CausePolicy {
+			reason = dbsqlc.EmailSuppressionReasonRejected
+		}
+	}
+	// An unknown email was accepted, or the relay would have nothing to say of it.
+	if to.rank() > was.rank() || (row.State == dbsqlc.EmailStateUnknown && kind != dbsqlc.EmailEventKindUnsubscribed) {
+		if to.rank() <= was.rank() {
+			to = outcome{state: dbsqlc.EmailStateAccepted}
+		}
+		if err := m.queries.SettleEmailByEvent(ctx, q, dbsqlc.SettleEmailByEventParams{
+			ID: row.ID, State: to.state, Bounce: to.bounce, Failure: to.failure, Now: ev.Now,
+		}); err != nil {
+			return applying{}, err
+		}
+	} else {
+		to = was
+	}
+
+	if kind == dbsqlc.EmailEventKindSoftBounce && cause != email.CausePolicy {
+		// The query counts the other emails' applied bounces; this email counts once.
+		others, err := m.queries.SoftBouncedEmails(ctx, q, dbsqlc.SoftBouncedEmailsParams{
+			Recipient: row.Recipient, EmailID: &row.ID, Since: ev.Now.Add(-softBounceWindow),
+		})
+		if err != nil {
+			return applying{}, err
+		}
+		if others+1 >= softBounces {
+			reason = dbsqlc.EmailSuppressionReasonSoftBounces
+		}
+	}
+	if kind == dbsqlc.EmailEventKindDelivered {
+		if err := m.queries.ClearSoftBounceSuppression(ctx, q, row.Recipient); err != nil {
+			return applying{}, err
+		}
+	}
+	var suppressed SuppressionReason
+	if reason != "" {
+		n, err := m.queries.SuppressEmailAddress(ctx, q, dbsqlc.SuppressEmailAddressParams{
+			Address: row.Recipient, Reason: reason, EmailID: &row.ID, Detail: ev.Detail, Now: &ev.Now,
+		})
+		if err != nil {
+			return applying{}, err
+		}
+		if n > 0 {
+			suppressed = SuppressionReason(reason)
+		}
+	}
+	if m.hooks.OnEvent != nil {
+		applied := AppliedEvent{
+			ID: EmailEventID(ev.ID), Kind: EmailEventKind(kind), Email: EmailID(row.ID), Tenant: Tenant(row.Tenant),
+			Recipient: row.Recipient, Status: status, Detail: ev.Detail, State: EmailState(to.state), Suppressed: suppressed,
+		}
+		if err := m.hooks.OnEvent(ctx, tx, applied); err != nil {
+			return applying{}, err
+		}
+	}
+	return applying{result: dbsqlc.EmailEventResultApplied, kind: kind}, nil
+}

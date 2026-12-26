@@ -18,7 +18,12 @@ func TestMailConformance(t *testing.T) { heraldtest.RunMail(t, mailHarness{}) }
 
 type mailHarness struct{}
 
-type mailQueue struct{ *Queue }
+type mailQueue struct {
+	*Queue
+	events *Queue
+}
+
+func (q mailQueue) Events() herald.Queue { return q.events }
 
 func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQueue {
 	t.Helper()
@@ -29,12 +34,15 @@ func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQu
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return mailQueue{NewEmail(d, Config{Logger: heraldtest.Quiet})}
+	return mailQueue{NewEmail(d, Config{Logger: heraldtest.Quiet}), NewEmailEvents(d, Config{Logger: heraldtest.Quiet})}
 }
 
 func (q mailQueue) Prepare(t testing.TB, m *herald.Mailer) {
 	t.Helper()
 	if err := q.DeclareEmail(t.Context(), m, 100, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.events.DeclareEmailEvents(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -50,6 +58,7 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 		ShutdownTimeout: 50 * time.Millisecond,
 	})
 	q.Register(w, m, drover.Concurrency(concurrency))
+	q.events.Register(w, m.Events(), drover.Concurrency(concurrency))
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
@@ -76,5 +85,11 @@ func TestAQueueRefusesTheOtherKindsDeclare(t *testing.T) {
 	}
 	if q := NewEmail(nil, Config{}); q.name != "herald_email" {
 		t.Errorf("an email queue is named %q, want herald_email", q.name)
+	}
+	if err := NewEmail(nil, Config{}).DeclareEmailEvents(t.Context()); err == nil {
+		t.Error("a Mailer's send queue declared for its events")
+	}
+	if q := NewEmailEvents(nil, Config{}); q.name != "herald_email_events" {
+		t.Errorf("an events queue is named %q, want herald_email_events", q.name)
 	}
 }

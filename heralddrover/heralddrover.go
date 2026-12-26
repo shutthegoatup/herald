@@ -42,9 +42,17 @@ type Queue struct {
 	drover *drover.Client
 	name   string
 	logger *slog.Logger
-	// email says the queue runs a herald.Mailer's sends.
-	email bool
+	kind   kind
 }
+
+// kind is what a Queue runs: each kind has its own runs, which the others find nothing of.
+type kind int
+
+const (
+	attempts    kind = iota // a Client's attempts
+	emails                  // a Mailer's sends
+	emailEvents             // a Mailer's events
+)
 
 // New returns a Queue on the drover client, which must be on herald's database.
 func New(d *drover.Client, cfg Config) *Queue {
@@ -77,8 +85,8 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 // Declare creates the queue and its dead-letter queue, or updates them, for the client's
 // schedule. Run it after migrating drover, and again when the schedule changes.
 func (q *Queue) Declare(ctx context.Context, c *herald.Client) error {
-	if q.email {
-		return errors.New("heralddrover: Declare is for a Client's queue; this one is a Mailer's: use DeclareEmail")
+	if q.kind != attempts {
+		return errors.New("heralddrover: Declare is for a Queue from New")
 	}
 	return q.declare(ctx, c.MaxAttempts(), -1, 0)
 }
@@ -91,8 +99,30 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 		cfg.Queue = "herald_email"
 	}
 	q := New(d, cfg)
-	q.email = true
+	q.kind = emails
 	return q
+}
+
+// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.Events,
+// whose workers are registered with Mailer.Events. Its queue defaults to
+// "herald_email_events".
+func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
+	if cfg.Queue == "" {
+		cfg.Queue = "herald_email_events"
+	}
+	q := New(d, cfg)
+	q.kind = emailEvents
+	return q
+}
+
+// DeclareEmailEvents creates or updates the queue and its dead-letter queue for a Mailer's
+// events, on a Queue from NewEmailEvents.
+func (q *Queue) DeclareEmailEvents(ctx context.Context) error {
+	if q.kind != emailEvents {
+		return errors.New("heralddrover: DeclareEmailEvents is for a Queue from NewEmailEvents")
+	}
+	// An event is applied once; only herald's faults and crashes run it again.
+	return q.declare(ctx, 1, -1, 0)
 }
 
 // DeclareEmail creates or updates the queue and its dead-letter queue for a Mailer's
@@ -100,7 +130,7 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 // bound the sends that start across every worker, as the relay's own limit asks, such as
 // 10 a second; rateLimit 0 is no limit. A held relay's waits count as starts.
 func (q *Queue) DeclareEmail(ctx context.Context, m *herald.Mailer, rateLimit int, ratePeriod time.Duration) error {
-	if !q.email {
+	if q.kind != emails {
 		return errors.New("heralddrover: DeclareEmail is for a Queue from NewEmail")
 	}
 	if rateLimit <= 0 {
