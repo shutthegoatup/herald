@@ -212,6 +212,9 @@ func NewMailer(db DB, cfg MailerConfig) (*Mailer, error) {
 	if cfg.LookupAfter == nil {
 		cfg.LookupAfter = DefaultLookupAfter()
 	}
+	if len(cfg.LookupAfter) == 0 {
+		return nil, errors.New("herald: MailerConfig.LookupAfter is empty: nil is the default")
+	}
 	for _, d := range cfg.LookupAfter {
 		if d <= 0 {
 			return nil, fmt.Errorf("herald: MailerConfig.LookupAfter holds %v: each wait must be positive", d)

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/shutthegoatup/herald/internal/dbsqlc"
 )
 
@@ -40,10 +42,15 @@ func DefaultLookupAfter() []time.Duration {
 }
 
 const (
-	// lookupLease is how long a Sweep holds the emails it is asking about.
+	// lookupLease is how long a Sweep holds the email it is asking about: past three
+	// requests of a provider client's usual timeout.
 	lookupLease = 5 * time.Minute
-	// lookupRetry is when a lookup that failed is tried again, uncounted.
+	// lookupRetry is when a lookup that failed is first tried again, uncounted; each
+	// failure in a row doubles it.
 	lookupRetry = 5 * time.Minute
+	// maxLookupFailures is how many lookups in a row may fail before the last counts, as
+	// a provider that won't answer of an email is as one that has nothing.
+	maxLookupFailures = 5
 )
 
 // ErrNoLookup is a Sweep on a Mailer with no MailerConfig.Lookup.
@@ -65,29 +72,34 @@ type Swept struct {
 // says as its callbacks would have, so an email whose callback was lost still settles: an
 // unknown one it has as accepted, and each one by its events. An email the provider has no
 // outcome for is asked about again on the MailerConfig.LookupAfter schedule, and then left;
-// an unknown one it never had stays unknown, and isn't sent again.
+// an unknown one it never had stays unknown, and isn't sent again. A lookup that fails is
+// tried again sooner, uncounted, until it has failed a few times in a row.
 //
-// Call it every few minutes, from any number of processes: each email is asked about by
-// one. It returns the first error storing what was found, having gone on with the rest; a
-// provider's error is counted in Failed and logged.
+// Call it every few minutes, from any number of processes: each claims one email at a
+// time. Every Mailer of the deployment schedules the lookups, Lookup or not; only Sweep
+// needs one. Emails settled before v0.11.0 aren't looked up.
+//
+// It stops when ctx ends, and returns the errors storing what was found, having gone on
+// with the rest; a provider's error is counted in Failed and logged.
 func (m *Mailer) Sweep(ctx context.Context, limit int) (Swept, error) {
 	if m.lookup == nil {
 		return Swept{}, ErrNoLookup
-	}
-	rows, err := m.queries.ClaimEmailLookups(ctx, m.conn(), dbsqlc.ClaimEmailLookupsParams{
-		MaxEmails: int32(min(max(limit, 1), 1000)), Lease: lookupLease, Now: m.clock(),
-	})
-	if err != nil {
-		return Swept{}, err
 	}
 	var (
 		swept Swept
 		errs  []error
 	)
-	for _, row := range rows {
+	for range max(limit, 1) {
 		if ctx.Err() != nil {
-			errs = append(errs, m.queries.RetryEmailLookup(context.WithoutCancel(ctx), m.conn(), dbsqlc.RetryEmailLookupParams{ID: row.ID, LookupAt: row.Now}))
-			continue
+			break
+		}
+		row, err := m.queries.ClaimEmailLookup(ctx, m.conn(), dbsqlc.ClaimEmailLookupParams{Lease: lookupLease, Now: m.clock()})
+		if errors.Is(err, pgx.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			errs = append(errs, err)
+			break
 		}
 		swept.LookedUp++
 		if err := m.sweepOne(ctx, row, &swept); err != nil {
@@ -97,12 +109,30 @@ func (m *Mailer) Sweep(ctx context.Context, limit int) (Swept, error) {
 	return swept, errors.Join(errs...)
 }
 
-func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupsRow, swept *Swept) error {
+func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupRow, swept *Swept) error {
+	end := dbsqlc.EndEmailLookupParams{ID: row.ID, Lookups: row.Lookups, LeasedUntil: row.LeasedUntil}
+	// release gives the claim back, if ctx has ended too: as it was if ctx ended the
+	// lookup, else to be tried again sooner, uncounted unless it has failed too often.
+	release := func(cause error) error {
+		switch {
+		case ctx.Err() != nil:
+			end.Failures, end.LookupAt = row.LookupFailures, &row.Now
+		case row.LookupFailures+1 >= maxLookupFailures:
+			swept.Failed++
+			end.Counted, end.LookupAt = true, m.lookupAt(row.Now, int(row.Lookups)+1)
+		default:
+			swept.Failed++
+			t := row.Now.Add(lookupRetry << row.LookupFailures)
+			end.Failures, end.LookupAt = row.LookupFailures+1, &t
+		}
+		return errors.Join(cause, m.queries.EndEmailLookup(context.WithoutCancel(ctx), m.conn(), end))
+	}
 	got, err := m.lookup.LookupEmail(ctx, SentEmail{ID: EmailID(row.ID), Recipient: row.Recipient, SentAt: row.SentAt})
 	if err != nil {
-		swept.Failed++
-		m.logger.WarnContext(ctx, "herald: looking an email up failed, and is tried again shortly", "email", row.ID, "error", err)
-		return m.queries.RetryEmailLookup(ctx, m.conn(), dbsqlc.RetryEmailLookupParams{ID: row.ID, LookupAt: row.Now.Add(lookupRetry)})
+		if ctx.Err() == nil {
+			m.logger.WarnContext(ctx, "herald: looking an email up failed, and is tried again", "email", row.ID, "failures", row.LookupFailures+1, "error", err)
+		}
+		return release(nil)
 	}
 	for _, ev := range got.Events {
 		if ev.Email == (EmailID{}) {
@@ -110,7 +140,7 @@ func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupsRow, 
 		}
 		stored, err := m.RecordEvent(ctx, ev)
 		if err != nil {
-			return fmt.Errorf("herald: recording what the provider has of email %s: %w", row.ID, err)
+			return release(fmt.Errorf("herald: recording what the provider has of email %s: %w", row.ID, err))
 		}
 		if stored {
 			swept.Events++
@@ -119,16 +149,20 @@ func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupsRow, 
 	if got.Found && row.State == dbsqlc.EmailStateUnknown {
 		n, err := m.queries.AcceptUnknownEmail(ctx, m.conn(), dbsqlc.AcceptUnknownEmailParams{ID: row.ID, Now: row.Now})
 		if err != nil {
-			return err
+			return release(err)
 		}
 		swept.Accepted += int(n)
 	}
-	return m.queries.ScheduleEmailLookup(ctx, m.conn(), dbsqlc.ScheduleEmailLookupParams{ID: row.ID, LookupAt: m.lookupAt(row.Now, int(row.Lookups))})
+	end.Counted, end.LookupAt = true, m.lookupAt(row.Now, int(row.Lookups)+1)
+	if err := m.queries.EndEmailLookup(ctx, m.conn(), end); err != nil {
+		return release(err)
+	}
+	return nil
 }
 
 // lookupAt is when an email looked up lookups times is next, or nil once it is done.
 func (m *Mailer) lookupAt(now time.Time, lookups int) *time.Time {
-	if m.lookup == nil || lookups >= len(m.lookupAfter) {
+	if lookups >= len(m.lookupAfter) {
 		return nil
 	}
 	t := now.Add(m.lookupAfter[lookups])

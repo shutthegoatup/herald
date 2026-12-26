@@ -16,7 +16,9 @@ type fakeLookup struct {
 	mu      sync.Mutex
 	answers map[EmailID]LookedUp
 	err     error
-	asked   map[EmailID]int
+	// errs, if set, are the errors of the next lookups, before err.
+	errs  []error
+	asked map[EmailID]int
 	// during, if set, runs while an email is looked up, as an event that comes meanwhile.
 	during func()
 }
@@ -33,7 +35,13 @@ func (l *fakeLookup) LookupEmail(_ context.Context, e SentEmail) (LookedUp, erro
 		l.during()
 		l.mu.Lock()
 	}
-	if l.err != nil {
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		if err != nil {
+			return LookedUp{}, err
+		}
+	} else if l.err != nil {
 		return LookedUp{}, l.err
 	}
 	return l.answers[e.ID], nil
@@ -228,8 +236,10 @@ func TestSweepNeedsALookup(t *testing.T) {
 	if _, err := mt.Sweep(t.Context(), 10); !errors.Is(err, ErrNoLookup) {
 		t.Errorf("Sweep with no lookup = %v, want ErrNoLookup", err)
 	}
-	if _, err := NewMailer(pool(t), MailerConfig{Queue: &fakeQueue{}, Sender: &scriptedSender{}, LookupAfter: []time.Duration{0}}); err == nil {
-		t.Error("a zero LookupAfter wait: nil error")
+	for _, after := range [][]time.Duration{{0}, {}} {
+		if _, err := NewMailer(pool(t), MailerConfig{Queue: &fakeQueue{}, Sender: &scriptedSender{}, LookupAfter: after}); err == nil {
+			t.Errorf("LookupAfter %v: nil error", after)
+		}
 	}
 }
 
@@ -268,5 +278,171 @@ func TestAnEmailBeingLookedUpIsLeftToItsSweep(t *testing.T) {
 	mt.sweep(t)
 	if during.LookedUp != 0 || lookup.times(id) != 1 {
 		t.Errorf("a sweep during the lookup took %+v; looked up %d times, want once", during, lookup.times(id))
+	}
+}
+
+// sweeper is another Mailer of mt's deployment, which sweeps through lookup.
+func (mt mailerTest) sweeper(t testing.TB, lookup EmailLookup) *Mailer {
+	t.Helper()
+	m, err := NewMailer(pool(t), MailerConfig{
+		Schema: mt.schema, Queue: &fakeQueue{}, Events: mt.events, Sender: &scriptedSender{}, Now: mt.clock.Now, Logger: quiet, Lookup: lookup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestAnEmailIsLookedUpThoughTheMailerThatSentItHasNoLookup(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	id := mt.accepted(t, "ada@example.org")
+	lookup := &fakeLookup{}
+	mt.clock.Advance(time.Hour)
+	if s, err := mt.sweeper(t, lookup).Sweep(t.Context(), 10); err != nil || s.LookedUp != 1 || lookup.times(id) != 1 {
+		t.Errorf("Sweep = %+v, %v; want the email the sender settled looked up", s, err)
+	}
+}
+
+func TestAnAbandonedEmailThatMayHaveBeenSentIsLookedUp(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	marked, run := mt.send(t, "grace@example.org", SendOptions{})
+	if _, err := pool(t).Exec(t.Context(), "UPDATE "+mt.schema+".email SET sending_at = $1 WHERE id = $2", mt.clock.Now(), marked); err != nil {
+		t.Fatal(err)
+	}
+	unsent, run2 := mt.send(t, "ada@example.org", SendOptions{})
+	if err := mt.Abandon(t.Context(), run, run2); err != nil {
+		t.Fatal(err)
+	}
+	lookup.set(marked, LookedUp{Found: true})
+	mt.clock.Advance(59 * time.Minute)
+	if s := mt.sweep(t); s.LookedUp != 0 {
+		t.Errorf("before the hour: swept %+v", s)
+	}
+	mt.clock.Advance(time.Minute)
+	if s := mt.sweep(t); s != (Swept{LookedUp: 1, Accepted: 1}) || lookup.times(unsent) != 0 {
+		t.Errorf("swept %+v, want only the marked one, accepted", s)
+	}
+}
+
+func TestALookupCtxEndedGivesTheEmailBackUncounted(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	id := mt.accepted(t, "ada@example.org")
+	ctx, cancel := context.WithCancel(t.Context())
+	lookup.during = func() {
+		lookup.during = nil
+		cancel()
+	}
+	lookup.err = context.Canceled
+	mt.clock.Advance(time.Hour)
+	if s, _ := mt.Sweep(ctx, 10); s.Failed != 0 {
+		t.Errorf("a cancelled sweep counted %+v as failed", s)
+	}
+	lookup.mu.Lock()
+	lookup.err = nil
+	lookup.mu.Unlock()
+	if s := mt.sweep(t); s.LookedUp != 1 {
+		t.Errorf("after the cancelled sweep: %+v, want it due again at once", s)
+	}
+	// Neither counted against the schedule: the next is six hours on.
+	mt.clock.Advance(6 * time.Hour)
+	if mt.sweep(t); lookup.times(id) != 3 {
+		t.Errorf("looked up %d times, want 3", lookup.times(id))
+	}
+}
+
+func TestASweepWhoseClaimWasTakenLeavesTheOthersSchedule(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	id := mt.accepted(t, "ada@example.org")
+	lookup.during = func() {
+		lookup.during = nil
+		mt.clock.Advance(lookupLease)
+		mt.sweep(t)
+	}
+	mt.clock.Advance(time.Hour)
+	mt.sweep(t)
+	if n := lookup.times(id); n != 2 {
+		t.Fatalf("looked up %d times, want the lease taken over", n)
+	}
+	// One lookup was counted, by the sweep that held the claim: the next is six hours on.
+	mt.clock.Advance(6 * time.Hour)
+	if mt.sweep(t); lookup.times(id) != 3 {
+		t.Errorf("looked up %d times, want 3", lookup.times(id))
+	}
+}
+
+func TestALookupThatAlwaysFailsEnds(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{err: errors.New("401 Unauthorized")}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	id := mt.accepted(t, "ada@example.org")
+	for range 7 * 24 * 6 {
+		mt.clock.Advance(10 * time.Minute)
+		mt.sweep(t)
+	}
+	if n, want := lookup.times(id), maxLookupFailures*len(DefaultLookupAfter()); n != want {
+		t.Errorf("looked up %d times over a week, want %d", n, want)
+	}
+}
+
+func TestASweepWhoseClaimWasTakenLeavesTheOthersRetry(t *testing.T) {
+	t.Parallel()
+	// The lookup of the sweep that took the claim over answers first, and fails; the one
+	// whose lease ran out then succeeds.
+	lookup := &fakeLookup{errs: []error{errors.New("provider down"), nil}}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	id := mt.accepted(t, "ada@example.org")
+	lookup.during = func() {
+		lookup.during = nil
+		mt.clock.Advance(lookupLease)
+		mt.sweep(t)
+	}
+	mt.clock.Advance(time.Hour)
+	mt.sweep(t)
+	mt.clock.Advance(lookupRetry)
+	if mt.sweep(t); lookup.times(id) != 3 {
+		t.Errorf("looked up %d times, want the failed one retried", lookup.times(id))
+	}
+}
+
+func TestAnUnknownEmailAcceptedLateStartsItsLookupsAgain(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	sending, release := make(chan struct{}), make(chan struct{})
+	mt.sender.answers = []func(context.Context) email.Result{func(context.Context) email.Result {
+		close(sending)
+		<-release
+		return email.Result{Outcome: email.Accepted, Code: 250}
+	}}
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = mt.Attempt(t.Context(), run)
+	}()
+	<-sending
+	mt.clock.Advance(mt.sendLimit + mt.grace + sendSlack)
+	mt.attempt(t, t.Context(), run)
+	mt.clock.Advance(time.Hour)
+	if s := mt.sweep(t); s.LookedUp != 1 {
+		t.Fatalf("the unknown email: swept %+v, want it looked up", s)
+	}
+	close(release)
+	<-done
+	if e := mt.get(t, id); e.State != EmailAccepted {
+		t.Fatalf("email = %+v, want accepted", e)
+	}
+	mt.clock.Advance(time.Hour)
+	mt.sweep(t)
+	mt.clock.Advance(6 * time.Hour)
+	if mt.sweep(t); lookup.times(id) != 3 {
+		t.Errorf("looked up %d times, want the schedule started again on acceptance", lookup.times(id))
 	}
 }

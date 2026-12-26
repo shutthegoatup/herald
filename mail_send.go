@@ -433,7 +433,7 @@ func (m *Mailer) Abandon(ctx context.Context, runs ...RunID) error {
 	for _, r := range queued {
 		err := m.inTx(ctx, func(tx pgx.Tx) error {
 			gaveUp := errQueueGaveUpOnEmail.Error()
-			row, err := m.queries.AbandonEmail(ctx, m.on(tx), dbsqlc.AbandonEmailParams{RunID: r, Error: &gaveUp, Now: m.clock()})
+			row, err := m.queries.AbandonEmail(ctx, m.on(tx), dbsqlc.AbandonEmailParams{RunID: r, Error: &gaveUp, Now: m.clock(), LookupAfter: m.lookupAfter[0]})
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}

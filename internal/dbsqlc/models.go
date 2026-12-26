@@ -496,36 +496,37 @@ type Delivery struct {
 }
 
 type Email struct {
-	ID            uuid.UUID
-	Tenant        string
-	Recipient     string
-	FromAddress   string
-	ToAddress     string
-	ReplyTo       string
-	Subject       string
-	TextBody      string
-	HtmlBody      string
-	Headers       []byte
-	Unsubscribe   string
-	State         EmailState
-	Failure       *EmailFailure
-	RunID         uuid.UUID
-	Attempts      int32
-	NextAttemptAt time.Time
-	SendingAt     *time.Time
-	Answer        []byte
-	NotAfter      *time.Time
-	Code          *int32
-	Status        *string
-	Step          *string
-	Response      *string
-	Error         *string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	AcceptedAt    *time.Time
-	Bounce        *EmailBounce
-	Lookups       int32
-	LookupAt      *time.Time
+	ID             uuid.UUID
+	Tenant         string
+	Recipient      string
+	FromAddress    string
+	ToAddress      string
+	ReplyTo        string
+	Subject        string
+	TextBody       string
+	HtmlBody       string
+	Headers        []byte
+	Unsubscribe    string
+	State          EmailState
+	Failure        *EmailFailure
+	RunID          uuid.UUID
+	Attempts       int32
+	NextAttemptAt  time.Time
+	SendingAt      *time.Time
+	Answer         []byte
+	NotAfter       *time.Time
+	Code           *int32
+	Status         *string
+	Step           *string
+	Response       *string
+	Error          *string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	AcceptedAt     *time.Time
+	Bounce         *EmailBounce
+	Lookups        int32
+	LookupFailures int32
+	LookupAt       *time.Time
 }
 
 type EmailEvent struct {
