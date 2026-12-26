@@ -10,7 +10,8 @@ Status: v0.x. The API may change in a minor release until v1.
   their URLs, subscriptions and state, and signing secrets sealed by the application and
   rotated with an overlap. Messages are published in the caller's transaction and attempted
   on the application's queue workers, retried on the spec's schedule; an endpoint that
-  answers 410 or keeps failing is disabled. Deliveries can be resent, an endpoint's
+  throttles, or asks with Retry-After, is sent nothing for a while, and one that answers
+  410 or keeps failing is disabled. Deliveries can be resent, an endpoint's
   failures recovered and what it missed replayed, and test messages sent. Deliveries and
   their attempts are listed, with the start of each answer. Every call is
   scoped to a tenant. It imports no

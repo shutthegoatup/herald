@@ -28,6 +28,7 @@ func Run(t *testing.T, h Harness) {
 		{"DeliverSignsAndSends", deliverSignsAndSends},
 		{"RetriesFollowTheSchedule", retriesFollowTheSchedule},
 		{"RetryAfterSlowsRetries", retryAfterSlowsRetries},
+		{"AThrottledEndpointHoldsItsBacklog", aThrottledEndpointHoldsItsBacklog},
 		{"FailingEndpointIsDisabledAfterDisableAfter", failingEndpointIsDisabledAfterDisableAfter},
 		{"SuccessStopsTheFailureClock", successStopsTheFailureClock},
 		{"GoneDisablesTheEndpoint", goneDisablesTheEndpoint},
@@ -183,6 +184,35 @@ func retryAfterSlowsRetries(t *testing.T, h Harness) {
 	}
 	s.clock.Advance(2 * time.Minute)
 	Eventually(t, "the retry", func() bool { return s.delivery(id).Status == "delivered" })
+}
+
+func aThrottledEndpointHoldsItsBacklog(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	r := newReceiver(t, func(n int) (int, string) {
+		if n == 1 {
+			return http.StatusTooManyRequests, "60"
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := s.create(r.URL, herald.AllEvents)
+	ids := []herald.MessageID{s.publish("a", nil), s.publish("a", nil), s.publish("a", nil)}
+	s.work()
+	held := s.clock.Now().Add(time.Minute)
+	for _, id := range ids {
+		if run := s.waiting(id); run.At.Before(held) || run.At.After(held.Add(time.Minute)) {
+			t.Errorf("runs at %v, want from the hold's end to a minute after", run.At)
+		}
+	}
+	if got := s.endpoint(e.ID); r.count() != 1 || !got.HeldUntil.Equal(held) || !got.FailingSince.IsZero() {
+		t.Fatalf("%d requests, endpoint %+v; want one, the endpoint held and not failing", r.count(), got)
+	}
+	s.clock.Advance(2 * time.Minute)
+	for _, id := range ids {
+		Eventually(t, "the delivery", func() bool { return s.delivery(id).Status == "delivered" })
+	}
+	if r.count() != 4 {
+		t.Errorf("%d requests, want each delivery once after the hold", r.count())
+	}
 }
 
 func failingEndpointIsDisabledAfterDisableAfter(t *testing.T, h Harness) {

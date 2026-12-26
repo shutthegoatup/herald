@@ -152,7 +152,7 @@ WITH clock AS (
 )
 SELECT
     d.id, d.status, d.attempts, d.round_base, d.next_attempt_at, d.posted_at, d.unrecorded, d.faulting_since,
-    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
+    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision, e.held_until,
     m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
@@ -181,6 +181,7 @@ type DeliveryToAttemptRow struct {
 	Url              string
 	EndpointState    EndpointState
 	EndpointRevision int64
+	HeldUntil        *time.Time
 	MessageID        string
 	EventType        string
 	Body             []byte
@@ -206,6 +207,7 @@ func (q *Queries) DeliveryToAttempt(ctx context.Context, db DBTX, arg DeliveryTo
 		&i.Url,
 		&i.EndpointState,
 		&i.EndpointRevision,
+		&i.HeldUntil,
 		&i.MessageID,
 		&i.EventType,
 		&i.Body,
@@ -219,7 +221,7 @@ const disableEndpointFor = `-- name: DisableEndpointFor :one
 UPDATE /* TEMPLATE: schema */endpoint SET
     state = $1, state_changed_at = $2, updated_at = $2, revision = revision + 1
 WHERE id = $3 AND revision = $4 AND state = 'enabled'
-RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision
+RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision, held_until, holds
 `
 
 type DisableEndpointForParams struct {
@@ -251,12 +253,30 @@ func (q *Queries) DisableEndpointFor(ctx context.Context, db DBTX, arg DisableEn
 		&i.FailingSince,
 		&i.LastFailedAt,
 		&i.Revision,
+		&i.HeldUntil,
+		&i.Holds,
 	)
 	return i, err
 }
 
+const endpointAccepted = `-- name: EndpointAccepted :exec
+UPDATE /* TEMPLATE: schema */endpoint SET holds = 0
+WHERE id = $1 AND revision = $2 AND holds > 0
+`
+
+type EndpointAcceptedParams struct {
+	ID   uuid.UUID
+	Seen int64
+}
+
+// Its holds start again from the shortest.
+func (q *Queries) EndpointAccepted(ctx context.Context, db DBTX, arg EndpointAcceptedParams) error {
+	_, err := db.Exec(ctx, endpointAccepted, arg.ID, arg.Seen)
+	return err
+}
+
 const endpointByID = `-- name: EndpointByID :one
-SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision FROM /* TEMPLATE: schema */endpoint WHERE id = $1
+SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision, held_until, holds FROM /* TEMPLATE: schema */endpoint WHERE id = $1
 `
 
 func (q *Queries) EndpointByID(ctx context.Context, db DBTX, id uuid.UUID) (Endpoint, error) {
@@ -275,6 +295,8 @@ func (q *Queries) EndpointByID(ctx context.Context, db DBTX, id uuid.UUID) (Endp
 		&i.FailingSince,
 		&i.LastFailedAt,
 		&i.Revision,
+		&i.HeldUntil,
+		&i.Holds,
 	)
 	return i, err
 }
@@ -364,7 +386,7 @@ const endpointSucceeded = `-- name: EndpointSucceeded :many
 
 UPDATE /* TEMPLATE: schema */endpoint SET failing_since = NULL
 WHERE id = $1 AND revision = $2 AND failing_since IS NOT NULL
-RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision
+RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision, held_until, holds
 `
 
 type EndpointSucceededParams struct {
@@ -397,6 +419,8 @@ func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSu
 			&i.FailingSince,
 			&i.LastFailedAt,
 			&i.Revision,
+			&i.HeldUntil,
+			&i.Holds,
 		); err != nil {
 			return nil, err
 		}
@@ -406,6 +430,39 @@ func (q *Queries) EndpointSucceeded(ctx context.Context, db DBTX, arg EndpointSu
 		return nil, err
 	}
 	return items, nil
+}
+
+const holdEndpoint = `-- name: HoldEndpoint :exec
+UPDATE /* TEMPLATE: schema */endpoint SET
+    held_until = greatest(held_until, $1::timestamptz + coalesce(
+        $2::interval,
+        least($3::interval * power(2, least(holds, 30)), $4::interval)
+    )),
+    holds = holds + 1
+WHERE id = $5 AND revision = $6
+`
+
+type HoldEndpointParams struct {
+	Now   time.Time
+	Asked *time.Duration
+	Base  time.Duration
+	Most  time.Duration
+	ID    uuid.UUID
+	Seen  int64
+}
+
+// Holds the endpoint for as long as was asked, or else for base, doubled for each hold
+// since it last accepted a delivery, to at most most; or longer, if it is held so already.
+func (q *Queries) HoldEndpoint(ctx context.Context, db DBTX, arg HoldEndpointParams) error {
+	_, err := db.Exec(ctx, holdEndpoint,
+		arg.Now,
+		arg.Asked,
+		arg.Base,
+		arg.Most,
+		arg.ID,
+		arg.Seen,
+	)
+	return err
 }
 
 const insertAttempt = `-- name: InsertAttempt :exec

@@ -980,10 +980,10 @@ func TestARecordedAttemptResetsUnrecordedSends(t *testing.T) {
 func TestQuietForAllowsForFaultLimit(t *testing.T) {
 	t.Parallel()
 	r := webhooks.Retry{Schedule: []time.Duration{time.Hour}}
-	if got, want := quietFor(r, 24*time.Hour), 2*time.Hour+time.Hour+24*time.Hour; got != want {
+	if got, want := quietFor(r, 24*time.Hour), 2*time.Hour+time.Hour+2*maxHold+24*time.Hour; got != want {
 		t.Errorf("quietFor = %v, want %v", got, want)
 	}
-	if got, want := quietFor(r, -1), 3*time.Hour; got != want {
+	if got, want := quietFor(r, -1), 3*time.Hour+2*maxHold; got != want {
 		t.Errorf("quietFor never abandoning = %v, want %v", got, want)
 	}
 }

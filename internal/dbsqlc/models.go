@@ -232,6 +232,8 @@ type Endpoint struct {
 	FailingSince   *time.Time
 	LastFailedAt   *time.Time
 	Revision       int64
+	HeldUntil      *time.Time
+	Holds          int32
 }
 
 type EndpointSecret struct {

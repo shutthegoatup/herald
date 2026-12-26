@@ -276,10 +276,11 @@ func New(db DB, cfg Config) (*Client, error) {
 
 // quietFor is how long an endpoint must go without failing for its failure clock to
 // restart: twice the longest wait between retries, jittered at its longest, an hour more
-// for an attempt that ran late, and FaultLimit, as long as herald's own faults may hold one
-// up before it is abandoned. A FaultLimit that never abandons adds nothing: faults that
-// last longer than the rest restart the clock. A run of retries, however
-// slow, doesn't restart it; an endpoint nobody sent to for that long does.
+// for an attempt that ran late, twice maxHold for a hold and its release, and FaultLimit,
+// as long as herald's own faults may hold one up before it is abandoned. A FaultLimit that
+// never abandons adds nothing: faults that last longer than the rest restart the clock. A
+// run of retries, however slow, doesn't restart it; an endpoint nobody sent to for that
+// long does.
 func quietFor(r webhooks.Retry, faultLimit time.Duration) time.Duration {
 	schedule := r.Schedule
 	if schedule == nil {
@@ -290,7 +291,7 @@ func quietFor(r webhooks.Retry, faultLimit time.Duration) time.Duration {
 		longest = slices.Max(schedule)
 	}
 	jittered := time.Duration(float64(longest) * (1 + min(max(r.Jitter, 0), 1)))
-	return 2*jittered + time.Hour + max(faultLimit, 0)
+	return 2*jittered + time.Hour + 2*maxHold + max(faultLimit, 0)
 }
 
 // With returns a Client that runs its statements on db, typically the caller's

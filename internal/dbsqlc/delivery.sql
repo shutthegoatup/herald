@@ -29,7 +29,7 @@ WITH clock AS (
 )
 SELECT
     d.id, d.status, d.attempts, d.round_base, d.next_attempt_at, d.posted_at, d.unrecorded, d.faulting_since,
-    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
+    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision, e.held_until,
     m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
@@ -114,6 +114,22 @@ RETURNING coalesce(
     e.failing_since <= sqlc.arg('now')::timestamptz - sqlc.narg('disable_after')::interval, false
 )::boolean AS overdue,
 coalesce(o.failing_since IS NULL OR o.last_failed_at < sqlc.arg('now')::timestamptz - sqlc.arg('quiet')::interval, false)::boolean AS started;
+
+-- name: HoldEndpoint :exec
+-- Holds the endpoint for as long as was asked, or else for base, doubled for each hold
+-- since it last accepted a delivery, to at most most; or longer, if it is held so already.
+UPDATE /* TEMPLATE: schema */endpoint SET
+    held_until = greatest(held_until, sqlc.arg('now')::timestamptz + coalesce(
+        sqlc.narg('asked')::interval,
+        least(sqlc.arg('base')::interval * power(2, least(holds, 30)), sqlc.arg('most')::interval)
+    )),
+    holds = holds + 1
+WHERE id = sqlc.arg('id') AND revision = sqlc.arg('seen');
+
+-- name: EndpointAccepted :exec
+-- Its holds start again from the shortest.
+UPDATE /* TEMPLATE: schema */endpoint SET holds = 0
+WHERE id = @id AND revision = @seen AND holds > 0;
 
 -- name: DisableEndpointFor :one
 -- herald's own disabling, of an endpoint still enabled and unchanged; no row otherwise.
