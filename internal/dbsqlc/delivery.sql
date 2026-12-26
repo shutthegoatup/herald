@@ -116,9 +116,20 @@ RETURNING coalesce(
 coalesce(o.failing_since IS NULL OR o.last_failed_at < sqlc.arg('now')::timestamptz - sqlc.arg('quiet')::interval, false)::boolean AS started;
 
 -- name: HoldEndpoint :exec
--- Holds the endpoint until the time given, or later if it is held so already.
-UPDATE /* TEMPLATE: schema */endpoint SET held_until = greatest(held_until, @until::timestamptz)
-WHERE id = @id AND revision = @seen;
+-- Holds the endpoint for as long as was asked, or else for base, doubled for each hold
+-- since it last accepted a delivery, to at most most; or longer, if it is held so already.
+UPDATE /* TEMPLATE: schema */endpoint SET
+    held_until = greatest(held_until, sqlc.arg('now')::timestamptz + coalesce(
+        sqlc.narg('asked')::interval,
+        least(sqlc.arg('base')::interval * power(2, least(holds, 30)), sqlc.arg('most')::interval)
+    )),
+    holds = holds + 1
+WHERE id = sqlc.arg('id') AND revision = sqlc.arg('seen');
+
+-- name: EndpointAccepted :exec
+-- Its holds start again from the shortest.
+UPDATE /* TEMPLATE: schema */endpoint SET holds = 0
+WHERE id = @id AND revision = @seen AND holds > 0;
 
 -- name: DisableEndpointFor :one
 -- herald's own disabling, of an endpoint still enabled and unchanged; no row otherwise.

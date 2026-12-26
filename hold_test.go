@@ -177,7 +177,7 @@ func TestANewURLEndsAHold(t *testing.T) {
 	ctx := t.Context()
 	c, clock := newDeliveryClient(t, Config{})
 	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
-	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".endpoint SET held_until = $1", clock.Now().Add(time.Hour)); err != nil {
+	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".endpoint SET held_until = $1, holds = 3", clock.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	same, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: e.URL, Description: "renamed", EventTypes: e.EventTypes})
@@ -187,6 +187,10 @@ func TestANewURLEndsAHold(t *testing.T) {
 	moved, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: "https://example.org/b", EventTypes: e.EventTypes})
 	if err != nil || !moved.HeldUntil.IsZero() {
 		t.Errorf("a new URL: %+v, %v; want it no longer held", moved, err)
+	}
+	var holds int
+	if err := pool(t).QueryRow(ctx, "SELECT holds FROM "+c.Schema()+".endpoint").Scan(&holds); err != nil || holds != 0 {
+		t.Errorf("%d holds at a new URL, %v; want them forgotten", holds, err)
 	}
 }
 
@@ -302,5 +306,62 @@ func TestABacklogIsDeliveredToAThrottledEndpoint(t *testing.T) {
 	}
 	if got := endpointOf(t, c, e.ID); got.State != EndpointEnabled {
 		t.Errorf("%+v; want enabled", got)
+	}
+}
+
+// Throttled answers without Retry-After hold the endpoint twice as long each time, until
+// it accepts a delivery.
+func TestHoldsGrowUntilTheEndpointAccepts(t *testing.T) {
+	t.Parallel()
+	c, clock := newDeliveryClient(t, Config{})
+	r := newReceiver(t, func(n int) (int, string) {
+		if n == 4 {
+			return http.StatusOK, ""
+		}
+		return http.StatusBadGateway, ""
+	})
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	for i, want := range []time.Duration{throttleHold, 2 * throttleHold, 4 * throttleHold} {
+		if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID)); err != nil {
+			t.Fatal(err)
+		}
+		if got := endpointOf(t, c, e.ID); !got.HeldUntil.Equal(clock.Now().Add(want)) {
+			t.Errorf("hold %d: until %v, want %v from now", i+1, got.HeldUntil, want)
+		}
+		clock.Advance(want)
+	}
+	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID)); err != nil || v.Kind != Done {
+		t.Fatalf("%+v, %v; want delivered", v, err)
+	}
+	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID)); err != nil {
+		t.Fatal(err)
+	}
+	if got := endpointOf(t, c, e.ID); !got.HeldUntil.Equal(clock.Now().Add(throttleHold)) {
+		t.Errorf("after a delivery: held until %v, want %v from now", got.HeldUntil, throttleHold)
+	}
+}
+
+func TestADisabledEndpointsDeliveriesFailWithoutWaitingOutItsHold(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newDeliveryClient(t, Config{})
+	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".endpoint SET held_until = $1, holds = 3", clock.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DisableEndpoint(ctx, "t", e.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != Done {
+		t.Errorf("%+v, %v; want failed at once", v, err)
+	}
+	enabled, err := c.EnableEndpoint(ctx, "t", e.ID)
+	if err != nil || !enabled.HeldUntil.IsZero() {
+		t.Errorf("enabled again: %+v, %v; want no longer held", enabled, err)
+	}
+	var holds int
+	if err := pool(t).QueryRow(ctx, "SELECT holds FROM "+c.Schema()+".endpoint").Scan(&holds); err != nil || holds != 0 {
+		t.Errorf("%d holds after enabling, %v; want them forgotten", holds, err)
 	}
 }

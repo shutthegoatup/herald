@@ -27,6 +27,7 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
     failing_since = CASE WHEN e.url = @url THEN e.failing_since END,
     last_failed_at = CASE WHEN e.url = @url THEN e.last_failed_at END,
     held_until = CASE WHEN e.url = @url THEN e.held_until END,
+    holds = CASE WHEN e.url = @url THEN e.holds ELSE 0 END,
     url = @url,
     description = @description,
     event_types = @event_types::text[],
@@ -57,6 +58,8 @@ WITH clock AS (
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     state = 'enabled',
     failing_since = CASE WHEN e.state = 'enabled' THEN e.failing_since END,
+    held_until = CASE WHEN e.state = 'enabled' THEN e.held_until END,
+    holds = CASE WHEN e.state = 'enabled' THEN e.holds ELSE 0 END,
     revision = CASE WHEN e.state = 'enabled' THEN e.revision ELSE e.revision + 1 END,
     state_changed_at = CASE WHEN e.state = 'enabled' THEN e.state_changed_at ELSE c.now END,
     updated_at = CASE WHEN e.state = 'enabled' THEN e.updated_at ELSE c.now END

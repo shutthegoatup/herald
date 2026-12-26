@@ -90,9 +90,9 @@ type Endpoint struct {
 	// FailingSince is when the endpoint's current run of failed attempts began; zero while
 	// its latest attempt succeeded.
 	FailingSince time.Time
-	// HeldUntil is when the endpoint's latest throttled answer, or Retry-After, lets herald
-	// send it more; until then its deliveries wait, uncounted. Zero, or past, while it
-	// isn't held. A test message isn't held.
+	// HeldUntil is when the endpoint's throttled answers, or Retry-After, let herald send
+	// it more; until then its deliveries wait, uncounted. Zero, or past, while it isn't
+	// held. A test message isn't held. A new URL or enabling it again ends a hold.
 	HeldUntil time.Time
 	CreatedAt time.Time
 	UpdatedAt time.Time

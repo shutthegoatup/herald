@@ -251,7 +251,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 			return settled(Next{Kind: Wait, After: wait})
 		}
 	}
-	if d.HeldUntil != nil && !d.Test {
+	if d.HeldUntil != nil && !d.Test && EndpointState(d.EndpointState) == EndpointEnabled {
 		// Released over as long again, so a backlog doesn't all come back at once.
 		if held := d.HeldUntil.Sub(d.Now); held > 0 {
 			return settled(Next{Kind: Wait, After: held + rand.N(held)})
@@ -475,6 +475,9 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		if err := c.queries.DeliveryDelivered(ctx, q, dbsqlc.DeliveryDeliveredParams{ID: a.delivery, Attempts: a.n(), Now: &now}); err != nil {
 			return Next{}, err
 		}
+		if err := c.queries.EndpointAccepted(ctx, q, dbsqlc.EndpointAcceptedParams{ID: a.endpoint, Seen: a.endpointSeen}); err != nil {
+			return Next{}, err
+		}
 		recovered, err := c.queries.EndpointSucceeded(ctx, q, dbsqlc.EndpointSucceededParams{ID: a.endpoint, Seen: a.endpointSeen})
 		if err != nil {
 			return Next{}, err
@@ -504,8 +507,10 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		// which.
 		return c.retryLater(ctx, tx, a, now)
 	}
-	if hold := holdFor(a.res); hold > 0 {
-		if err := c.queries.HoldEndpoint(ctx, q, dbsqlc.HoldEndpointParams{ID: a.endpoint, Seen: a.endpointSeen, Until: now.Add(hold)}); err != nil {
+	if a.res.RetryAfter > 0 || a.res.Outcome == webhooks.Throttled {
+		if err := c.queries.HoldEndpoint(ctx, q, dbsqlc.HoldEndpointParams{
+			ID: a.endpoint, Seen: a.endpointSeen, Now: now, Asked: asked(a.res), Base: throttleHold, Most: maxHold,
+		}); err != nil {
 			return Next{}, err
 		}
 	}
@@ -540,8 +545,12 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 	return c.retryLater(ctx, tx, a, now)
 }
 
+// The spec asks for throttling on 429, 502 and 504, and for Retry-After to be taken into
+// account: either holds the endpoint.
 const (
-	// throttleHold is how long a throttled answer without a Retry-After holds its endpoint.
+	// throttleHold is how long a throttled answer without a Retry-After first holds its
+	// endpoint; each hold after, until it accepts a delivery, is twice as long, so an
+	// endpoint that throttles for ever is tried less and less often.
 	throttleHold = 30 * time.Second
 	// maxHold bounds a hold, so a Retry-After can't stall an endpoint's deliveries for
 	// long: each is still retried no sooner than its Retry-After asks, to the schedule's
@@ -549,17 +558,14 @@ const (
 	maxHold = time.Hour
 )
 
-// holdFor is how long the answer holds its endpoint: as long as its Retry-After asks, or
-// throttleHold if it was throttled without one, to at most maxHold. The spec asks for
-// throttling on 429, 502 and 504, and for Retry-After to be taken into account.
-func holdFor(res webhooks.Result) time.Duration {
-	switch {
-	case res.RetryAfter > 0:
-		return min(res.RetryAfter, maxHold)
-	case res.Outcome == webhooks.Throttled:
-		return throttleHold
+// asked is how long the answer's Retry-After holds its endpoint, to at most maxHold; nil
+// without one.
+func asked(res webhooks.Result) *time.Duration {
+	if res.RetryAfter <= 0 {
+		return nil
 	}
-	return 0
+	d := min(res.RetryAfter, maxHold)
+	return &d
 }
 
 // retryLater schedules the delivery's next attempt, or fails it once the schedule is spent.
