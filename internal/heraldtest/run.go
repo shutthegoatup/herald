@@ -130,7 +130,7 @@ func deliverSignsAndSends(t *testing.T, h Harness) {
 	if outcome != "delivered" || status != http.StatusNoContent || s.delivery(id).Attempts != 1 {
 		t.Errorf("attempt = %s %d", outcome, status)
 	}
-	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+	RunFinishes(t, s.q, herald.RunID(s.delivery(id).RunID))
 	if got := s.endpoint(e.ID); !got.FailingSince.IsZero() {
 		t.Errorf("failing since %v after a success", got.FailingSince)
 	}
@@ -164,7 +164,7 @@ func retriesFollowTheSchedule(t *testing.T, h Harness) {
 	if *d.Failure != "exhausted" || d.Attempts != len(schedule)+1 || r.count() != len(schedule)+1 {
 		t.Errorf("%+v after %d requests", d, r.count())
 	}
-	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+	RunFinishes(t, s.q, herald.RunID(s.delivery(id).RunID))
 }
 
 func retryAfterSlowsRetries(t *testing.T, h Harness) {
@@ -317,7 +317,7 @@ func goneDisablesTheEndpoint(t *testing.T, h Harness) {
 	if told := log.told(); len(told) != 1 || told[0].State != herald.EndpointGone {
 		t.Errorf("OnEndpointDisabled was told %+v", told)
 	}
-	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+	RunFinishes(t, s.q, herald.RunID(s.delivery(id).RunID))
 }
 
 func refusedFailsAtOnce(t *testing.T, h Harness) {
@@ -365,7 +365,7 @@ func deletedEndpointsDeliveriesGo(t *testing.T, h Harness) {
 		t.Fatal(err)
 	}
 	s.work()
-	Eventually(t, "the run to finish", func() bool { return s.q.Run(t, d).State == Finished })
+	RunFinishes(t, s.q, d)
 	if r.count() != 0 {
 		t.Error("a deleted endpoint was sent to")
 	}
@@ -861,7 +861,7 @@ func aWorkerLostMidAttemptIsRunAgain(t *testing.T, h Harness) {
 	if d := s.delivery(id); d.Attempts != 1 || !s.endpoint(e.ID).FailingSince.IsZero() {
 		t.Errorf("%+v, endpoint %+v: want the one attempt recorded, nothing failing", d, s.endpoint(e.ID))
 	}
-	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
+	RunFinishes(t, s.q, herald.RunID(s.delivery(id).RunID))
 }
 
 // The database going away after the endpoint answers loses the record: the attempt is

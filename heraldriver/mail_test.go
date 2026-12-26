@@ -34,20 +34,20 @@ func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQu
 	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
-	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: heraldtest.Quiet})
+	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: heraldtest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Migrate(t.Context(), rivermigrate.DirectionUp, nil); err != nil {
 		t.Fatal(err)
 	}
-	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Schema: schema, Logger: heraldtest.Quiet})
+	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Schema: schema, Logger: heraldtest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return mailQueue{
-		Queue:  NewEmail(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond}),
-		events: NewEmailEvents(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond}),
+		Queue:  NewEmail(rc, Config{Logger: heraldtest.Logger(t), SweepInterval: 50 * time.Millisecond}),
+		events: NewEmailEvents(rc, Config{Logger: heraldtest.Logger(t), SweepInterval: 50 * time.Millisecond}),
 		pool:   pool, schema: schema,
 	}
 }
@@ -65,7 +65,7 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{
 		Schema:               q.schema,
-		Logger:               heraldtest.Quiet,
+		Logger:               heraldtest.Logger(t),
 		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}, q.events.queue: {MaxWorkers: concurrency}},
 		Workers:              workers,
 		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob(), q.events.SweepJob()},

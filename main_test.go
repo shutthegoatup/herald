@@ -25,7 +25,14 @@ var testPool = sync.OnceValues(func() (*pgxpool.Pool, error) {
 	if url == "" {
 		return nil, nil
 	}
-	return pgxpool.New(context.Background(), url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	// The default, one connection a CPU, deadlocks on a small runner: a test that holds a
+	// lock, blocks another connection on it and polls to see it wait needs three.
+	cfg.MaxConns = 20
+	return pgxpool.NewWithConfig(context.Background(), cfg)
 })
 
 func pool(t testing.TB) *pgxpool.Pool {

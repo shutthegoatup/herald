@@ -3,6 +3,7 @@
 package heraldtest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -88,7 +89,14 @@ var testPool = sync.OnceValues(func() (*pgxpool.Pool, error) {
 	if url == "" {
 		return nil, nil
 	}
-	return pgxpool.New(context.Background(), url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	// The default, one connection a CPU, deadlocks on a small runner: a test that holds a
+	// lock, blocks another connection on it and polls to see it wait needs three.
+	cfg.MaxConns = 20
+	return pgxpool.NewWithConfig(context.Background(), cfg)
 })
 
 // Pool returns the test database's pool.
@@ -178,6 +186,48 @@ func reverse(s string) string {
 
 // Quiet is a logger that drops everything.
 var Quiet = slog.New(slog.DiscardHandler)
+
+// Logger keeps what is logged at warnings and above, and writes it to the test's log if the
+// test fails: a queue's workers say there why a run went astray.
+func Logger(t testing.TB) *slog.Logger {
+	t.Helper()
+	var (
+		mu  sync.Mutex
+		buf bytes.Buffer
+	)
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if t.Failed() && buf.Len() > 0 {
+			t.Logf("logged:\n%s", buf.Bytes())
+		}
+	})
+	return slog.New(slog.NewTextHandler(lockedWriter{&mu, &buf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+// RunFinishes waits for run to finish, failing the test with the state it was left in.
+func RunFinishes(t testing.TB, q Queue, run herald.RunID) {
+	t.Helper()
+	var last Status
+	deadline := time.Now().Add(30 * time.Second)
+	for last = q.Run(t, run); last.State != Finished; last = q.Run(t, run) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for the run to finish: %v, at %v", last.State, last.At)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
 
 // Eventually waits for cond, failing the test after 30 seconds: River's rescuer starts on a
 // stagger, under a leader it elects.

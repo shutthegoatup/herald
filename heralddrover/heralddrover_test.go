@@ -34,14 +34,14 @@ type testQueue struct {
 
 func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
 	t.Helper()
-	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Now: now, Logger: heraldtest.Quiet})
+	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Now: now, Logger: heraldtest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return &testQueue{Queue: New(d, Config{Logger: heraldtest.Quiet}), pool: pool, now: now, remote: h.remote}
+	return &testQueue{Queue: New(d, Config{Logger: heraldtest.Logger(t)}), pool: pool, now: now, remote: h.remote}
 }
 
 func (q *testQueue) Prepare(t testing.TB, c *herald.Client) {
@@ -57,7 +57,7 @@ func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
 		PollInterval:    2 * time.Millisecond,
 		PollIntervalMax: 5 * time.Millisecond,
 		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
-		Logger:          heraldtest.Quiet,
+		Logger:          heraldtest.Logger(t),
 	})
 	var d herald.Deliverer = c
 	if q.remote {
@@ -181,7 +181,7 @@ func faulting(t *testing.T) (runner, *drover.Job[job]) {
 	if err := q.pool.QueryRow(t.Context(), "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
-	return runner{client: c, logger: heraldtest.Quiet}, &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
+	return runner{client: c, logger: heraldtest.Logger(t)}, &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
 }
 
 // herald's own faults are waited out, counting nothing however long they last: herald
@@ -218,7 +218,7 @@ func TestShutdownDoesntCount(t *testing.T) {
 	if err := q.pool.QueryRow(t.Context(), "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
-	r := runner{client: c, logger: heraldtest.Quiet}
+	r := runner{client: c, logger: heraldtest.Logger(t)}
 	j := &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
 	for _, tt := range []struct {
 		cause error
@@ -247,7 +247,7 @@ func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 	pool := heraldtest.Pool(t)
 	d, err := drover.New(pool, drover.Config{
 		Schema: heraldtest.Schema(t, "herald_drover"),
-		Logger: heraldtest.Quiet,
+		Logger: heraldtest.Logger(t),
 		QueueDefaults: drover.QueueConfig{
 			TimeLimit: 300 * time.Millisecond, MaxAttempts: 1, Lease: time.Hour, RetryDelay: -1,
 			Backoff: drover.Exponential, RetryDelayMax: -1, MaxRunning: 1, RateLimit: 1, RatePeriod: time.Hour,
@@ -259,7 +259,7 @@ func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	c, err := herald.New(pool, herald.Config{Schema: heraldtest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: New(d, Config{}), Logger: heraldtest.Quiet})
+	c, err := herald.New(pool, herald.Config{Schema: heraldtest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: New(d, Config{}), Logger: heraldtest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
