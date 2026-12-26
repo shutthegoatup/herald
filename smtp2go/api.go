@@ -2,6 +2,7 @@ package smtp2go
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -54,24 +55,31 @@ func NewAPI(cfg APIConfig) (*API, error) {
 	return &API{key: cfg.Key, url: strings.TrimSuffix(cfg.URL, "/"), client: cfg.Client, now: time.Now}, nil
 }
 
-// ErrKept is a suppression smtp2go keeps: of a spam complaint, or one it refused to clear.
+// ErrKept is a suppression smtp2go keeps: of a spam complaint, a compliance block, or one
+// it didn't clear.
 var ErrKept = errors.New("smtp2go: smtp2go keeps its suppression")
 
-// clearable are the suppression types Unsuppress clears: not spam complaints, which only
-// the recipient takes back, nor smtp2go's compliance blocks.
-var clearable = []string{"bounce", "unsubscribe", "manual"}
+var (
+	// clearable are the suppression types Unsuppress clears: not spam complaints, which only
+	// the recipient takes back, nor smtp2go's compliance blocks.
+	clearable = []string{"bounce", "unsubscribe", "manual"}
+	// allTypes are every type smtp2go suppresses by.
+	allTypes = []string{"bounce", "unsubscribe", "manual", "spam", "compliance"}
+)
 
 type suppressionView struct {
 	EmailAddress     string   `json:"email_address"`
 	SuppressionTypes []string `json:"suppression_types"`
 }
 
+type suppressionResult struct {
+	EmailAddress string `json:"email_address"`
+	Reason       string `json:"reason"`
+}
+
 type suppressions struct {
 	Data struct {
-		Results []struct {
-			EmailAddress string `json:"email_address"`
-			Reason       string `json:"reason"`
-		} `json:"results"`
+		Results []suppressionResult `json:"results"`
 	} `json:"data"`
 }
 
@@ -91,48 +99,54 @@ type removed struct {
 }
 
 // Unsuppress clears smtp2go's suppressions of the address for a bounce, an unsubscribe or
-// by hand, and succeeds if there were none. It returns ErrKept, having cleared the rest, if
-// smtp2go suppresses it for a spam complaint, or refused to clear one.
+// by hand, and succeeds if smtp2go then suppresses it no more. It returns ErrKept, having
+// cleared what it could, if smtp2go still suppresses it: for a spam complaint, a compliance
+// block, or one it didn't clear.
 func (a *API) Unsuppress(ctx context.Context, addr string) error {
-	reasons, err := a.suppressed(ctx, addr, clearable)
+	held, err := a.suppressed(ctx, addr, clearable)
 	if err != nil {
 		return err
 	}
-	var kept []string
+	var reasons []string
+	for _, r := range held {
+		if r.Reason != "" {
+			reasons = append(reasons, r.Reason)
+		}
+	}
 	if len(reasons) > 0 {
 		var got removed
 		if err := a.do(ctx, "/suppression/remove", suppressionRemove{EmailAddress: addr, Reasons: reasons}, &got); err != nil {
 			return fmt.Errorf("smtp2go: clearing a suppression: %w", err)
 		}
-		for _, r := range got.Data.Suppressions {
-			if !r.Removed {
-				kept = append(kept, r.Reason)
-			}
-		}
 	}
-	spam, err := a.suppressed(ctx, addr, []string{"spam"})
+	// What smtp2go says it removed is no proof: what it holds still is.
+	left, err := a.suppressed(ctx, addr, allTypes)
 	if err != nil {
 		return err
 	}
-	if kept = append(kept, spam...); len(kept) > 0 {
+	if len(left) > 0 {
+		kept := make([]string, len(left))
+		for i, r := range left {
+			kept[i] = cmp.Or(r.Reason, "(no reason)")
+		}
 		return fmt.Errorf("%w of %s: %s", ErrKept, addr, strings.Join(kept, ", "))
 	}
 	return nil
 }
 
-// suppressed is the reasons smtp2go suppresses the address for, of the types.
-func (a *API) suppressed(ctx context.Context, addr string, types []string) ([]string, error) {
+// suppressed is smtp2go's suppressions of the address, of the types: not a domain's.
+func (a *API) suppressed(ctx context.Context, addr string, types []string) ([]suppressionResult, error) {
 	var got suppressions
 	if err := a.do(ctx, "/suppression/view", suppressionView{EmailAddress: addr, SuppressionTypes: types}, &got); err != nil {
 		return nil, fmt.Errorf("smtp2go: reading the suppressions: %w", err)
 	}
-	var reasons []string
+	var held []suppressionResult
 	for _, r := range got.Data.Results {
-		if strings.EqualFold(r.EmailAddress, addr) && r.Reason != "" {
-			reasons = append(reasons, r.Reason)
+		if strings.EqualFold(r.EmailAddress, addr) {
+			held = append(held, r)
 		}
 	}
-	return reasons, nil
+	return held, nil
 }
 
 type activitySearch struct {
@@ -154,13 +168,12 @@ type activity struct {
 }
 
 type activityEvent struct {
-	EmailID       string            `json:"email_id"`
-	Event         string            `json:"event"`
-	Recipient     string            `json:"recipient"`
-	Date          string            `json:"date"`
-	SMTPResponse  string            `json:"smtp_response"`
-	Reason        string            `json:"reason"`
-	CustomHeaders map[string]string `json:"custom_headers"`
+	EmailID      string `json:"email_id"`
+	Event        string `json:"event"`
+	Recipient    string `json:"recipient"`
+	Date         string `json:"date"`
+	SMTPResponse string `json:"smtp_response"`
+	Reason       string `json:"reason"`
 }
 
 const (
@@ -193,12 +206,16 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 			return herald.LookedUp{}, fmt.Errorf("smtp2go: searching for email %s: %w", e.ID, err)
 		}
 		for _, raw := range page.Data.Events {
-			var ae activityEvent
-			if err := json.Unmarshal(raw, &ae); err != nil {
-				return herald.LookedUp{}, fmt.Errorf("smtp2go: reading an activity event: %w", err)
+			// The recipient's other emails' events are skipped, unread.
+			var headers struct {
+				CustomHeaders map[string]jsontext.Value `json:"custom_headers"`
 			}
-			if messageID(ae.CustomHeaders) != e.ID {
+			if json.Unmarshal(raw, &headers, lenient...) != nil || messageID(headers.CustomHeaders) != e.ID {
 				continue
+			}
+			var ae activityEvent
+			if err := json.Unmarshal(raw, &ae, lenient...); err != nil {
+				return herald.LookedUp{}, fmt.Errorf("smtp2go: reading an event of email %s: %w", e.ID, err)
 			}
 			got.Found = true
 			if ev, ok := ae.event(); ok {
@@ -211,15 +228,23 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 		}
 		req.ContinueToken = *page.Data.ContinueToken
 	}
-	return herald.LookedUp{}, fmt.Errorf("smtp2go: searching for email %s: more than %d pages of the recipient's events", e.ID, maxPages)
+	// What is found stands: a later lookup finds the rest.
+	if got.Found {
+		return got, nil
+	}
+	return herald.LookedUp{}, fmt.Errorf("smtp2go: searching for email %s: not in %d pages of the recipient's events", e.ID, maxPages)
 }
 
+// lenient reads what smtp2go sends as it comes.
+var lenient = []json.Options{jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)}
+
 // messageID is herald's EmailID of the Message-ID among the headers, however its name is
-// cased.
-func messageID(headers map[string]string) herald.EmailID {
+// cased: zero if it is none, or not a string.
+func messageID(headers map[string]jsontext.Value) herald.EmailID {
 	for k, v := range headers {
-		if strings.EqualFold(k, "Message-ID") {
-			return emailID(v)
+		var id string
+		if strings.EqualFold(k, "Message-ID") && json.Unmarshal(v, &id) == nil {
+			return emailID(id)
 		}
 	}
 	return herald.EmailID{}
@@ -250,6 +275,7 @@ func (ae activityEvent) event() (herald.EmailEvent, bool) {
 		return herald.EmailEvent{}, false
 	}
 	ev.Status, _ = email.ReplyStatus(ev.Detail)
+	ev.Kind = classify(ev.Kind, ev.Status)
 	ev.Key = key(ev, ae.EmailID, ae.Date)
 	return ev, true
 }
@@ -301,7 +327,7 @@ func (a *API) do(ctx context.Context, path string, in, out any) error {
 		}
 		return errors.New(resp.Status)
 	}
-	if err := json.Unmarshal(answer, out); err != nil {
+	if err := json.Unmarshal(answer, out, lenient...); err != nil {
 		return fmt.Errorf("reading the answer: %w", err)
 	}
 	return nil

@@ -12,7 +12,10 @@
 // API clears smtp2go's suppressions with herald's (herald.MailerConfig.ProviderSuppressions),
 // and looks emails up in smtp2go's activity for herald.Mailer.Sweep
 // (herald.MailerConfig.Lookup), by the recipient and the Message-ID herald sets. An event
-// looked up and its webhook are stored once if smtp2go gives them the same time.
+// looked up and its webhook are stored once if smtp2go gives them the same time. Both rest
+// on smtp2go's API reference alone: that its activity gives the Message-ID as a custom
+// header, and that the reasons its suppressions are listed with are those it removes, are
+// not yet proven against its live API.
 package smtp2go
 
 import (
@@ -202,14 +205,22 @@ func (f fields) event() (herald.EmailEvent, bool, error) {
 		return herald.EmailEvent{}, false, fmt.Errorf("%w: no rcpt", ErrPayload)
 	}
 	ev.Status, _ = email.ReplyStatus(ev.Detail)
-	// smtp2go says only "hard" or "soft"; one it doesn't classify is read from its status.
-	if ev.Kind == herald.EventSoftBounce && f["bounce"] == "" && ev.Status.Permanent() {
-		ev.Kind = herald.EventHardBounce
+	if f["bounce"] == "" {
+		ev.Kind = classify(ev.Kind, ev.Status)
 	}
 	ev.Email = emailID(f["message-id"])
 	ev.OccurredAt = parseTime(f["time"])
 	ev.Key = key(ev, f["email_id"], f["time"])
 	return ev, true, nil
+}
+
+// classify reads a soft bounce smtp2go hasn't called hard from its status: a permanent one
+// is hard. The webhooks and the activity read the same bounce alike, so it has one key.
+func classify(kind herald.EmailEventKind, status email.Status) herald.EmailEventKind {
+	if kind == herald.EventSoftBounce && status.Permanent() {
+		return herald.EventHardBounce
+	}
+	return kind
 }
 
 // emailID reads herald's EmailID from a Message-ID herald set: the ID, then "@" and the

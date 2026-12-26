@@ -90,8 +90,8 @@ func TestUnsuppressClearsWhatSmtp2goWillClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	views := f.bodies("/v3/suppression/view")
-	if len(views) != 2 || !equalAny(views[0]["suppression_types"], "bounce", "unsubscribe", "manual") || !equalAny(views[1]["suppression_types"], "spam") {
-		t.Errorf("viewed %v, want the clearable types, then spam", views)
+	if len(views) != 2 || !equalAny(views[0]["suppression_types"], "bounce", "unsubscribe", "manual") || !equalAny(views[1]["suppression_types"], "bounce", "unsubscribe", "manual", "spam", "compliance") {
+		t.Errorf("viewed %v, want the clearable types, then every type", views)
 	}
 	if got := f.bodies("/v3/suppression/remove"); len(got) != 1 || got[0]["email_address"] != "ada@example.org" || !equalAny(got[0]["reasons"], "bounce", "manual") {
 		t.Errorf("removed %v, want the bounce and manual suppressions", got)
@@ -125,10 +125,16 @@ func TestUnsuppressOfAnAddressSmtp2goDoesntSuppressClearsNothing(t *testing.T) {
 func TestUnsuppressSaysWhatSmtp2goKeeps(t *testing.T) {
 	t.Parallel()
 	for name, answers := range map[string]map[string][]string{
-		"a spam complaint": {"/v3/suppression/view": {view(), view("spam")}},
+		"a spam complaint":   {"/v3/suppression/view": {view(), view("spam")}},
+		"a compliance block": {"/v3/suppression/view": {view(), view("compliance")}},
+		"one with no reason": {"/v3/suppression/view": {view(""), view("")}},
 		"a refusal": {
-			"/v3/suppression/view":   {view("bounce"), view()},
+			"/v3/suppression/view":   {view("bounce"), view("bounce")},
 			"/v3/suppression/remove": {`{"request_id":"r","data":{"suppressions":[{"email_address":"ada@example.org","reason":"bounce","removed":false}]}}`},
+		},
+		"a removal that didn't": {
+			"/v3/suppression/view":   {view("Hard bounce: 550 5.1.1"), view("Hard bounce: 550 5.1.1")},
+			"/v3/suppression/remove": {`{"request_id":"r","data":{"suppressions":[]}}`},
 		},
 	} {
 		a, _ := newAPI(t, answers)
@@ -238,5 +244,53 @@ func TestUnsuppressLeavesADomainsSuppression(t *testing.T) {
 	}
 	if n := len(f.bodies("/v3/suppression/remove")); n != 0 {
 		t.Errorf("removed %d times, want the domain's suppression left", n)
+	}
+}
+
+func TestALookupSkipsTheEventsOfOtherEmailsItCantRead(t *testing.T) {
+	t.Parallel()
+	emailID, _ := herald.ParseEmailID(id)
+	odd := []string{
+		`{"event":"delivered","recipient":"ada@example.org","custom_headers":{"Message-ID":["<a@example.com>","<b@example.com>"]}}`,
+		`{"event":"delivered","event":"opened","recipient":"ada@example.org","custom_headers":{"Message-ID":"<01890a5d-ac96-774b-bcce-b302099a8057@example.com>"}}`,
+		`{"event":"delivered","recipient":"ada@example.org","custom_headers":{"Message-ID":7}}`,
+	}
+	// Its own event names a field twice, as smtp2go may.
+	own := strings.Replace(fakeEvent("delivered", id, "250 OK"), `"host":"mx.example.org"`, `"host":"mx.example.org","host":"mx2.example.org"`, 1)
+	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": {activityEvents("", append(odd, own)...)}})
+	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"})
+	if err != nil || !got.Found || len(got.Events) != 1 || got.Events[0].Kind != herald.EventDelivered {
+		t.Errorf("looked up %+v, %v; want the delivery, the others skipped", got, err)
+	}
+}
+
+func TestALookupPastItsPagesKeepsWhatItFound(t *testing.T) {
+	t.Parallel()
+	emailID, _ := herald.ParseEmailID(id)
+	pages := []string{activityEvents("more", fakeEvent("delivered", id, "250 OK"))}
+	for range maxPages {
+		pages = append(pages, activityEvents("more"))
+	}
+	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": pages})
+	if got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"}); err != nil || !got.Found || len(got.Events) != 1 {
+		t.Errorf("looked up %+v, %v; want the delivery found on the first page", got, err)
+	}
+}
+
+func TestAnUnclassifiedBounceHasItsWebhooksKey(t *testing.T) {
+	t.Parallel()
+	emailID, _ := herald.ParseEmailID(id)
+	response := "550 5.1.1 <ada@example.org>: Recipient address rejected: User unknown"
+	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": {activityEvents("", fakeEvent("soft-bounced", id, response))}})
+	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"})
+	if err != nil || len(got.Events) != 1 {
+		t.Fatalf("looked up %+v, %v", got, err)
+	}
+	webhook, err := Parse([]byte(strings.Replace(bounceJSON, `"bounce":"hard",`, "", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := got.Events[0]; ev.Kind != herald.EventHardBounce || ev.Key != webhook[0].Key {
+		t.Errorf("bounce %s %s, want the webhook's %s %s", ev.Kind, ev.Key, webhook[0].Kind, webhook[0].Key)
 	}
 }
