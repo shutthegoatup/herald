@@ -198,6 +198,7 @@ const (
 	EmailEventKindRejected     EmailEventKind = "rejected"
 	EmailEventKindUnsubscribed EmailEventKind = "unsubscribed"
 	EmailEventKindOther        EmailEventKind = "other"
+	EmailEventKindReactivated  EmailEventKind = "reactivated"
 )
 
 func (e *EmailEventKind) Scan(src interface{}) error {
@@ -383,6 +384,7 @@ const (
 	EmailSuppressionReasonSoftBounces EmailSuppressionReason = "soft_bounces"
 	EmailSuppressionReasonRejected    EmailSuppressionReason = "rejected"
 	EmailSuppressionReasonManual      EmailSuppressionReason = "manual"
+	EmailSuppressionReasonProvider    EmailSuppressionReason = "provider"
 )
 
 func (e *EmailSuppressionReason) Scan(src interface{}) error {

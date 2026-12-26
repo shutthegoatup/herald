@@ -19,6 +19,14 @@ type MailSender interface {
 	Send(ctx context.Context, m email.Message) email.Result
 }
 
+// ProviderSuppressions clears the relay provider's own suppression of an address, as
+// postmark.Suppressions does.
+type ProviderSuppressions interface {
+	// Unsuppress clears the provider's suppression of the address, and succeeds if there
+	// was none.
+	Unsuppress(ctx context.Context, addr string) error
+}
+
 // MailerConfig configures a Mailer. Queue and Sender are required.
 type MailerConfig struct {
 	// Schema holds herald's tables, as Config.Schema. Default "herald". A schema holds one
@@ -35,6 +43,9 @@ type MailerConfig struct {
 	// complaints: a Queue of its own, so they don't wait behind sends, or share their rate
 	// limit. Required to record events.
 	Events Queue
+
+	// ProviderSuppressions, if set, is cleared by Unsuppress with herald's own.
+	ProviderSuppressions ProviderSuppressions
 
 	// Retry is how long to wait after each send the relay defers before sending again.
 	// Nil is DefaultEmailRetry: about three days in all. An email deferred once more fails
@@ -150,6 +161,7 @@ type Mailer struct {
 	sql       *schemaSQL
 	queue     Queue
 	events    Queue
+	provider  ProviderSuppressions
 	sender    MailSender
 	retry     []time.Duration
 	sendLimit time.Duration
@@ -201,7 +213,7 @@ func NewMailer(db DB, cfg MailerConfig) (*Mailer, error) {
 	}
 	return &Mailer{
 		db: db, queries: dbsqlc.New(), schema: cfg.Schema, sql: newSchemaSQL(cfg.Schema),
-		queue: cfg.Queue, events: cfg.Events, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
+		queue: cfg.Queue, events: cfg.Events, provider: cfg.ProviderSuppressions, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
 		grace: cfg.ShutdownGrace, retention: cfg.Retention, logger: cfg.Logger, hooks: cfg.Hooks,
 		now: cfg.Now,
 	}, nil

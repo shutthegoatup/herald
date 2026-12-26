@@ -24,7 +24,14 @@ func Example() {
 		pool          *pgxpool.Pool
 		sends, events herald.Queue
 	)
-	m, err := herald.NewMailer(pool, herald.MailerConfig{Queue: sends, Events: events, Sender: postmark.Sender(relay)})
+	// Unsuppress clears Postmark's suppression of an address with herald's.
+	suppressions, err := postmark.NewSuppressions(postmark.SuppressionsConfig{Token: token})
+	if err != nil {
+		log.Fatal(err)
+	}
+	m, err := herald.NewMailer(pool, herald.MailerConfig{
+		Queue: sends, Events: events, Sender: postmark.Sender(relay), ProviderSuppressions: suppressions,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}

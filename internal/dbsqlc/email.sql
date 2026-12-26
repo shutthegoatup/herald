@@ -187,7 +187,7 @@ WITH i AS (
 SELECT EXISTS (SELECT 1 FROM i)::boolean AS stored;
 
 -- name: LockEmailEvent :one
-SELECT id, provider, kind, email_id, recipient, status, detail, received_at, provider_suppressed,
+SELECT id, provider, kind, email_id, recipient, status, detail, occurred_at, received_at, provider_suppressed,
     coalesce(sqlc.narg('now')::timestamptz, statement_timestamp())::timestamptz AS now
 FROM /* TEMPLATE: schema */email_event
 WHERE run_id = @run_id AND applied_at IS NULL
@@ -268,3 +268,17 @@ FROM /* TEMPLATE: schema */email_event AS v
 JOIN /* TEMPLATE: schema */email AS e ON e.id = v.email_id
 WHERE e.tenant = @tenant AND e.id = @id
 ORDER BY v.received_at, v.id;
+
+-- name: ClearProviderSuppression :execrows
+DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = @address AND reason = 'provider';
+
+-- name: NewerProviderWord :one
+-- Whether the provider said otherwise of the address since: a reactivation since it stopped
+-- sending to it, or its stopping since a reactivation. Its webhooks come out of order, and
+-- its own clock orders them.
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */email_event AS v
+    WHERE v.recipient = @recipient AND v.provider = @provider AND v.result = 'applied'
+        AND v.occurred_at > @occurred_at
+        AND CASE WHEN @reactivation::boolean THEN v.provider_suppressed ELSE v.kind = 'reactivated' END
+)::boolean AS newer;
