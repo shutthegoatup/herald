@@ -42,6 +42,11 @@
 // suppressed as the event says, and MailerHooks.OnEvent is told. An address is suppressed
 // once for each reason, and is sent to again only when each is cleared.
 //
+// A callback can be lost. [Mailer.Sweep], called every few minutes, asks the provider
+// through MailerConfig.Lookup what came of each email accepted or unknown with no outcome,
+// on a schedule that ends after a few days, and records what it holds as its callbacks
+// would have.
+//
 // herald handles no signals itself: the application ends its workers' context on one, as
 // with [os/signal.NotifyContext], and every call honours its context. Records of what was
 // already sent outlive it.

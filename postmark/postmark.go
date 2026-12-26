@@ -262,11 +262,22 @@ func parseTime(s string) time.Time {
 	return t.UTC()
 }
 
+// deliveryKey identifies the message's delivery to the recipient, however herald heard of
+// it: there is one.
+func deliveryKey(messageID, recipient string) string {
+	return "Delivery:" + messageID + ":" + strings.ToLower(strings.TrimSpace(recipient))
+}
+
 // key identifies the event: a bounce's or complaint's own ID, and a hash of what makes it
 // this event for the types that have none, so one sent again is stored once.
 func (w webhook) key() string {
-	if w.ID != 0 && (w.RecordType == "Bounce" || w.RecordType == "SpamComplaint") {
-		return w.RecordType + ":" + strconv.FormatInt(w.ID, 10)
+	switch {
+	case w.ID != 0 && (w.RecordType == "SpamComplaint" || w.Type == "SpamComplaint"):
+		return "SpamComplaint:" + strconv.FormatInt(w.ID, 10)
+	case w.ID != 0 && w.RecordType == "Bounce":
+		return "Bounce:" + strconv.FormatInt(w.ID, 10)
+	case w.RecordType == "Delivery" && w.MessageID != "":
+		return deliveryKey(w.MessageID, w.Recipient)
 	}
 	h := sha256.New()
 	for _, f := range []string{

@@ -67,6 +67,10 @@ UPDATE /* TEMPLATE: schema */email SET
     response = sqlc.narg('response'),
     error = sqlc.narg('error'),
     accepted_at = CASE WHEN @state::/* TEMPLATE: schema */email_state = 'accepted' THEN @now::timestamptz END,
+    -- An email settled accepted or unknown starts its lookups again.
+    lookups = 0,
+    lookup_failures = 0,
+    lookup_at = sqlc.narg('lookup_at'),
     updated_at = @now
 WHERE id = @id;
 
@@ -160,6 +164,9 @@ UPDATE /* TEMPLATE: schema */email SET
     state = CASE WHEN sending_at IS NULL THEN 'failed' ELSE 'unknown' END::/* TEMPLATE: schema */email_state,
     failure = CASE WHEN sending_at IS NULL THEN 'abandoned' END::/* TEMPLATE: schema */email_failure,
     error = coalesce(error, @error),
+    -- An unknown one is looked up after @lookup_after, as any other is.
+    lookup_at = CASE WHEN sending_at IS NOT NULL
+        THEN coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) + @lookup_after::interval END,
     updated_at = coalesce(sqlc.narg('now')::timestamptz, statement_timestamp())
 WHERE run_id = @run_id AND state = 'queued'
 RETURNING id, tenant, recipient, state;
@@ -208,6 +215,8 @@ UPDATE /* TEMPLATE: schema */email SET
     answer = NULL,
     -- An unknown email the relay has news of was accepted.
     accepted_at = coalesce(accepted_at, @now),
+    -- An outcome ends the lookups.
+    lookup_at = NULL,
     updated_at = @now
 WHERE id = @id;
 
@@ -288,3 +297,40 @@ SELECT EXISTS (
     WHERE v.recipient = @recipient AND v.provider = @provider AND v.result = 'applied'
         AND v.provider_suppressed AND v.occurred_at > @occurred_at
 )::boolean AS newer;
+
+-- name: ClaimEmailLookup :one
+-- Claims the email whose lookup is longest due, moving its lookup_at to lease_until so
+-- another Sweep passes it by while this one asks. The claim is the pair of lookups and
+-- lookup_at it returns: whatever ends it checks both are unchanged.
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+), due AS (
+    SELECT m.id FROM /* TEMPLATE: schema */email AS m, clock AS c
+    WHERE m.lookup_at <= c.now
+    ORDER BY m.lookup_at
+    LIMIT 1
+    FOR UPDATE OF m SKIP LOCKED
+)
+UPDATE /* TEMPLATE: schema */email AS e SET
+    lookup_at = c.now + @lease::interval
+FROM due, clock AS c
+WHERE e.id = due.id
+RETURNING e.id, e.recipient, e.state, e.lookups, e.lookup_failures, e.lookup_at::timestamptz AS leased_until,
+    coalesce(e.accepted_at, e.sending_at, e.updated_at)::timestamptz AS sent_at, c.now::timestamptz AS now;
+
+-- name: EndEmailLookup :exec
+-- Ends a claimed lookup: counts it if counted, and sets when the email is next looked up,
+-- or that it isn't, unless an outcome came or another Sweep took it meanwhile.
+UPDATE /* TEMPLATE: schema */email SET
+    lookups = lookups + CASE WHEN @counted::boolean THEN 1 ELSE 0 END,
+    lookup_failures = @failures,
+    lookup_at = sqlc.narg('lookup_at')
+WHERE id = @id AND state IN ('accepted', 'unknown')
+    AND lookups = @lookups AND lookup_at = sqlc.arg('leased_until')::timestamptz;
+
+-- name: AcceptUnknownEmail :execrows
+-- Settles an unknown email the provider has as accepted.
+UPDATE /* TEMPLATE: schema */email SET
+    state = 'accepted', sending_at = NULL, answer = NULL,
+    accepted_at = coalesce(accepted_at, @now), updated_at = @now
+WHERE id = @id AND state = 'unknown';

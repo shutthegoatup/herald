@@ -259,7 +259,7 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 	answered := row.Attempts + 1
 	switch {
 	case res.Outcome == email.Accepted:
-		if err := m.queries.SettleEmail(ctx, q, settleParams(row.ID, dbsqlc.EmailStateAccepted, nil, answered, now, res)); err != nil {
+		if err := m.settleEmail(ctx, q, settleParams(row.ID, dbsqlc.EmailStateAccepted, nil, answered, now, res)); err != nil {
 			return Next{}, err
 		}
 		ended, err := m.queries.RelayAccepted(ctx, q)
@@ -285,7 +285,7 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 		wait := m.retry[answered-1]
 		p := settleParams(row.ID, dbsqlc.EmailStateQueued, nil, answered, now, res)
 		p.NextAttemptAt = now.Add(wait)
-		if err := m.queries.SettleEmail(ctx, q, p); err != nil {
+		if err := m.settleEmail(ctx, q, p); err != nil {
 			return Next{}, err
 		}
 		return Next{Kind: Retry, After: wait, Err: res.Err}, nil
@@ -302,7 +302,7 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 	case res.Outcome == email.Refused:
 		return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailRefused, &res)
 	default: // email.Unknown
-		if err := m.queries.SettleEmail(ctx, q, settleParams(row.ID, dbsqlc.EmailStateUnknown, nil, answered, now, res)); err != nil {
+		if err := m.settleEmail(ctx, q, settleParams(row.ID, dbsqlc.EmailStateUnknown, nil, answered, now, res)); err != nil {
 			return Next{}, err
 		}
 		if m.hooks.OnUnknown != nil {
@@ -353,7 +353,7 @@ func (m *Mailer) failNext(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts
 		r = *res
 	}
 	failure := dbsqlc.EmailFailure(f)
-	if err := m.queries.SettleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateFailed, &failure, attempts, now, r)); err != nil {
+	if err := m.settleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateFailed, &failure, attempts, now, r)); err != nil {
 		return Next{}, err
 	}
 	outcome.State, outcome.Failure = EmailFailed, f
@@ -366,7 +366,7 @@ func (m *Mailer) failNext(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts
 }
 
 func (m *Mailer) unknown(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, cause error) error {
-	if err := m.queries.SettleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateUnknown, nil, attempts, now, email.Result{Err: cause})); err != nil {
+	if err := m.settleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateUnknown, nil, attempts, now, email.Result{Err: cause})); err != nil {
 		return err
 	}
 	if m.hooks.OnUnknown == nil {
@@ -433,7 +433,7 @@ func (m *Mailer) Abandon(ctx context.Context, runs ...RunID) error {
 	for _, r := range queued {
 		err := m.inTx(ctx, func(tx pgx.Tx) error {
 			gaveUp := errQueueGaveUpOnEmail.Error()
-			row, err := m.queries.AbandonEmail(ctx, m.on(tx), dbsqlc.AbandonEmailParams{RunID: r, Error: &gaveUp, Now: m.clock()})
+			row, err := m.queries.AbandonEmail(ctx, m.on(tx), dbsqlc.AbandonEmailParams{RunID: r, Error: &gaveUp, Now: m.clock(), LookupAfter: m.lookupAfter[0]})
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}

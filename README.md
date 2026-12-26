@@ -45,8 +45,12 @@ Status: v0.x. The API may change in a minor release until v1.
   own; each event is kept as it came. `herald/postmark` reads Postmark's, matched to each
   email by metadata its `Sender` sets, as Postmark replaces the Message-ID; an address
   Postmark stops sending to is suppressed in herald too, until Postmark reactivates it,
-  and with `postmark.Suppressions` herald's `Unsuppress` clears Postmark's with its own. It is built from Postmark's
-  documented examples, not yet its live webhooks.
+  and with `postmark.API` herald's `Unsuppress` clears Postmark's with its own. It is
+  built from Postmark's documented examples, not yet its live webhooks.
+- `Mailer.Sweep`, with a provider's lookup such as `postmark.API`, asks the provider what
+  came of an email whose callbacks were lost, an hour after it was accepted or left
+  unknown and less often for four days: an unknown one the provider has is accepted, never
+  sent again, and each settles by the events the provider holds.
 
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.
