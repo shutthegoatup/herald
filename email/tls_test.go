@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"net"
 	"strconv"
@@ -107,8 +108,8 @@ func TestStartTLSLogsInAndSends(t *testing.T) {
 func TestARelayWithoutStartTLSIsSentNothing(t *testing.T) {
 	t.Parallel()
 	r, pool := tlsRelay(t, noTLS)
-	if res := tlsSender(t, r, StartTLS, pool).Send(t.Context(), message()); res.Outcome == Accepted || res.Err == nil {
-		t.Fatalf("%+v; want a failure", res)
+	if res := tlsSender(t, r, StartTLS, pool).Send(t.Context(), message()); res.Outcome != Refused || res.Step != StepTLS || !errors.Is(res.Err, ErrNoStartTLS) {
+		t.Fatalf("%+v; want refused at TLS: STARTTLS isn't offered", res)
 	}
 	if len(r.received()) != 0 || len(r.logins()) != 0 {
 		t.Errorf("the relay received %d messages and %d logins in the clear, want none", len(r.received()), len(r.logins()))
@@ -130,8 +131,8 @@ func TestARelayWithAnUntrustedCertificateIsSentNothing(t *testing.T) {
 	t.Parallel()
 	for name, mode := range map[Security]relayTLS{StartTLS: offersStartTLS, ImplicitTLS: implicitTLS} {
 		r, _ := tlsRelay(t, mode)
-		if res := tlsSender(t, r, name, x509.NewCertPool()).Send(t.Context(), message()); res.Outcome == Accepted || res.Err == nil {
-			t.Errorf("security %d: %+v; want a failure", name, res)
+		if res := tlsSender(t, r, name, x509.NewCertPool()).Send(t.Context(), message()); res.Outcome != Deferred || res.Step != StepTLS {
+			t.Errorf("security %d: %+v; want deferred at TLS", name, res)
 		}
 		if len(r.received()) != 0 || len(r.logins()) != 0 {
 			t.Errorf("security %d: the relay received %d messages and %d logins, want none", name, len(r.received()), len(r.logins()))

@@ -177,37 +177,38 @@ func TestTheRelaysAnswerSaysWhatCameOfTheMessage(t *testing.T) {
 		name   string
 		script func(*relay)
 		want   Outcome
+		step   Step
 		code   int
 		status Status
 	}{
 		{"a 4xx to MAIL FROM is deferred", func(r *relay) {
 			r.mail = func() error { return reply(451, [3]int{4, 3, 0}, "try again later") }
-		}, Deferred, 451, Status{4, 3, 0}},
+		}, Deferred, StepEnvelope, 451, Status{4, 3, 0}},
 		{"a 5xx to MAIL FROM is refused", func(r *relay) {
 			r.mail = func() error { return reply(550, [3]int{5, 7, 1}, "sender not verified") }
-		}, Refused, 550, Status{5, 7, 1}},
+		}, Refused, StepEnvelope, 550, Status{5, 7, 1}},
 		{"a 5xx to RCPT TO rejects the recipient", func(r *relay) {
 			r.rcpt = func() error { return reply(550, [3]int{5, 1, 1}, "no such user") }
-		}, Rejected, 550, Status{5, 1, 1}},
+		}, Rejected, StepEnvelope, 550, Status{5, 1, 1}},
 		{"a 4xx to RCPT TO is deferred", func(r *relay) {
 			r.rcpt = func() error { return reply(452, [3]int{4, 2, 2}, "mailbox full") }
-		}, Deferred, 452, Status{4, 2, 2}},
+		}, Deferred, StepEnvelope, 452, Status{4, 2, 2}},
 		{"a 5xx after the message is refused", func(r *relay) {
 			r.data = func(*smtp.Conn) error { return reply(554, [3]int{5, 7, 1}, "message refused") }
-		}, Refused, 554, Status{5, 7, 1}},
+		}, Refused, StepMessage, 554, Status{5, 7, 1}},
 		{"a 4xx after the message is deferred", func(r *relay) {
 			r.data = func(*smtp.Conn) error { return reply(451, [3]int{4, 3, 0}, "queue full") }
-		}, Deferred, 451, Status{4, 3, 0}},
+		}, Deferred, StepMessage, 451, Status{4, 3, 0}},
 		{"a connection lost after the message is unknown", func(r *relay) {
 			r.data = func(c *smtp.Conn) error { _ = c.Conn().Close(); return nil }
-		}, Unknown, 0, Status{}},
+		}, Unknown, StepMessage, 0, Status{}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRelay(t, tt.script)
 			res := r.sender(t, Options{}).Send(t.Context(), message())
-			if res.Outcome != tt.want || res.Code != tt.code || res.Status != tt.status || res.Err == nil {
-				t.Errorf("%+v; want %v, code %d, status %v, with why", res, tt.want, tt.code, tt.status)
+			if res.Outcome != tt.want || res.Step != tt.step || res.Code != tt.code || res.Status != tt.status || res.Err == nil {
+				t.Errorf("%+v; want %v at %v, code %d, status %v, with why", res, tt.want, tt.step, tt.code, tt.status)
 			}
 		})
 	}
@@ -289,7 +290,7 @@ func TestAMessageAcceptedIsAcceptedWhateverFollows(t *testing.T) {
 		}
 	})
 	res := r.sender(t, Options{}).Send(t.Context(), message())
-	if res.Outcome != Accepted || res.Response != "2.0.0 OK id=1" {
+	if res.Outcome != Accepted || res.Step != StepNone || res.Response != "2.0.0 OK id=1" {
 		t.Errorf("%+v; want accepted, with the relay's answer", res)
 	}
 }
@@ -391,8 +392,8 @@ func TestARelayThatCantBeReachedIsDeferred(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res := s.Send(t.Context(), message()); res.Outcome != Deferred || res.Err == nil {
-		t.Errorf("%+v; want deferred", res)
+	if res := s.Send(t.Context(), message()); res.Outcome != Deferred || res.Step != StepConnect || res.Err == nil {
+		t.Errorf("%+v; want deferred at connect", res)
 	}
 }
 
@@ -403,8 +404,8 @@ func TestLoggingIn(t *testing.T) {
 		t.Errorf("with the right password: %+v; want accepted", res)
 	}
 	res := r.sender(t, Options{Username: "herald", Password: "wrong"}).Send(t.Context(), message())
-	if res.Outcome != Refused || res.Code != 535 || res.Status != (Status{5, 7, 8}) {
-		t.Errorf("with the wrong password: %+v; want refused with 535 5.7.8", res)
+	if res.Outcome != Refused || res.Step != StepLogin || res.Code != 535 || res.Status != (Status{5, 7, 8}) {
+		t.Errorf("with the wrong password: %+v; want refused at login with 535 5.7.8", res)
 	}
 	if len(r.received()) != 1 {
 		t.Errorf("the relay received %d messages, want 1", len(r.received()))
@@ -436,5 +437,64 @@ func TestAMessageThatCantBeSentIsInvalid(t *testing.T) {
 	}
 	if len(r.received()) != 0 {
 		t.Errorf("the relay received %d messages, want none", len(r.received()))
+	}
+}
+
+func TestARelayThatRefusesAtItsGreetingIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.WriteString(c, "554 5.7.1 no service for you\r\n")
+		_, _ = io.Copy(io.Discard, c)
+	}()
+	r := &relay{addr: l.Addr().String()}
+	res := r.sender(t, Options{}).Send(t.Context(), message())
+	if res.Outcome != Refused || res.Step != StepConnect || res.Code != 554 || !res.Step.Relay() {
+		t.Errorf("%+v; want refused at connect, a relay fault", res)
+	}
+}
+
+func TestStepsBeforeTheEnvelopeAreTheRelays(t *testing.T) {
+	t.Parallel()
+	for step, relay := range map[Step]bool{
+		StepNone: false, StepConnect: true, StepTLS: true, StepLogin: true, StepEnvelope: false, StepMessage: false,
+	} {
+		if step.Relay() != relay {
+			t.Errorf("%v.Relay() = %v, want %v", step, step.Relay(), relay)
+		}
+	}
+}
+
+func TestAPasswordIsNeverSentInTheClearToAnotherHost(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skipf("no second loopback address here: %v", err)
+	}
+	r := &relay{release: make(chan struct{}), addr: l.Addr().String()}
+	s := smtp.NewServer(smtp.BackendFunc(func(c *smtp.Conn) (smtp.Session, error) {
+		return &session{r: r, c: c}, nil
+	}))
+	s.AllowInsecureAuth = true
+	go func() { _ = s.Serve(l) }()
+	t.Cleanup(func() {
+		close(r.release)
+		_ = s.Close()
+	})
+	res := r.sender(t, Options{Username: "herald", Password: "secret"}).Send(t.Context(), message())
+	if res.Outcome == Accepted || res.Step != StepLogin {
+		t.Errorf("%+v; want a failure at login", res)
+	}
+	if len(r.logins()) != 0 {
+		t.Errorf("the relay was sent %d logins in the clear, want none", len(r.logins()))
 	}
 }
