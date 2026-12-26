@@ -24,7 +24,8 @@ change must pass them.
 Every merge to main is released once CI passes on it. The version comes from the titles of
 the pull requests merged since the last release, which must be Conventional Commits headers:
 `feat` makes a minor version, `!` a minor one before v1, and anything else a patch; from v1
-a breaking change needs a new module path. gorelease's suggestion wins when it is higher, so a title can't understate an
-API change. A breaking change says what users must change in a paragraph of its description
-that starts `BREAKING CHANGE:`. The release's notes list those pull requests and say when
-the schema changed. To publish a prerelease, push its tag by hand, such as `v0.3.0-rc.1`.
+a breaking change needs a new module path. gorelease's suggestion wins when it is higher, so
+a title can't understate an API change. A breaking change says what users must change in a
+paragraph of its description that starts `BREAKING CHANGE:`. The release's notes list those
+pull requests and say when the schema changed. To publish a prerelease, push its tag by
+hand, such as `v0.3.0-rc.1`.
