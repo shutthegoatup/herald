@@ -210,7 +210,7 @@ func TestSweepAbandonsWhatRiverDiscarded(t *testing.T) {
 	if _, err := pool.Exec(ctx, "UPDATE "+q.schema+".river_job SET state = 'running', attempted_at = now(), attempt = 1 WHERE state = 'available'"); err != nil {
 		t.Fatal(err)
 	}
-	w := &sweepWorker{queue: q.Queue, client: c}
+	w := &sweepWorker[attemptArgs, sweepArgs]{queue: q.Queue, client: c}
 	for range 2 { // again, as the next sweep would
 		if err := w.Work(ctx, nil); err != nil {
 			t.Fatal(err)
@@ -264,7 +264,7 @@ func TestNeitherATimeoutNorAStopCounts(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
-	w := &attemptWorker{client: c, timeout: time.Minute, logger: heraldtest.Quiet}
+	w := &attemptWorker[attemptArgs]{client: c, timeout: time.Minute, logger: heraldtest.Quiet}
 	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: crashAllowance}, Args: attemptArgs{Run: d}}
 
 	stop, stopped := context.WithCancelCause(ctx)

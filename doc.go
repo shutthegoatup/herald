@@ -1,5 +1,6 @@
-// Package herald stores and delivers webhooks on Postgres: endpoints with their secrets
-// and subscriptions, and the messages published to them.
+// Package herald stores and delivers webhooks and email on Postgres: endpoints with their
+// secrets and subscriptions, and the messages published to them; and emails, one recipient
+// each, sent through an SMTP relay.
 //
 // A [Client] keeps its tables in one schema, which [Client.Migrate] creates. Every by-id
 // call names the tenant too, and finds nothing of another tenant's, so an id taken from a
@@ -24,6 +25,20 @@
 // reaches the two through a [Remote], such as an internal API, and posts in between with
 // [Via]. Everything that crosses has a JSON form.
 //
+// A [Mailer] stores emails in the same schema and sends them on a queue of its own. Each
+// send is marked, and the mark committed, before the relay is asked, so an email is sent at
+// most once whatever crashes: one whose answer was lost is unknown, and never sent again
+// by herald. An address the relay refuses for good is suppressed, for every tenant. A
+// relay that can't be reached, secured or logged in to is held, and every email waits for
+// it, uncounted; the application hears once through MailerHooks.OnRelayHeld. A worker
+// told to stop lets a send under way finish, for MailerConfig.ShutdownGrace, and records
+// it; a send not yet begun waits for the next worker.
+//
+// herald handles no signals itself: the application ends its workers' context on one, as
+// with [os/signal.NotifyContext], and every call honours its context. Records of what was
+// already sent outlive it.
+//
 // The protocol itself is [github.com/shutthegoatup/herald/webhooks], which signs and sends
-// Standard Webhooks and keeps no state.
+// Standard Webhooks and keeps no state, and
+// [github.com/shutthegoatup/herald/email] sends one email to a relay.
 package herald

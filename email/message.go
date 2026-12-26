@@ -137,3 +137,10 @@ func fieldName(s string) bool {
 	}
 	return true
 }
+
+// Validate says whether the message can be sent as it is: nil, or an error wrapping
+// ErrMessage.
+func (m Message) Validate() error {
+	_, err := m.build()
+	return err
+}

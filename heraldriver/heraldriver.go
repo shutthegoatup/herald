@@ -69,6 +69,8 @@ type Queue struct {
 	logger  *slog.Logger
 	// now is the clock River's executor reads, which a test stubs.
 	now func() time.Time
+	// email says the queue runs a herald.Mailer's sends, as jobs of their own kinds.
+	email bool
 }
 
 // New returns a Queue on the River client, which must be on herald's database and have a
@@ -89,6 +91,38 @@ func New(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	return &Queue{river: client, queue: cfg.Queue, timeout: cfg.Timeout, sweep: cfg.SweepInterval, logger: cfg.Logger, now: time.Now}
 }
 
+// RescueAfter is the least RescueStuckJobsAfter for a River client that works the queue:
+// see Config.RescueAfter. For a client that works a Client's queue and a Mailer's, set the
+// larger.
+func (q *Queue) RescueAfter() time.Duration { return Config{Timeout: q.timeout}.RescueAfter() }
+
+// defaultEmailTimeout outlasts a Mailer's default SendLimit and ShutdownGrace, and its
+// record.
+const defaultEmailTimeout = 3 * time.Minute
+
+// NewEmail returns a Queue for a herald.Mailer's sends, as New does for a Client's
+// attempts: its jobs are of their own kinds, herald.email.attempt and herald.email.sweep,
+// so both can be registered on one River client. Its queue defaults to "herald_email", and
+// its Timeout to 3 minutes, which must outlast the Mailer's SendLimit and ShutdownGrace and
+// the record's 15 seconds.
+func NewEmail(client *river.Client[pgx.Tx], cfg Config) *Queue {
+	if cfg.Queue == "" {
+		cfg.Queue = "herald_email"
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultEmailTimeout
+	}
+	q := New(client, cfg)
+	q.email = true
+	return q
+}
+
+// runArgs is a job that carries a run.
+type runArgs interface {
+	river.JobArgs
+	run() herald.RunID
+}
+
 // attemptArgs is a run's payload.
 type attemptArgs struct {
 	Run herald.RunID `json:"run"`
@@ -96,17 +130,46 @@ type attemptArgs struct {
 
 func (attemptArgs) Kind() string { return "herald.attempt" }
 
+func (a attemptArgs) run() herald.RunID { return a.Run }
+
+// emailArgs is a Mailer's run's payload.
+type emailArgs struct {
+	Run herald.RunID `json:"run"`
+}
+
+func (emailArgs) Kind() string { return "herald.email.attempt" }
+
+func (a emailArgs) run() herald.RunID { return a.Run }
+
 // sweepArgs starts a sweep.
 type sweepArgs struct{}
 
 func (sweepArgs) Kind() string { return "herald.sweep" }
+
+type emailSweepArgs struct{}
+
+func (emailSweepArgs) Kind() string { return "herald.email.sweep" }
+
+func (q *Queue) args(r herald.RunID) river.JobArgs {
+	if q.email {
+		return emailArgs{Run: r}
+	}
+	return attemptArgs{Run: r}
+}
+
+func (q *Queue) sweepArgs() river.JobArgs {
+	if q.email {
+		return emailSweepArgs{}
+	}
+	return sweepArgs{}
+}
 
 // Enqueue inserts a job for each run, in tx.
 func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) error {
 	jobs := make([]river.InsertManyParams, len(runs))
 	for i, r := range runs {
 		jobs[i] = river.InsertManyParams{
-			Args:       attemptArgs{Run: r},
+			Args:       q.args(r),
 			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: crashAllowance},
 		}
 	}
@@ -120,10 +183,17 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 // periodic jobs: River's rescuer and periodic jobs run on whichever client is elected
 // leader, and its rescuer discards a stuck job whose kind the leader can't work.
 func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
-	if err := river.AddWorkerSafely(workers, &attemptWorker{client: d, timeout: q.timeout, logger: q.logger, now: q.now}); err != nil {
+	if q.email {
+		return register[emailArgs, emailSweepArgs](q, workers, d)
+	}
+	return register[attemptArgs, sweepArgs](q, workers, d)
+}
+
+func register[A runArgs, S river.JobArgs](q *Queue, workers *river.Workers, d herald.Deliverer) error {
+	if err := river.AddWorkerSafely(workers, &attemptWorker[A]{client: d, timeout: q.timeout, logger: q.logger, now: q.now}); err != nil {
 		return err
 	}
-	return river.AddWorkerSafely(workers, &sweepWorker{queue: q, client: d})
+	return river.AddWorkerSafely(workers, &sweepWorker[A, S]{queue: q, client: d})
 }
 
 // SweepJob is the periodic job that hands River's discarded and cancelled attempts to
@@ -131,7 +201,7 @@ func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
 // unless many workers died, and abandons only those whose deliveries are still queued.
 func (q *Queue) SweepJob() *river.PeriodicJob {
 	return river.NewPeriodicJob(river.PeriodicInterval(q.sweep), func() (river.JobArgs, *river.InsertOpts) {
-		return sweepArgs{}, &river.InsertOpts{
+		return q.sweepArgs(), &river.InsertOpts{
 			Queue:       q.queue,
 			MaxAttempts: 1,
 			// One sweep waiting or running at a time, however long the workers are away.
@@ -140,23 +210,23 @@ func (q *Queue) SweepJob() *river.PeriodicJob {
 				rivertype.JobStateRunning, rivertype.JobStateScheduled,
 			}},
 		}
-	}, &river.PeriodicJobOpts{ID: "herald.sweep", RunOnStart: true})
+	}, &river.PeriodicJobOpts{ID: q.sweepArgs().Kind(), RunOnStart: true})
 }
 
-type attemptWorker struct {
-	river.WorkerDefaults[attemptArgs]
+type attemptWorker[A runArgs] struct {
+	river.WorkerDefaults[A]
 	client  herald.Deliverer
 	timeout time.Duration
 	logger  *slog.Logger
 	now     func() time.Time
 }
 
-func (w *attemptWorker) Timeout(*river.Job[attemptArgs]) time.Duration { return w.timeout }
+func (w *attemptWorker[A]) Timeout(*river.Job[A]) time.Duration { return w.timeout }
 
 // NextRetry follows a lost or rescued run, or a panic: FaultWait from now. It must not
 // be in the past, or River applies its own backoff, which grows without bound. The run's
 // start, which the database stamped, covers a host clock behind the database's.
-func (w *attemptWorker) NextRetry(j *river.Job[attemptArgs]) time.Time {
+func (w *attemptWorker[A]) NextRetry(j *river.Job[A]) time.Time {
 	now := w.now()
 	if j.AttemptedAt != nil && j.AttemptedAt.After(now) {
 		now = *j.AttemptedAt
@@ -164,8 +234,8 @@ func (w *attemptWorker) NextRetry(j *river.Job[attemptArgs]) time.Time {
 	return now.Add(herald.FaultWait)
 }
 
-func (w *attemptWorker) Work(ctx context.Context, j *river.Job[attemptArgs]) error {
-	next, err := w.client.Attempt(ctx, j.Args.Run)
+func (w *attemptWorker[A]) Work(ctx context.Context, j *river.Job[A]) error {
+	next, err := w.client.Attempt(ctx, j.Args.run())
 	if err == nil {
 		return result(next)
 	}
@@ -176,7 +246,7 @@ func (w *attemptWorker) Work(ctx context.Context, j *river.Job[attemptArgs]) err
 	}
 	// herald's own fault, a timeout among them: waited out, uncounted, for as long as it
 	// lasts. herald abandons a delivery its faults hold up for its FaultLimit.
-	w.logger.ErrorContext(ctx, "herald: an attempt will be made again", "run", j.Args.Run, "error", err)
+	w.logger.ErrorContext(ctx, "herald: an attempt will be made again", "run", j.Args.run(), "error", err)
 	return river.JobSnooze(herald.FaultWait)
 }
 
@@ -191,8 +261,8 @@ func result(next herald.Next) error {
 	}
 }
 
-type sweepWorker struct {
-	river.WorkerDefaults[sweepArgs]
+type sweepWorker[A runArgs, S river.JobArgs] struct {
+	river.WorkerDefaults[S]
 	queue  *Queue
 	client herald.Deliverer
 }
@@ -202,11 +272,12 @@ const sweepPage = 500
 
 // Work hands every herald attempt River gave up on, as long as River keeps it, to Abandon,
 // which leaves alone what is no longer queued.
-func (w *sweepWorker) Timeout(*river.Job[sweepArgs]) time.Duration { return 10 * time.Minute }
+func (w *sweepWorker[A, S]) Timeout(*river.Job[S]) time.Duration { return 10 * time.Minute }
 
-func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) error {
+func (w *sweepWorker[A, S]) Work(ctx context.Context, _ *river.Job[S]) error {
+	var attempt A
 	params := river.NewJobListParams().
-		Kinds(attemptArgs{}.Kind()).
+		Kinds(attempt.Kind()).
 		Queues(w.queue.queue).
 		States(rivertype.JobStateDiscarded, rivertype.JobStateCancelled).
 		First(sweepPage)
@@ -217,12 +288,12 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) error {
 		}
 		runs := make([]herald.RunID, 0, len(page.Jobs))
 		for _, j := range page.Jobs {
-			var args attemptArgs
+			var args A
 			if err := json.Unmarshal(j.EncodedArgs, &args); err != nil {
 				w.queue.logger.ErrorContext(ctx, "herald: skipping a job the sweep can't read", "job", j.ID, "error", err)
 				continue
 			}
-			runs = append(runs, args.Run)
+			runs = append(runs, args.run())
 		}
 		if err := w.client.Abandon(ctx, runs...); err != nil {
 			w.queue.logger.ErrorContext(ctx, "herald: the sweep couldn't abandon some deliveries, and will try again", "error", err)

@@ -146,6 +146,145 @@ func (ns NullDeliveryStatus) Value() (driver.Value, error) {
 	return string(ns.DeliveryStatus), nil
 }
 
+type EmailFailure string
+
+const (
+	EmailFailureRefused    EmailFailure = "refused"
+	EmailFailureRejected   EmailFailure = "rejected"
+	EmailFailureSuppressed EmailFailure = "suppressed"
+	EmailFailureExpired    EmailFailure = "expired"
+	EmailFailureExhausted  EmailFailure = "exhausted"
+	EmailFailureInvalid    EmailFailure = "invalid"
+	EmailFailureAbandoned  EmailFailure = "abandoned"
+)
+
+func (e *EmailFailure) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailFailure(s)
+	case string:
+		*e = EmailFailure(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailFailure: %T", src)
+	}
+	return nil
+}
+
+type NullEmailFailure struct {
+	EmailFailure EmailFailure
+	Valid        bool // Valid is true if EmailFailure is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailFailure) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailFailure, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailFailure.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailFailure) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailFailure), nil
+}
+
+type EmailState string
+
+const (
+	EmailStateQueued     EmailState = "queued"
+	EmailStateAccepted   EmailState = "accepted"
+	EmailStateDelivered  EmailState = "delivered"
+	EmailStateBounced    EmailState = "bounced"
+	EmailStateComplained EmailState = "complained"
+	EmailStateFailed     EmailState = "failed"
+	EmailStateUnknown    EmailState = "unknown"
+)
+
+func (e *EmailState) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailState(s)
+	case string:
+		*e = EmailState(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailState: %T", src)
+	}
+	return nil
+}
+
+type NullEmailState struct {
+	EmailState EmailState
+	Valid      bool // Valid is true if EmailState is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailState) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailState, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailState.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailState) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailState), nil
+}
+
+type EmailSuppressionReason string
+
+const (
+	EmailSuppressionReasonHardBounce  EmailSuppressionReason = "hard_bounce"
+	EmailSuppressionReasonComplaint   EmailSuppressionReason = "complaint"
+	EmailSuppressionReasonSoftBounces EmailSuppressionReason = "soft_bounces"
+	EmailSuppressionReasonRejected    EmailSuppressionReason = "rejected"
+	EmailSuppressionReasonManual      EmailSuppressionReason = "manual"
+)
+
+func (e *EmailSuppressionReason) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = EmailSuppressionReason(s)
+	case string:
+		*e = EmailSuppressionReason(s)
+	default:
+		return fmt.Errorf("unsupported scan type for EmailSuppressionReason: %T", src)
+	}
+	return nil
+}
+
+type NullEmailSuppressionReason struct {
+	EmailSuppressionReason EmailSuppressionReason
+	Valid                  bool // Valid is true if EmailSuppressionReason is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullEmailSuppressionReason) Scan(value interface{}) error {
+	if value == nil {
+		ns.EmailSuppressionReason, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.EmailSuppressionReason.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullEmailSuppressionReason) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.EmailSuppressionReason), nil
+}
+
 type EndpointState string
 
 const (
@@ -217,6 +356,52 @@ type Delivery struct {
 	PostedAt      *time.Time
 	Unrecorded    int32
 	FaultingSince *time.Time
+}
+
+type Email struct {
+	ID            uuid.UUID
+	Tenant        string
+	Recipient     string
+	FromAddress   string
+	ToAddress     string
+	ReplyTo       string
+	Subject       string
+	TextBody      string
+	HtmlBody      string
+	Headers       []byte
+	Unsubscribe   string
+	State         EmailState
+	Failure       *EmailFailure
+	RunID         uuid.UUID
+	Attempts      int32
+	NextAttemptAt time.Time
+	SendingAt     *time.Time
+	Answer        []byte
+	NotAfter      *time.Time
+	Code          *int32
+	Status        *string
+	Step          *string
+	Response      *string
+	Error         *string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	AcceptedAt    *time.Time
+}
+
+type EmailRelay struct {
+	ID        bool
+	HeldUntil *time.Time
+	Holds     int32
+	HeldSince *time.Time
+	LastError string
+}
+
+type EmailSuppression struct {
+	Address   string
+	Reason    EmailSuppressionReason
+	EmailID   *uuid.UUID
+	Detail    string
+	CreatedAt time.Time
 }
 
 type Endpoint struct {

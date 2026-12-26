@@ -28,8 +28,16 @@ Status: v0.x. The API may change in a minor release until v1.
   [go-mail](https://github.com/wneessen/go-mail), and says what the relay's answer means:
   accepted, deferred, refused, the recipient rejected, or unknown when the connection was
   lost after the message was sent, so a caller doesn't send a duplicate. It reads RFC 3463
-  status codes and what they say about the address. Storing sends and handling bounces and
-  complaints is coming to `herald`.
+  status codes and what they say about the address.
+- `herald.Mailer` stores emails and sends them on the application's queue workers, at most
+  once each: a send is marked before the relay is asked, so one whose answer was lost is
+  unknown, not sent again. Addresses the relay refuses for good are suppressed; a relay
+  that can't be reached or logged in to holds every email, uncounted, and the application
+  hears once. A worker shutting down lets a send under way finish and records it. Bounce
+  and complaint events from the relay are coming.
+
+herald handles no signals: end the workers' context on one, as the examples do with
+`signal.NotifyContext`.
 
 In-app notifications are planned, and not here yet.
 

@@ -2,7 +2,11 @@ package heralddrover_test
 
 import (
 	"context"
+	"errors"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
@@ -18,7 +22,10 @@ func (keyRing) Seal(context.Context, herald.SecretOwner, string) (string, error)
 func (keyRing) Open(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
 
 func Example() {
-	ctx := context.Background()
+	// Workers stop on SIGINT or SIGTERM, letting running attempts finish for drover's
+	// ShutdownTimeout; herald records each.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	pool, err := pgxpool.New(ctx, "postgres://localhost/app")
 	if err != nil {
 		log.Fatal(err)
@@ -44,7 +51,13 @@ func Example() {
 	}
 	worker := drover.NewWorker(d, drover.WorkerConfig{})
 	queue.Register(worker, c)
-	go func() { log.Fatal(worker.Run(ctx)) }()
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	defer func() {
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			log.Fatal(err)
+		}
+	}()
 
 	endpoint, secret, err := c.CreateEndpoint(ctx, "acme", herald.EndpointInput{
 		URL:        "https://example.com/webhooks",
