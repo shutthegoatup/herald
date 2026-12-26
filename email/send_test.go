@@ -1,6 +1,7 @@
 package email
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/mail"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -69,6 +71,12 @@ func (r *relay) received() []*mail.Message {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.got
+}
+
+func (r *relay) logins() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.auth
 }
 
 type session struct {
@@ -205,18 +213,9 @@ func TestTheRelaysAnswerSaysWhatCameOfTheMessage(t *testing.T) {
 	}
 }
 
-// A relay discards a message it didn't receive whole (RFC 5321 §4.1.1.4), so nothing was
-// accepted.
-func TestAConnectionLostMidMessageIsDeferred(t *testing.T) {
-	t.Parallel()
-	r := lostMidMessage(t)
-	if res := r.sender(t, Options{}).Send(t.Context(), message()); res.Outcome != Deferred || res.Err == nil {
-		t.Errorf("%+v; want deferred", res)
-	}
-}
-
-// lostMidMessage is a relay that drops the connection while the message is still coming.
-func lostMidMessage(t *testing.T) *relay {
+// rawRelay answers each command as a relay would, and hands the message to onData after
+// the 354, with the connection, to do as the test needs.
+func rawRelay(t *testing.T, onData func(c net.Conn, r *bufio.Reader)) *relay {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -229,18 +228,111 @@ func lostMidMessage(t *testing.T) *relay {
 			return
 		}
 		defer c.Close()
-		w := func(s string) { _, _ = c.Write([]byte(s + "\r\n")) }
-		buf := make([]byte, 4096)
-		w("220 relay.test ESMTP")
-		for _, answer := range []string{"250 relay.test", "250 OK", "250 OK", "354 go ahead"} {
-			if _, err := c.Read(buf); err != nil {
+		r := bufio.NewReader(c)
+		_, _ = io.WriteString(c, "220 relay.test ESMTP\r\n")
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
 				return
 			}
-			w(answer)
+			switch cmd := strings.ToUpper(strings.Fields(line + " x")[0]); cmd {
+			case "EHLO", "HELO":
+				_, _ = io.WriteString(c, "250 relay.test\r\n")
+			case "DATA":
+				_, _ = io.WriteString(c, "354 go ahead\r\n")
+				onData(c, r)
+				return
+			default:
+				_, _ = io.WriteString(c, "250 OK\r\n")
+			}
 		}
-		_, _ = c.Read(buf) // the start of the message, then drop it
 	}()
 	return &relay{addr: l.Addr().String()}
+}
+
+// A relay discards a message it didn't receive whole (RFC 5321 §4.1.1.4). A message too big
+// to be buffered can't have reached its end when the connection is lost while it is written.
+func TestAConnectionLostWhileALargeMessageIsWrittenIsDeferred(t *testing.T) {
+	t.Parallel()
+	r := rawRelay(t, func(c net.Conn, r *bufio.Reader) {
+		_, _ = r.Peek(1)
+		_ = c.(*net.TCPConn).SetLinger(0)
+	})
+	m := message()
+	m.Text = strings.Repeat("The disk is full.\n", 1<<18)
+	if res := r.sender(t, Options{}).Send(t.Context(), m); res.Outcome != Deferred || res.Err == nil {
+		t.Errorf("%+v; want deferred", res)
+	}
+}
+
+func TestAConnectionLostWhileASmallMessageIsWrittenIsUnknown(t *testing.T) {
+	t.Parallel()
+	r := rawRelay(t, func(c net.Conn, r *bufio.Reader) { _, _ = r.Peek(1) })
+	if res := r.sender(t, Options{}).Send(t.Context(), message()); res.Outcome != Unknown {
+		t.Errorf("%+v; want unknown: its end may have reached the relay", res)
+	}
+}
+
+// After the 250, nothing the relay does undoes the acceptance, such as dropping the RSET.
+func TestAMessageAcceptedIsAcceptedWhateverFollows(t *testing.T) {
+	t.Parallel()
+	r := rawRelay(t, func(c net.Conn, r *bufio.Reader) {
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == ".\r\n" {
+				_, _ = io.WriteString(c, "250 2.0.0 OK id=1\r\n")
+				return
+			}
+		}
+	})
+	res := r.sender(t, Options{}).Send(t.Context(), message())
+	if res.Outcome != Accepted || res.Response != "2.0.0 OK id=1" {
+		t.Errorf("%+v; want accepted, with the relay's answer", res)
+	}
+}
+
+func TestACancelAfterTheMessageIsUnknown(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	r := newRelay(t, func(r *relay) {
+		r.data = func(*smtp.Conn) error {
+			cancel()
+			<-r.release
+			return nil
+		}
+	})
+	if res := r.sender(t, Options{}).Send(ctx, message()); res.Outcome != Unknown {
+		t.Errorf("%+v; want unknown: the relay may have taken it", res)
+	}
+}
+
+func TestAnExpiredContextSendsNothingAndIsDeferred(t *testing.T) {
+	t.Parallel()
+	r := newRelay(t, func(*relay) {})
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if res := r.sender(t, Options{}).Send(ctx, message()); res.Outcome != Deferred || errors.Is(res.Err, ErrMessage) {
+		t.Errorf("%+v; want deferred", res)
+	}
+	if len(r.received()) != 0 {
+		t.Errorf("the relay received %d messages, want none", len(r.received()))
+	}
+}
+
+// go-mail finds a status anywhere in a reply; only one that begins its text is the relay's.
+func TestAStatusIsReadOnlyFromTheStartOfTheReply(t *testing.T) {
+	t.Parallel()
+	r := newRelay(t, func(r *relay) {
+		r.rcpt = func() error {
+			return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.NoEnhancedCode, Message: "blocked by [10.4.1.2]"}
+		}
+	})
+	if res := r.sender(t, Options{}).Send(t.Context(), message()); res.Outcome != Rejected || res.Status != (Status{}) {
+		t.Errorf("%+v; want rejected with no status", res)
+	}
 }
 
 func TestNoReplyAfterTheMessageIsUnknown(t *testing.T) {

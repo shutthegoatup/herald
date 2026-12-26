@@ -42,7 +42,15 @@ func certificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, pool
 }
 
-func tlsRelay(t *testing.T, offer bool) (*relay, *x509.CertPool) {
+type relayTLS int
+
+const (
+	noTLS relayTLS = iota
+	offersStartTLS
+	implicitTLS
+)
+
+func tlsRelay(t *testing.T, mode relayTLS) (*relay, *x509.CertPool) {
 	t.Helper()
 	cert, pool := certificate(t)
 	r := &relay{release: make(chan struct{})}
@@ -51,12 +59,16 @@ func tlsRelay(t *testing.T, offer bool) (*relay, *x509.CertPool) {
 	}))
 	s.Domain = "relay.test"
 	s.AllowInsecureAuth = true // so only the sender's policy keeps the login off a clear connection
-	if offer {
-		s.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
-	}
+	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
+	}
+	switch mode {
+	case offersStartTLS:
+		s.TLSConfig = config
+	case implicitTLS:
+		l = tls.NewListener(l, config)
 	}
 	r.addr = l.Addr().String()
 	go func() { _ = s.Serve(l) }()
@@ -67,12 +79,12 @@ func tlsRelay(t *testing.T, offer bool) (*relay, *x509.CertPool) {
 	return r, pool
 }
 
-func startTLSSender(t *testing.T, r *relay, pool *x509.CertPool) *Sender {
+func tlsSender(t *testing.T, r *relay, security Security, pool *x509.CertPool) *Sender {
 	t.Helper()
 	host, port, _ := net.SplitHostPort(r.addr)
 	p, _ := strconv.Atoi(port)
 	s, err := NewSender(Options{
-		Host: host, Port: p, Security: StartTLS, Username: "herald", Password: "secret",
+		Host: host, Port: p, Security: security, Username: "herald", Password: "secret",
 		TLSConfig: &tls.Config{RootCAs: pool, ServerName: host, MinVersion: tls.VersionTLS12},
 	})
 	if err != nil {
@@ -83,22 +95,46 @@ func startTLSSender(t *testing.T, r *relay, pool *x509.CertPool) *Sender {
 
 func TestStartTLSLogsInAndSends(t *testing.T) {
 	t.Parallel()
-	r, pool := tlsRelay(t, true)
-	if res := startTLSSender(t, r, pool).Send(t.Context(), message()); res.Outcome != Accepted {
+	r, pool := tlsRelay(t, offersStartTLS)
+	if res := tlsSender(t, r, StartTLS, pool).Send(t.Context(), message()); res.Outcome != Accepted {
 		t.Fatalf("%+v; want accepted", res)
 	}
-	if len(r.received()) != 1 || len(r.auth) != 1 {
-		t.Errorf("the relay received %d messages and %d logins, want 1 of each", len(r.received()), len(r.auth))
+	if len(r.received()) != 1 || len(r.logins()) != 1 {
+		t.Errorf("the relay received %d messages and %d logins, want 1 of each", len(r.received()), len(r.logins()))
 	}
 }
 
 func TestARelayWithoutStartTLSIsSentNothing(t *testing.T) {
 	t.Parallel()
-	r, pool := tlsRelay(t, false)
-	if res := startTLSSender(t, r, pool).Send(t.Context(), message()); res.Outcome == Accepted || res.Err == nil {
+	r, pool := tlsRelay(t, noTLS)
+	if res := tlsSender(t, r, StartTLS, pool).Send(t.Context(), message()); res.Outcome == Accepted || res.Err == nil {
 		t.Fatalf("%+v; want a failure", res)
 	}
-	if len(r.received()) != 0 || len(r.auth) != 0 {
-		t.Errorf("the relay received %d messages and %d logins in the clear, want none", len(r.received()), len(r.auth))
+	if len(r.received()) != 0 || len(r.logins()) != 0 {
+		t.Errorf("the relay received %d messages and %d logins in the clear, want none", len(r.received()), len(r.logins()))
+	}
+}
+
+func TestImplicitTLSLogsInAndSends(t *testing.T) {
+	t.Parallel()
+	r, pool := tlsRelay(t, implicitTLS)
+	if res := tlsSender(t, r, ImplicitTLS, pool).Send(t.Context(), message()); res.Outcome != Accepted {
+		t.Fatalf("%+v; want accepted", res)
+	}
+	if len(r.received()) != 1 || len(r.logins()) != 1 {
+		t.Errorf("the relay received %d messages and %d logins, want 1 of each", len(r.received()), len(r.logins()))
+	}
+}
+
+func TestARelayWithAnUntrustedCertificateIsSentNothing(t *testing.T) {
+	t.Parallel()
+	for name, mode := range map[Security]relayTLS{StartTLS: offersStartTLS, ImplicitTLS: implicitTLS} {
+		r, _ := tlsRelay(t, mode)
+		if res := tlsSender(t, r, name, x509.NewCertPool()).Send(t.Context(), message()); res.Outcome == Accepted || res.Err == nil {
+			t.Errorf("security %d: %+v; want a failure", name, res)
+		}
+		if len(r.received()) != 0 || len(r.logins()) != 0 {
+			t.Errorf("security %d: the relay received %d messages and %d logins, want none", name, len(r.received()), len(r.logins()))
+		}
 	}
 }

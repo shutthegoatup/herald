@@ -66,7 +66,7 @@ func (m Message) build() (*gomail.Msg, error) {
 			return nil, fmt.Errorf("%w: Reply-To: %w", ErrMessage, err)
 		}
 	}
-	_, domain, _ := strings.Cut(from.Address, "@")
+	domain := from.Address[strings.LastIndexByte(from.Address, '@')+1:]
 	msg.SetMessageIDWithValue(m.ID + "@" + domain)
 	msg.SetDate()
 	msg.Subject(m.Subject)

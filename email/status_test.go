@@ -42,6 +42,11 @@ func TestStatusCause(t *testing.T) {
 		{Status{5, 7, 1}, CausePolicy},
 		{Status{4, 7, 28}, CausePolicy},
 		{Status{5, 7, 26}, CausePolicy},
+		{Status{5, 1, 7}, CausePolicy},
+		{Status{5, 7, 17}, CauseAddress},
+		{Status{5, 7, 18}, CauseAddress},
+		{Status{5, 5, 3}, CauseUnknown},
+		{Status{2, 6, 0}, CauseUnknown},
 		{Status{5, 0, 0}, CauseUnknown},
 		{Status{4, 0, 0}, CauseUnknown},
 	} {

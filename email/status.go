@@ -76,6 +76,9 @@ func (c Cause) String() string {
 // that is full (X.2.2) is CauseMailbox whatever its class: §3.3 asks for it to be treated
 // as transient, though servers often send it as 5.2.2.
 func (s Status) Cause() Cause {
+	if s.Class == 2 {
+		return CauseUnknown
+	}
 	switch s.Subject {
 	case 1: // addressing
 		switch s.Detail {
@@ -84,7 +87,7 @@ func (s Status) Cause() Cause {
 				return CauseAddress
 			}
 			return CauseTransient
-		case 8: // bad sender's system address
+		case 7, 8: // bad sender's mailbox syntax, bad sender's system address
 			return CausePolicy
 		}
 	case 2: // mailbox
@@ -109,11 +112,12 @@ func (s Status) Cause() Cause {
 			return CauseAddress
 		}
 		return CauseTransient
-	case 5: // mail delivery protocol
-		return CauseTransient
 	case 6: // message content or media
 		return CauseMessage
 	case 7: // security or policy
+		if s.Permanent() && (s.Detail == 17 || s.Detail == 18) { // owner changed (RFC 7293)
+			return CauseAddress
+		}
 		return CausePolicy
 	}
 	return CauseUnknown

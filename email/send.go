@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/textproto"
 	"strconv"
+	"strings"
 	"time"
 
 	gomail "github.com/wneessen/go-mail"
@@ -20,23 +21,26 @@ const (
 	// Accepted is a 250 after the message: the relay has taken responsibility for it
 	// (RFC 5321 §6.1). Whether it reaches the mailbox comes later, from the relay.
 	Accepted Outcome = iota + 1
-	// Deferred is a refusal for now, a 4xx, or a connection lost before the message was
-	// sent: nothing was accepted, so send it again later.
+	// Deferred is a refusal for now, a 4xx, or a send that ended before the message was
+	// written whole: nothing was accepted, so send it again later.
 	Deferred
 	// Refused is a permanent refusal of the message, a 5xx, such as for the sender's
 	// credentials, address or the message's content: sending it again won't help, and it
 	// says nothing about the recipient.
 	Refused
-	// Rejected is a permanent refusal of the recipient, a 5xx to RCPT TO: the relay won't
-	// send to the address, as when it has suppressed it.
+	// Rejected is a permanent refusal at RCPT TO, a 5xx, as when the relay has suppressed
+	// the address. It is often the sender's problem too, such as relaying denied: read
+	// Status.Cause before stopping sending to the address.
 	Rejected
-	// Unknown is a connection lost or timed out after the message was sent and before the
-	// relay answered: it may have been accepted. Sending it again risks a duplicate.
+	// Unknown is a connection lost or timed out after the message may have been written
+	// whole and before the relay answered: it may have been accepted, and sending it again
+	// risks a duplicate. A message small enough to be buffered is Unknown when the
+	// connection is lost while it is being written, as the end may have reached the relay.
 	Unknown
 	// Cancelled is a send the caller's context ended before the message was sent: nothing
 	// was accepted, and nothing is said about the recipient or the relay.
 	Cancelled
-	// Invalid is a message that can't be sent as it is (ErrMessage).
+	// Invalid is a message that can't be sent as it is: its Err is ErrMessage.
 	Invalid
 )
 
@@ -67,8 +71,8 @@ type Result struct {
 	Code int
 	// Status is the reply's enhanced status code, if it had one.
 	Status Status
-	// Response is the relay's answer to an accepted message, which often carries its own id
-	// for it, such as "250 2.0.0 OK id=…".
+	// Response is the text of the relay's answer to an accepted message, after the code,
+	// which often carries its own id for it, such as "2.0.0 OK id=…".
 	Response string
 	// Duration is how long the send took.
 	Duration time.Duration
@@ -125,7 +129,11 @@ func NewSender(opts Options) (*Sender, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = time.Minute
 	}
-	return &Sender{opts: opts}, nil
+	s := &Sender{opts: opts}
+	if _, err := s.client(context.Background()); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // Send sends the message to the relay and says what its answer means.
@@ -145,7 +153,7 @@ func (s *Sender) send(ctx context.Context, m Message) Result {
 	defer cancel()
 	client, err := s.client(ctx)
 	if err != nil {
-		return Result{Outcome: Invalid, Err: err}
+		return notSent(ctx, err)
 	}
 	conn, err := client.DialToSMTPClientWithContext(ctx)
 	if err != nil {
@@ -165,8 +173,7 @@ func (s *Sender) send(ctx context.Context, m Message) Result {
 
 // answered reads a send that failed after the connection was made.
 func answered(ctx context.Context, se *gomail.SendError) Result {
-	r := Result{Code: se.ErrorCode(), Err: se}
-	r.Status, _ = ParseStatus(se.EnhancedStatusCode())
+	r := Result{Code: se.ErrorCode(), Err: se, Status: replyStatus(se)}
 	switch {
 	case r.Code >= 500:
 		r.Outcome = Refused
@@ -205,14 +212,28 @@ func notSent(ctx context.Context, err error) Result {
 	return r
 }
 
-func (s *Sender) client(ctx context.Context) (*gomail.Client, error) {
-	timeout := s.opts.Timeout
-	if dl, ok := ctx.Deadline(); ok {
-		timeout = time.Until(dl)
+// replyStatus is the enhanced status code at the start of the reply's text. go-mail finds one
+// anywhere in the reply, such as in an address, and keeps the reply only in its error's text,
+// where it writes the code and then the reply quoted; so the status is kept only when it
+// follows the code there.
+func replyStatus(se *gomail.SendError) Status {
+	st, ok := ParseStatus(se.EnhancedStatusCode())
+	if !ok {
+		return Status{}
 	}
+	code := strconv.Itoa(se.ErrorCode())
+	if !strings.Contains(se.Error(), code+` "`+st.String()+" ") && !strings.Contains(se.Error(), code+" "+st.String()+" ") {
+		return Status{}
+	}
+	return st
+}
+
+// client configures go-mail for one send. ctx bounds the send through dial, so go-mail's
+// own timeout only guards a step that ctx outlives.
+func (s *Sender) client(ctx context.Context) (*gomail.Client, error) {
 	opts := []gomail.Option{
 		gomail.WithPort(s.opts.Port),
-		gomail.WithTimeout(timeout),
+		gomail.WithTimeout(s.opts.Timeout),
 		gomail.WithDialContextFunc(func(dialCtx context.Context, network, address string) (net.Conn, error) {
 			return s.dial(dialCtx, ctx, network, address)
 		}),
@@ -259,9 +280,6 @@ func (s *Sender) dial(dialCtx, ctx context.Context, network, address string) (ne
 	}
 	if err != nil {
 		return nil, err
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
 	}
 	context.AfterFunc(ctx, func() { _ = conn.Close() })
 	return conn, nil
