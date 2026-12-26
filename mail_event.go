@@ -64,8 +64,9 @@ const (
 	// the provider accepted whatever came of it after, the provider's rejection included.
 	EventComplaint EmailEventKind = "complaint"
 	// EventRejected is the provider refusing to deliver an email it accepted. It fails the
-	// email, and suppresses the address unless for the sender's reputation: as rejected, or
-	// as SuppressedProvider if ProviderSuppressed says it is the provider's suppression.
+	// email. It suppresses the address as SuppressedProvider if ProviderSuppressed says the
+	// provider refused it for its own suppression, and otherwise as rejected unless for the
+	// sender's reputation.
 	EventRejected EmailEventKind = "rejected"
 	// EventUnsubscribed is the recipient unsubscribing through the provider. herald keeps
 	// it and tells OnEvent: what unsubscribing means is the application's.

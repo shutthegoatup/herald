@@ -30,6 +30,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -163,9 +164,12 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 		ev.Recipient, at = w.Email, w.BouncedAt
 		ev.Kind = bounceKind(w.Type)
 		// What unsubscribing means is the application's, whatever Postmark does of it.
-		// Postmark refuses an SMTP message after taking it, as SMTPApiError, for an address it
-		// suppresses: its word alone, which its reactivation takes back.
-		refused := w.Type == "ManuallyDeactivated" || w.Type == "SMTPApiError"
+		refused := w.Type == "ManuallyDeactivated" || w.Type == "SMTPApiError" && w.namesInactiveRecipient()
+		if w.Type == "SMTPApiError" && !refused {
+			// Refused for the sender, as an unconfirmed signature, or for the message:
+			// the email fails, and its recipient is no worse an address for it.
+			ev.Status = policy
+		}
 		ev.ProviderSuppressed = (w.Inactive || refused) && ev.Kind != herald.EventUnsubscribed
 		if w.RecordType == "SpamComplaint" {
 			ev.Kind = herald.EventComplaint
@@ -197,6 +201,18 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 	ev.Key = w.key()
 	return ev, true, nil
 }
+
+// namesInactiveRecipient says whether an SMTP API error is Postmark's refusal of a recipient
+// it suppresses, as its API's error 406 is. Postmark documents no form for the error's
+// text, so anything else is taken as the sender's or the message's fault, which suppresses
+// nothing.
+func (w webhook) namesInactiveRecipient() bool {
+	text := strings.ToLower(w.Description + " " + w.Details)
+	return w.Inactive || strings.Contains(text, "inactive") || strings.Contains(text, "suppress") ||
+		inactiveCode.MatchString(text)
+}
+
+var inactiveCode = regexp.MustCompile(`\b406\b`)
 
 // bounceKind is what a bounce's Type, of Postmark's bounce types, means for its email.
 func bounceKind(typ string) herald.EmailEventKind {

@@ -264,7 +264,7 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	post(bounce(2, "SoftBounce", deactivated, "alan@example.org", true))
 	refused := s.send("edsger@example.org")
 	s.waitFor(refused, herald.EmailAccepted)
-	post(bounce(4, "SMTPApiError", refused, "edsger@example.org", false))
+	post(bounce(4, "SMTPApiError", refused, "edsger@example.org", true))
 	complaint := fmt.Sprintf(`{"RecordType":"SpamComplaint","ID":3,"Type":"SpamComplaint","Email":"linus@example.org","Inactive":true,"Metadata":{%q:%q}}`,
 		postmark.MetadataKey, tag(complained))
 	post(complaint)
