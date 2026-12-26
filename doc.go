@@ -38,7 +38,8 @@
 // callback by a provider's package such as [github.com/shutthegoatup/herald/smtp2go].
 // [Mailer.RecordEvent] stores each once, and the workers of MailerConfig.Events apply it,
 // through [Mailer.Events]: the email moves only towards its worst outcome, the address is
-// suppressed as the event says, and MailerHooks.OnEvent is told.
+// suppressed as the event says, and MailerHooks.OnEvent is told. An address is suppressed
+// once for each reason, and is sent to again only when each is cleared.
 //
 // herald handles no signals itself: the application ends its workers' context on one, as
 // with [os/signal.NotifyContext], and every call honours its context. Records of what was

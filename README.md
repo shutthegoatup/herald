@@ -37,7 +37,9 @@ Status: v0.x. The API may change in a minor release until v1.
 - The relay's events settle each email, on a queue of their own: delivered, bounced or
   complained of, the worst outcome standing. A hard bounce or a complaint suppresses the
   address, as do soft bounces of three emails in a week with none delivered since; a block
-  for the sender's reputation suppresses nothing. A complaint is cleared only on purpose.
+  for the sender's reputation suppresses nothing. An address is suppressed once for each
+  reason, so clearing one leaves the rest: a complaint is cleared only on purpose, and
+  clearing it leaves a bounce in place.
   `herald/smtp2go` reads smtp2go's webhooks into those events. It follows smtp2go's
   documentation, which gives no example webhook, and is not yet proven against smtp2go's
   own; each event is kept as it came. Postmark is next.

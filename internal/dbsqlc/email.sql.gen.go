@@ -92,6 +92,18 @@ func (q *Queries) ApplyEmailEvent(ctx context.Context, db DBTX, arg ApplyEmailEv
 	return err
 }
 
+const clearEmailComplaint = `-- name: ClearEmailComplaint :execrows
+DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = $1 AND reason = 'complaint'
+`
+
+func (q *Queries) ClearEmailComplaint(ctx context.Context, db DBTX, address string) (int64, error) {
+	result, err := db.Exec(ctx, clearEmailComplaint, address)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const clearEmailSending = `-- name: ClearEmailSending :exec
 UPDATE /* TEMPLATE: schema */email SET
     sending_at = NULL,
@@ -162,23 +174,37 @@ func (q *Queries) EmailRelay(ctx context.Context, db DBTX) (EmailRelayRow, error
 	return i, err
 }
 
-const emailSuppression = `-- name: EmailSuppression :one
+const emailSuppressions = `-- name: EmailSuppressions :many
 SELECT address, reason, email_id, detail, created_at
 FROM /* TEMPLATE: schema */email_suppression
 WHERE address = $1
+ORDER BY created_at, reason
 `
 
-func (q *Queries) EmailSuppression(ctx context.Context, db DBTX, address string) (EmailSuppression, error) {
-	row := db.QueryRow(ctx, emailSuppression, address)
-	var i EmailSuppression
-	err := row.Scan(
-		&i.Address,
-		&i.Reason,
-		&i.EmailID,
-		&i.Detail,
-		&i.CreatedAt,
-	)
-	return i, err
+func (q *Queries) EmailSuppressions(ctx context.Context, db DBTX, address string) ([]EmailSuppression, error) {
+	rows, err := db.Query(ctx, emailSuppressions, address)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EmailSuppression
+	for rows.Next() {
+		var i EmailSuppression
+		if err := rows.Scan(
+			&i.Address,
+			&i.Reason,
+			&i.EmailID,
+			&i.Detail,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getEmail = `-- name: GetEmail :one
@@ -950,11 +976,9 @@ func (q *Queries) StoreEmailAnswer(ctx context.Context, db DBTX, arg StoreEmailA
 }
 
 const suppressEmailAddress = `-- name: SuppressEmailAddress :execrows
-INSERT INTO /* TEMPLATE: schema */email_suppression AS s (address, reason, email_id, detail, created_at)
+INSERT INTO /* TEMPLATE: schema */email_suppression (address, reason, email_id, detail, created_at)
 VALUES ($1, $2, $3, $4, coalesce($5::timestamptz, statement_timestamp()))
-ON CONFLICT (address) DO UPDATE SET
-    reason = excluded.reason, email_id = excluded.email_id, detail = excluded.detail, created_at = excluded.created_at
-WHERE excluded.reason = 'complaint' AND s.reason <> 'complaint'
+ON CONFLICT (address, reason) DO NOTHING
 `
 
 type SuppressEmailAddressParams struct {
@@ -965,8 +989,7 @@ type SuppressEmailAddressParams struct {
 	Now     *time.Time
 }
 
-// Suppresses the address, unless it is already: a complaint replaces any other reason, as
-// it is the one the person gave, and is never replaced.
+// Suppresses the address for the reason, unless it already is for that reason.
 func (q *Queries) SuppressEmailAddress(ctx context.Context, db DBTX, arg SuppressEmailAddressParams) (int64, error) {
 	result, err := db.Exec(ctx, suppressEmailAddress,
 		arg.Address,
@@ -983,30 +1006,26 @@ func (q *Queries) SuppressEmailAddress(ctx context.Context, db DBTX, arg Suppres
 
 const unsuppressEmailAddress = `-- name: UnsuppressEmailAddress :one
 WITH s AS (
-    SELECT o.address, o.reason FROM /* TEMPLATE: schema */email_suppression AS o WHERE o.address = $1 FOR UPDATE
+    SELECT o.reason FROM /* TEMPLATE: schema */email_suppression AS o WHERE o.address = $1
 ), d AS (
     DELETE FROM /* TEMPLATE: schema */email_suppression AS x
-    USING s WHERE x.address = s.address AND (s.reason <> 'complaint' OR $2::boolean)
-    RETURNING x.address
+    WHERE x.address = $1 AND NOT EXISTS (SELECT 1 FROM s WHERE s.reason = 'complaint')
+    RETURNING x.reason
 )
-SELECT s.reason, EXISTS (SELECT 1 FROM d) AS cleared FROM s
+SELECT
+    EXISTS (SELECT 1 FROM s WHERE s.reason = 'complaint') AS complained,
+    EXISTS (SELECT 1 FROM d) AS cleared
 `
 
-type UnsuppressEmailAddressParams struct {
-	Address    string
-	Complaints bool
-}
-
 type UnsuppressEmailAddressRow struct {
-	Reason  EmailSuppressionReason
-	Cleared bool
+	Complained bool
+	Cleared    bool
 }
 
-// Clears the address's suppression, a complaint only when complaints is true. Returns the
-// reason it was suppressed for, cleared or not.
-func (q *Queries) UnsuppressEmailAddress(ctx context.Context, db DBTX, arg UnsuppressEmailAddressParams) (UnsuppressEmailAddressRow, error) {
-	row := db.QueryRow(ctx, unsuppressEmailAddress, arg.Address, arg.Complaints)
+// Clears the address's suppressions, unless one is for a complaint: then none is cleared.
+func (q *Queries) UnsuppressEmailAddress(ctx context.Context, db DBTX, address string) (UnsuppressEmailAddressRow, error) {
+	row := db.QueryRow(ctx, unsuppressEmailAddress, address)
 	var i UnsuppressEmailAddressRow
-	err := row.Scan(&i.Reason, &i.Cleared)
+	err := row.Scan(&i.Complained, &i.Cleared)
 	return i, err
 }

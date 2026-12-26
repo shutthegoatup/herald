@@ -2,7 +2,6 @@ package heraldtest
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -199,11 +198,11 @@ func providerEventsSettleEmails(t *testing.T, h MailHarness) {
 	for addr, want := range map[string]herald.SuppressionReason{
 		"grace@example.org": herald.SuppressedHardBounce, "linus@example.org": herald.SuppressedComplaint,
 	} {
-		if got, err := s.m.Suppression(t.Context(), addr); err != nil || got.Reason != want {
+		if got, err := s.m.Suppressions(t.Context(), addr); err != nil || len(got) != 1 || got[0].Reason != want {
 			t.Errorf("%s: %+v, %v; want suppressed for %s", addr, got, err, want)
 		}
 	}
-	if _, err := s.m.Suppression(t.Context(), "ada@example.org"); !errors.Is(err, herald.ErrNotFound) {
-		t.Errorf("a delivered address is suppressed: %v", err)
+	if got, err := s.m.Suppressions(t.Context(), "ada@example.org"); err != nil || len(got) != 0 {
+		t.Errorf("a delivered address: %+v, %v; want not suppressed", got, err)
 	}
 }
