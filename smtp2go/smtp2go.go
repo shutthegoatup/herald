@@ -8,6 +8,14 @@
 // smtp2go documents its webhooks' fields but gives no example of one, and no identifier
 // for an event: this package reads them as documented, and is not yet proven against
 // smtp2go's own. Each event is kept as it came, for when it isn't read as it should be.
+//
+// API clears smtp2go's suppressions with herald's (herald.MailerConfig.ProviderSuppressions),
+// and looks emails up in smtp2go's activity for herald.Mailer.Sweep
+// (herald.MailerConfig.Lookup), by the recipient and the Message-ID herald sets. An event
+// looked up and its webhook are stored once if smtp2go gives them the same time. Both rest
+// on smtp2go's API reference alone: that its activity gives the Message-ID as a custom
+// header, and that the reasons its suppressions are listed with are those it removes, are
+// not yet proven against its live API.
 package smtp2go
 
 import (
@@ -197,14 +205,22 @@ func (f fields) event() (herald.EmailEvent, bool, error) {
 		return herald.EmailEvent{}, false, fmt.Errorf("%w: no rcpt", ErrPayload)
 	}
 	ev.Status, _ = email.ReplyStatus(ev.Detail)
-	// smtp2go says only "hard" or "soft"; one it doesn't classify is read from its status.
-	if ev.Kind == herald.EventSoftBounce && f["bounce"] == "" && ev.Status.Permanent() {
-		ev.Kind = herald.EventHardBounce
+	if f["bounce"] == "" {
+		ev.Kind = classify(ev.Kind, ev.Status)
 	}
 	ev.Email = emailID(f["message-id"])
 	ev.OccurredAt = parseTime(f["time"])
-	ev.Key = key(f)
+	ev.Key = key(ev, f["email_id"], f["time"])
 	return ev, true, nil
+}
+
+// classify reads a soft bounce smtp2go hasn't called hard from its status: a permanent one
+// is hard. The webhooks and the activity read the same bounce alike, so it has one key.
+func classify(kind herald.EmailEventKind, status email.Status) herald.EmailEventKind {
+	if kind == herald.EventSoftBounce && status.Permanent() {
+		return herald.EventHardBounce
+	}
+	return kind
 }
 
 // emailID reads herald's EmailID from a Message-ID herald set: the ID, then "@" and the
@@ -239,12 +255,15 @@ func parseTime(s string) time.Time {
 	return time.Time{}
 }
 
-// key identifies the event, as smtp2go gives no identifier of its own: a hash of what makes
-// it this event, so one sent again is stored once.
-func key(f fields) string {
-	h := sha256.New()
-	for _, k := range []string{"event", "email_id", "message-id", "rcpt", "bounce", "time", "message", "host"} {
-		fmt.Fprintf(h, "%s=%q\n", k, f[k])
+// key identifies the event, as smtp2go gives no identifier of its own: a hash of its kind,
+// smtp2go's ID of the email, the recipient and the second it happened, however herald heard
+// of it, so one sent again, or looked up, is stored once. at is the time as smtp2go gave
+// it, for one that can't be read.
+func key(ev herald.EmailEvent, smtp2goID, at string) string {
+	if !ev.OccurredAt.IsZero() {
+		at = strconv.FormatInt(ev.OccurredAt.Unix(), 10)
 	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\n%s\n%s\n%s\n", ev.Kind, strings.TrimSpace(smtp2goID), strings.ToLower(strings.TrimSpace(ev.Recipient)), strings.TrimSpace(at))
 	return hex.EncodeToString(h.Sum(nil))
 }
