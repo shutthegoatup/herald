@@ -568,3 +568,55 @@ func TestAComplaintAppliesAfterAFailure(t *testing.T) {
 		}
 	}
 }
+
+// An email's events are all kept, in the order they came, though its state is only the
+// worst of them.
+func TestAnEmailsEventsAreListedInOrder(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	id := mt.accepted(t, to)
+	other := mt.accepted(t, "grace@example.org")
+	mt.apply(t, event(other, "grace@example.org", EventDelivered, ""))
+	mt.apply(t, event(id, to, EventRejected, "5.1.1"))
+	mt.apply(t, event(id, to, EventHardBounce, "5.2.2"))
+	mt.apply(t, event(id, to, EventComplaint, ""))
+	mt.apply(t, event(id, "eve@example.org", EventDelivered, ""))
+	if _, err := mt.RecordEvent(t.Context(), event(id, to, EventUnsubscribed, "")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := mt.EmailEvents(t.Context(), "acme", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []struct {
+		kind   EmailEventKind
+		result EmailEventResult
+	}{
+		{EventRejected, EventApplied},
+		{EventHardBounce, EventUnsent},
+		{EventComplaint, EventApplied},
+		{EventDelivered, EventMismatched},
+		{EventUnsubscribed, EventPending},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d events, want %d: %+v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		if got[i].Kind != w.kind || got[i].Result != w.result || got[i].Provider != "test" || string(got[i].Payload) != "{}" {
+			t.Errorf("event %d: %s/%q, want %s/%q", i, got[i].Kind, got[i].Result, w.kind, w.result)
+		}
+	}
+	if got[0].Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) || got[0].AppliedAt.IsZero() || !got[4].AppliedAt.IsZero() {
+		t.Errorf("event details: %+v", got)
+	}
+	if e := mt.get(t, id); e.State != EmailComplained {
+		t.Errorf("email %s, want complained", e.State)
+	}
+	if _, err := mt.EmailEvents(t.Context(), "other", id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another tenant's email's events: %v, want ErrNotFound", err)
+	}
+	if evs, err := mt.EmailEvents(t.Context(), "acme", mt.accepted(t, "linus@example.org")); err != nil || len(evs) != 0 {
+		t.Errorf("an email with no events: %+v, %v", evs, err)
+	}
+}
