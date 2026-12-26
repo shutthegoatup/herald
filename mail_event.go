@@ -53,7 +53,8 @@ const (
 	// EventSoftBounce is a bounce the provider took to be temporary. Soft bounces of three
 	// emails to an address within a week, with none delivered since, suppress it.
 	EventSoftBounce EmailEventKind = "soft_bounce"
-	// EventComplaint is the recipient marking the email as spam.
+	// EventComplaint is the recipient marking the email as spam. It applies to an email
+	// the provider accepted whatever came of it after, the provider's rejection included.
 	EventComplaint EmailEventKind = "complaint"
 	// EventRejected is the provider refusing to deliver an email it accepted, as to an
 	// address it suppresses itself: herald suppresses it too.
@@ -294,9 +295,11 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 		}
 		return left(dbsqlc.EmailEventResultUnsent)
 	case dbsqlc.EmailStateFailed:
-		// Never accepted, or rejected by the provider since, which suppressed the address:
-		// nothing more can come of it.
-		return left(dbsqlc.EmailEventResultUnsent)
+		// Never accepted, so the person never had it, or rejected by the provider since:
+		// then only a complaint can still come of it, and it is the person's word.
+		if ev.Kind != dbsqlc.EmailEventKindComplaint || row.AcceptedAt == nil {
+			return left(dbsqlc.EmailEventResultUnsent)
+		}
 	}
 	if ev.Kind == dbsqlc.EmailEventKindOther {
 		return left(dbsqlc.EmailEventResultIgnored)
@@ -389,4 +392,79 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 		}
 	}
 	return applying{result: dbsqlc.EmailEventResultApplied, kind: kind, counts: counts}, nil
+}
+
+// EmailEventResult says what applying a stored event did. A stored event of no email
+// herald has, unmatched, is never listed, so has no constant.
+type EmailEventResult string
+
+const (
+	// ResultPending is an event not yet applied.
+	ResultPending EmailEventResult = ""
+	// ResultApplied changed or confirmed its email, and OnEvent was told.
+	ResultApplied EmailEventResult = "applied"
+	// ResultMismatched named another address than its email's, and did nothing.
+	ResultMismatched EmailEventResult = "mismatched"
+	// ResultUnsent was of an email not sent, or failed, and did nothing.
+	ResultUnsent EmailEventResult = "unsent"
+	// ResultIgnored was of a kind herald doesn't act on.
+	ResultIgnored EmailEventResult = "ignored"
+	// ResultAbandoned is an event its queue gave up on applying.
+	ResultAbandoned EmailEventResult = "abandoned"
+)
+
+// StoredEmailEvent is an event as herald stored it, and what applying it did.
+type StoredEmailEvent struct {
+	ID       EmailEventID
+	Provider string
+	// Kind is the event's kind as applied: a hard bounce of a full mailbox is applied as soft.
+	Kind      EmailEventKind
+	Recipient string
+	Status    email.Status
+	Detail    string
+	// OccurredAt is when the provider says it happened; zero if it didn't say.
+	OccurredAt time.Time
+	ReceivedAt time.Time
+	// AppliedAt is when it was applied, or given up on; zero while it is pending.
+	AppliedAt time.Time
+	Result    EmailEventResult
+	// Payload is the event as the provider sent it.
+	Payload []byte
+}
+
+// EmailEvents returns every event stored of the tenant's email, in the order they came,
+// whatever each did: a bounce and the complaint after it are both there, though the
+// email's State is only the worst of them. It returns ErrNotFound for an email that
+// doesn't exist, and none for one with no events.
+func (m *Mailer) EmailEvents(ctx context.Context, tenant Tenant, id EmailID) ([]StoredEmailEvent, error) {
+	if _, err := m.queries.GetEmail(ctx, m.conn(), dbsqlc.GetEmailParams{Tenant: string(tenant), ID: uuid.UUID(id)}); errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	rows, err := m.queries.ListEmailEvents(ctx, m.conn(), dbsqlc.ListEmailEventsParams{Tenant: string(tenant), ID: uuid.UUID(id)})
+	if err != nil {
+		return nil, err
+	}
+	events := make([]StoredEmailEvent, len(rows))
+	for i, r := range rows {
+		e := StoredEmailEvent{
+			ID: EmailEventID(r.ID), Provider: r.Provider, Kind: EmailEventKind(r.Kind), Recipient: r.Recipient,
+			Detail: r.Detail, ReceivedAt: r.ReceivedAt, Payload: r.Payload,
+		}
+		if r.Status != nil {
+			e.Status, _ = email.ParseStatus(*r.Status)
+		}
+		if r.OccurredAt != nil {
+			e.OccurredAt = *r.OccurredAt
+		}
+		if r.AppliedAt != nil {
+			e.AppliedAt = *r.AppliedAt
+		}
+		if r.Result != nil {
+			e.Result = EmailEventResult(*r.Result)
+		}
+		events[i] = e
+	}
+	return events, nil
 }

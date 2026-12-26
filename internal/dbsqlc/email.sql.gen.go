@@ -430,6 +430,67 @@ func (q *Queries) InsertEmailEvent(ctx context.Context, db DBTX, arg InsertEmail
 	return stored, err
 }
 
+const listEmailEvents = `-- name: ListEmailEvents :many
+SELECT v.id, v.provider, v.kind, v.recipient, v.status, v.detail, v.occurred_at, v.payload,
+    v.received_at, v.applied_at, v.result
+FROM /* TEMPLATE: schema */email_event AS v
+JOIN /* TEMPLATE: schema */email AS e ON e.id = v.email_id
+WHERE e.tenant = $1 AND e.id = $2
+ORDER BY v.received_at, v.id
+`
+
+type ListEmailEventsParams struct {
+	Tenant string
+	ID     uuid.UUID
+}
+
+type ListEmailEventsRow struct {
+	ID         uuid.UUID
+	Provider   string
+	Kind       EmailEventKind
+	Recipient  string
+	Status     *string
+	Detail     string
+	OccurredAt *time.Time
+	Payload    []byte
+	ReceivedAt time.Time
+	AppliedAt  *time.Time
+	Result     *EmailEventResult
+}
+
+// The tenant's email's events, in the order they came.
+func (q *Queries) ListEmailEvents(ctx context.Context, db DBTX, arg ListEmailEventsParams) ([]ListEmailEventsRow, error) {
+	rows, err := db.Query(ctx, listEmailEvents, arg.Tenant, arg.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListEmailEventsRow
+	for rows.Next() {
+		var i ListEmailEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Provider,
+			&i.Kind,
+			&i.Recipient,
+			&i.Status,
+			&i.Detail,
+			&i.OccurredAt,
+			&i.Payload,
+			&i.ReceivedAt,
+			&i.AppliedAt,
+			&i.Result,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockEmailAddress = `-- name: LockEmailAddress :exec
 SELECT pg_advisory_xact_lock(hashtextextended('herald.email_address:' || $1::text, 0))
 `
@@ -484,19 +545,20 @@ func (q *Queries) LockEmailEvent(ctx context.Context, db DBTX, arg LockEmailEven
 }
 
 const lockEmailForEvent = `-- name: LockEmailForEvent :one
-SELECT id, tenant, recipient, state, bounce, sending_at
+SELECT id, tenant, recipient, state, bounce, sending_at, accepted_at
 FROM /* TEMPLATE: schema */email
 WHERE id = $1
 FOR UPDATE
 `
 
 type LockEmailForEventRow struct {
-	ID        uuid.UUID
-	Tenant    string
-	Recipient string
-	State     EmailState
-	Bounce    *EmailBounce
-	SendingAt *time.Time
+	ID         uuid.UUID
+	Tenant     string
+	Recipient  string
+	State      EmailState
+	Bounce     *EmailBounce
+	SendingAt  *time.Time
+	AcceptedAt *time.Time
 }
 
 func (q *Queries) LockEmailForEvent(ctx context.Context, db DBTX, id uuid.UUID) (LockEmailForEventRow, error) {
@@ -509,6 +571,7 @@ func (q *Queries) LockEmailForEvent(ctx context.Context, db DBTX, id uuid.UUID) 
 		&i.State,
 		&i.Bounce,
 		&i.SendingAt,
+		&i.AcceptedAt,
 	)
 	return i, err
 }

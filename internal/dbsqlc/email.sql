@@ -192,7 +192,7 @@ WHERE run_id = @run_id AND applied_at IS NULL
 FOR UPDATE;
 
 -- name: LockEmailForEvent :one
-SELECT id, tenant, recipient, state, bounce, sending_at
+SELECT id, tenant, recipient, state, bounce, sending_at, accepted_at
 FROM /* TEMPLATE: schema */email
 WHERE id = @id
 FOR UPDATE;
@@ -257,3 +257,12 @@ WHERE d.id IN (
 -- Holds the address for the transaction, so the events of its emails count and suppress
 -- it one at a time.
 SELECT pg_advisory_xact_lock(hashtextextended('herald.email_address:' || @address::text, 0));
+
+-- name: ListEmailEvents :many
+-- The tenant's email's events, in the order they came.
+SELECT v.id, v.provider, v.kind, v.recipient, v.status, v.detail, v.occurred_at, v.payload,
+    v.received_at, v.applied_at, v.result
+FROM /* TEMPLATE: schema */email_event AS v
+JOIN /* TEMPLATE: schema */email AS e ON e.id = v.email_id
+WHERE e.tenant = @tenant AND e.id = @id
+ORDER BY v.received_at, v.id;
