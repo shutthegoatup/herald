@@ -104,7 +104,7 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 	return q
 }
 
-// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.Events,
+// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.EventQueue,
 // whose workers are registered with Mailer.Events. Its queue defaults to
 // "herald_email_events".
 func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
@@ -167,7 +167,7 @@ func (q *Queue) declare(ctx context.Context, maxAttempts, rateLimit int, ratePer
 // Register has the worker run d's attempts and abandon what drover gives up on. d is what
 // the queue was declared for: a *herald.Client, whose attempts need the worker on herald's
 // database, or herald.Via one in another process, for a worker that has no database, such
-// as one on drover's HTTP transport; a *herald.Mailer; or its MailEvents.
+// as one on drover's HTTP transport; a *herald.Mailer; or its EventApplier.
 func (q *Queue) Register(w *drover.Worker, d herald.Deliverer, opts ...drover.WorkOption) {
 	r := runner{client: d, logger: q.logger}
 	drover.Work(w, q.name, r.attempt, opts...)
@@ -203,14 +203,14 @@ func (r runner) abandon(ctx context.Context, j *drover.Job[job]) error {
 
 func result(next herald.Next) error {
 	switch next.Kind {
-	case herald.Done:
+	case herald.NextDone:
 		if next.Err != nil {
 			return drover.Discard(next.Err)
 		}
 		return nil
-	case herald.Retry:
+	case herald.NextRetry:
 		return drover.RetryAfter(next.After, next.Err)
-	case herald.Wait:
+	case herald.NextWait:
 		return drover.Snooze(next.After)
 	default:
 		return fmt.Errorf("heralddrover: herald returned %v", next.Kind)

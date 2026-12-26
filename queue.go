@@ -74,10 +74,10 @@ func (id *DeliveryID) UnmarshalText(b []byte) error {
 // Next is what a queue does with a run once its Deliverer's Attempt returns.
 type Next struct {
 	Kind NextKind
-	// After is how long a Retry or Wait waits before the delivery runs again.
+	// After is how long a NextRetry or NextWait waits before the run runs again.
 	After time.Duration
-	// Err is why: the failed attempt's error, for a Retry, or why the delivery failed for
-	// good, for a Done. Nil for a Done that was delivered or needs nothing more.
+	// Err is why: the failed attempt's error, for a NextRetry, or why it failed for good,
+	// for a NextDone. Nil for a NextDone that was delivered or needs nothing more.
 	Err error
 }
 
@@ -86,24 +86,24 @@ type Next struct {
 type NextKind int
 
 const (
-	// Done ends the run: the delivery needs nothing more from it.
-	Done NextKind = iota + 1
-	// Retry runs the delivery again after a failed attempt. A queue that counts failures
-	// may count it: herald's schedule bounds retries, at most MaxAttempts in all.
-	Retry
-	// Wait runs the delivery again without counting anything: no attempt was recorded, as
-	// when a run comes before the delivery is due, or before an attempt never recorded is
-	// to be sent again.
-	Wait
+	// NextDone ends the run: the delivery needs nothing more from it.
+	NextDone NextKind = iota + 1
+	// NextRetry runs the delivery again after a failed attempt. A queue that counts
+	// failures may count it: herald's schedule bounds retries, at most MaxAttempts in all.
+	NextRetry
+	// NextWait runs the delivery again without counting anything: no attempt was recorded,
+	// as when a run comes before the delivery is due, or before an attempt never recorded
+	// is to be sent again.
+	NextWait
 )
 
 func (k NextKind) String() string {
 	switch k {
-	case Done:
+	case NextDone:
 		return "done"
-	case Retry:
+	case NextRetry:
 		return "retry"
-	case Wait:
+	case NextWait:
 		return "wait"
 	default:
 		return fmt.Sprintf("NextKind(%d)", int(k))

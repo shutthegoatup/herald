@@ -218,7 +218,7 @@ func aThrottledEndpointHoldsItsBacklog(t *testing.T, h Harness) {
 func failingEndpointIsDisabledAfterDisableAfter(t *testing.T, h Harness) {
 	ctx := t.Context()
 	var log disabledLog
-	s := newSuite(t, h, herald.Config{DisableAfter: 2 * time.Hour, Hooks: herald.Hooks{OnDisabled: log.hook}})
+	s := newSuite(t, h, herald.Config{DisableAfter: 2 * time.Hour, Hooks: herald.Hooks{OnEndpointDisabled: log.hook}})
 	r := newReceiver(t, always(http.StatusServiceUnavailable))
 	e, _ := s.create(r.URL, herald.AllEvents)
 	s.work()
@@ -248,7 +248,7 @@ func failingEndpointIsDisabledAfterDisableAfter(t *testing.T, h Harness) {
 		t.Errorf("endpoint = %+v, want failed now", got)
 	}
 	if told := log.told(); len(told) != 1 || told[0].ID != e.ID || told[0].State != herald.EndpointFailed {
-		t.Errorf("OnDisabled was told %+v", told)
+		t.Errorf("OnEndpointDisabled was told %+v", told)
 	}
 
 	// Nothing more is sent to it, and enabling it starts its clock afresh.
@@ -302,7 +302,7 @@ func successStopsTheFailureClock(t *testing.T, h Harness) {
 
 func goneDisablesTheEndpoint(t *testing.T, h Harness) {
 	var log disabledLog
-	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnDisabled: log.hook}})
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnEndpointDisabled: log.hook}})
 	r := newReceiver(t, always(http.StatusGone))
 	e, _ := s.create(r.URL, herald.AllEvents)
 	s.work()
@@ -315,7 +315,7 @@ func goneDisablesTheEndpoint(t *testing.T, h Harness) {
 		t.Errorf("endpoint state %s, want gone", got.State)
 	}
 	if told := log.told(); len(told) != 1 || told[0].State != herald.EndpointGone {
-		t.Errorf("OnDisabled was told %+v", told)
+		t.Errorf("OnEndpointDisabled was told %+v", told)
 	}
 	Eventually(t, "the run to finish", func() bool { return s.run(id).State == Finished })
 }
@@ -373,7 +373,7 @@ func deletedEndpointsDeliveriesGo(t *testing.T, h Harness) {
 
 func concurrentFailuresDisableOnce(t *testing.T, h Harness) {
 	var log disabledLog
-	s := newSuite(t, h, herald.Config{DisableAfter: time.Hour, Hooks: herald.Hooks{OnDisabled: log.hook}})
+	s := newSuite(t, h, herald.Config{DisableAfter: time.Hour, Hooks: herald.Hooks{OnEndpointDisabled: log.hook}})
 	r := newReceiver(t, always(http.StatusInternalServerError))
 	e, _ := s.create(r.URL, herald.AllEvents)
 	var ids []herald.MessageID
@@ -386,7 +386,7 @@ func concurrentFailuresDisableOnce(t *testing.T, h Harness) {
 		Eventually(t, "every delivery to fail", func() bool { return s.delivery(id).Status == "failed" })
 	}
 	if told := log.told(); len(told) != 1 || told[0].ID != e.ID {
-		t.Errorf("OnDisabled was told %d times, want once", len(told))
+		t.Errorf("OnEndpointDisabled was told %d times, want once", len(told))
 	}
 }
 
@@ -423,7 +423,7 @@ func aSlowFaultWaitsFaultWaitFromItsEnd(t *testing.T, h Harness) {
 
 func onDisabledFailureRetriesTheRecord(t *testing.T, h Harness) {
 	log := disabledLog{fail: errors.New("notice queue unavailable")}
-	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnDisabled: log.hook}})
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnEndpointDisabled: log.hook}})
 	r := newReceiver(t, always(http.StatusGone))
 	e, _ := s.create(r.URL, herald.AllEvents)
 	s.work()
@@ -434,7 +434,7 @@ func onDisabledFailureRetriesTheRecord(t *testing.T, h Harness) {
 		t.Errorf("delivery = %+v, want nothing recorded", d)
 	}
 	if got := s.endpoint(e.ID); got.State != herald.EndpointEnabled {
-		t.Errorf("disabled although OnDisabled failed: %+v", got)
+		t.Errorf("disabled although OnEndpointDisabled failed: %+v", got)
 	}
 	log.succeed()
 	s.clock.Advance(herald.FaultWait)
@@ -448,7 +448,7 @@ func onDisabledFailureRetriesTheRecord(t *testing.T, h Harness) {
 // the delivery is abandoned, the application told.
 func givingUpAbandonsTheDelivery(t *testing.T, h Harness) {
 	var told failedLog
-	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnFailed: told.hook}})
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnDeliveryFailed: told.hook}})
 	e, _ := s.create("https://example.com/a", herald.AllEvents)
 	id := s.publish("a", nil)
 	run := herald.RunID(s.delivery(id).RunID)
@@ -463,8 +463,8 @@ func givingUpAbandonsTheDelivery(t *testing.T, h Harness) {
 	if got := s.delivery(id); *got.Failure != "abandoned" {
 		t.Errorf("delivery = %+v", got)
 	}
-	if got := told.list(); len(got) != 1 || got[0].Message != id || got[0].Endpoint != e.ID || got[0].Tenant != "t" || got[0].Failure != herald.FailureAbandoned || got[0].Test || got[0].Err == nil {
-		t.Errorf("OnFailed told %+v, want the delivery once, with why", got)
+	if got := told.list(); len(got) != 1 || got[0].Message != id || got[0].Endpoint != e.ID || got[0].Tenant != "t" || got[0].Failure != herald.DeliveryFailureAbandoned || got[0].Test || got[0].Err == nil {
+		t.Errorf("OnDeliveryFailed told %+v, want the delivery once, with why", got)
 	}
 	Eventually(t, "the queue to give up the run", func() bool { return s.run(id).State == GivenUp })
 }
@@ -477,7 +477,7 @@ func faultsShorterThanFaultLimitDeliverLate(t *testing.T, h Harness) {
 	failing.Store(true)
 	s := newSuite(t, h, herald.Config{
 		Sealer: Sealer{FailOpen: errors.New("key ring unavailable"), Failing: &failing},
-		Hooks:  herald.Hooks{OnFailed: told.hook},
+		Hooks:  herald.Hooks{OnDeliveryFailed: told.hook},
 	})
 	r := newReceiver(t, always(http.StatusOK))
 	e, _ := s.create(r.URL, herald.AllEvents)
@@ -550,7 +550,7 @@ func faultsPastFaultLimitAbandon(t *testing.T, h Harness) {
 	var told failedLog
 	s := newSuite(t, h, herald.Config{
 		Sealer: Sealer{FailOpen: errors.New("key ring unavailable")},
-		Hooks:  herald.Hooks{OnFailed: told.hook},
+		Hooks:  herald.Hooks{OnDeliveryFailed: told.hook},
 	})
 	e, _ := s.create("https://example.com/a", herald.AllEvents)
 	s.work()
@@ -562,7 +562,7 @@ func faultsPastFaultLimitAbandon(t *testing.T, h Harness) {
 		t.Errorf("after 25 hours of faults: %+v, want abandoned, unattempted", d)
 	}
 	if got := told.list(); len(got) != 1 || got[0].Message != id || got[0].Endpoint != e.ID {
-		t.Errorf("OnFailed told %+v, want the delivery once", got)
+		t.Errorf("OnDeliveryFailed told %+v, want the delivery once", got)
 	}
 	if !s.endpoint(e.ID).FailingSince.IsZero() {
 		t.Errorf("endpoint %+v: herald's faults counted against it", s.endpoint(e.ID))
@@ -590,7 +590,7 @@ func faultsPastFaultLimitAbandon(t *testing.T, h Harness) {
 func theApplicationIsToldOfAFailingSpell(t *testing.T, h Harness) {
 	var failing, recovered disabledLog
 	var failed failedLog
-	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnFailing: failing.hook, OnRecovered: recovered.hook, OnFailed: failed.hook}})
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnEndpointFailing: failing.hook, OnEndpointRecovered: recovered.hook, OnDeliveryFailed: failed.hook}})
 	r := newReceiver(t, func(n int) (int, string) {
 		if n <= 2 {
 			return http.StatusInternalServerError, ""
@@ -602,32 +602,32 @@ func theApplicationIsToldOfAFailingSpell(t *testing.T, h Harness) {
 	id := s.publish("a", nil)
 	s.delivered(id)
 	if got := failing.told(); len(got) != 1 || got[0].ID != e.ID || got[0].FailingSince.IsZero() {
-		t.Errorf("OnFailing told %+v, want the endpoint once, failing", got)
+		t.Errorf("OnEndpointFailing told %+v, want the endpoint once, failing", got)
 	}
 	if got := recovered.told(); len(got) != 1 || got[0].ID != e.ID {
-		t.Errorf("OnRecovered told %+v, want the endpoint once", got)
+		t.Errorf("OnEndpointRecovered told %+v, want the endpoint once", got)
 	}
 	if got := failed.list(); len(got) != 0 {
-		t.Errorf("OnFailed told %+v of a delivery made", got)
+		t.Errorf("OnDeliveryFailed told %+v of a delivery made", got)
 	}
 }
 
 type failedLog struct {
 	mu   sync.Mutex
-	seen []herald.Failed
+	seen []herald.FailedDelivery
 }
 
-func (l *failedLog) hook(_ context.Context, _ pgx.Tx, a herald.Failed) error {
+func (l *failedLog) hook(_ context.Context, _ pgx.Tx, a herald.FailedDelivery) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.seen = append(l.seen, a)
 	return nil
 }
 
-func (l *failedLog) list() []herald.Failed {
+func (l *failedLog) list() []herald.FailedDelivery {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]herald.Failed(nil), l.seen...)
+	return append([]herald.FailedDelivery(nil), l.seen...)
 }
 
 func failureClockRestartsAfterAQuietSpell(t *testing.T, h Harness) {
@@ -668,7 +668,7 @@ func slowRetriesDontRestartTheFailureClock(t *testing.T, h Harness) {
 func outcomesForAnOldURLDontCount(t *testing.T, h Harness) {
 	ctx := t.Context()
 	var log disabledLog
-	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnDisabled: log.hook}})
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{OnEndpointDisabled: log.hook}})
 	fresh := newReceiver(t, always(http.StatusOK))
 	var e herald.Endpoint
 	var moved atomic.Bool
@@ -795,7 +795,7 @@ func replayMissingDeliversWhatWasMissed(t *testing.T, h Harness) {
 
 func unwantedMessagesAreNotSent(t *testing.T, h Harness) {
 	var asked atomic.Int32
-	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{StillWanted: func(context.Context, herald.Wanted) (bool, error) {
+	s := newSuite(t, h, herald.Config{Hooks: herald.Hooks{StillWanted: func(context.Context, herald.WantedMessage) (bool, error) {
 		asked.Add(1)
 		return false, nil
 	}}})
@@ -848,7 +848,7 @@ func aWorkerLostMidAttemptIsRunAgain(t *testing.T, h Harness) {
 	run := herald.RunID(s.delivery(id).RunID)
 	// The worker's half, until it died.
 	p, err := s.c.Prepare(t.Context(), run)
-	if err != nil || p.Kind != herald.Post {
+	if err != nil || p.Kind != herald.PreparedPost {
 		t.Fatalf("Prepare = %+v, %v", p, err)
 	}
 	if res := p.Request.Post(t.Context(), localSender); res.Outcome != webhooks.Delivered {

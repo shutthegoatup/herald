@@ -80,7 +80,7 @@ func TestListDeliveries(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed, err := c.ListDeliveries(ctx, "t", e.ID, DeliveryQuery{Status: DeliveryFailed})
-	if err != nil || len(failed) != 1 || failed[0].Message != ids[2] || failed[0].Failure != FailureGone {
+	if err != nil || len(failed) != 1 || failed[0].Message != ids[2] || failed[0].Failure != DeliveryFailureGone {
 		t.Errorf("failed: %+v, %v", failed, err)
 	}
 

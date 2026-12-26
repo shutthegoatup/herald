@@ -45,7 +45,7 @@ func Example_mailer() {
 	}
 	queue := heralddrover.NewEmail(d, heralddrover.Config{})
 	events := heralddrover.NewEmailEvents(d, heralddrover.Config{})
-	m, err := herald.NewMailer(pool, herald.MailerConfig{Queue: queue, Events: events, Sender: sender})
+	m, err := herald.NewMailer(pool, herald.MailerConfig{Queue: queue, EventQueue: events, Sender: sender})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func Example_mailer() {
 	// shutdown, and then give the Mailer's ShutdownGrace and record room before exiting.
 	worker := drover.NewWorker(d, drover.WorkerConfig{ShutdownTimeout: 2 * time.Minute, StuckTimeout: 30 * time.Second})
 	queue.Register(worker, m)
-	events.Register(worker, m.Events())
+	events.Register(worker, m.EventApplier())
 
 	// smtp2go's webhook, set up with a bearer Authorization header holding the secret.
 	callbacks, err := smtp2go.Handler(m, smtp2go.Config{Secret: os.Getenv("SMTP2GO_WEBHOOK_SECRET")})

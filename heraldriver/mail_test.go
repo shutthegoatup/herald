@@ -60,7 +60,7 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 	if err := q.Register(workers, m); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.events.Register(workers, m.Events()); err != nil {
+	if err := q.events.Register(workers, m.EventApplier()); err != nil {
 		t.Fatal(err)
 	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{

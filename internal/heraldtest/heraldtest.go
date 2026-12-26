@@ -371,7 +371,7 @@ func (s *suite) exec(sql string, args ...any) {
 	}
 }
 
-// disabledLog keeps what OnDisabled was told.
+// disabledLog keeps what OnEndpointDisabled was told.
 type disabledLog struct {
 	mu        sync.Mutex
 	endpoints []herald.Endpoint

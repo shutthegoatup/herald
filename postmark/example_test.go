@@ -31,7 +31,7 @@ func Example() {
 		log.Fatal(err)
 	}
 	m, err := herald.NewMailer(pool, herald.MailerConfig{
-		Queue: sends, Events: events, Sender: postmark.Sender(relay), ProviderSuppressions: api, Lookup: api,
+		Queue: sends, EventQueue: events, Sender: postmark.Sender(relay), ProviderSuppressions: api, Lookup: api,
 	})
 	if err != nil {
 		log.Fatal(err)

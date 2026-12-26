@@ -53,9 +53,9 @@ func (mt mailerTest) apply(t testing.TB, ev EmailEvent) Next {
 		if len(runs) != before {
 			t.Fatal("an event stored before was queued again")
 		}
-		return Next{Kind: Done}
+		return Next{Kind: NextDone}
 	}
-	next, err := mt.Events().Attempt(t.Context(), runs[len(runs)-1])
+	next, err := mt.EventApplier().Attempt(t.Context(), runs[len(runs)-1])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestEventsSettleAnEmailTowardsTheWorstOutcome(t *testing.T) {
 		mt := newMailer(t, MailerConfig{})
 		id := mt.accepted(t, "ada@example.org")
 		for i, s := range steps {
-			if next := mt.apply(t, event(id, "ada@example.org", s.kind, s.status)); next.Kind != Done {
+			if next := mt.apply(t, event(id, "ada@example.org", s.kind, s.status)); next.Kind != NextDone {
 				t.Fatalf("%s, step %d: %+v, want done", name, i, next)
 			}
 			if e := mt.get(t, id); e.State != s.state || e.Bounce != s.bounce {
@@ -129,7 +129,7 @@ func TestEventsSettleAnEmailTowardsTheWorstOutcome(t *testing.T) {
 			}
 		}
 		if got := len(mt.log.events); got != len(steps) {
-			t.Errorf("%s: OnEvent told %d times, want %d", name, got, len(steps))
+			t.Errorf("%s: OnEventApplied told %d times, want %d", name, got, len(steps))
 		}
 	}
 }
@@ -166,7 +166,7 @@ func TestEventsSuppressByWhatTheyMeanForTheAddress(t *testing.T) {
 			t.Errorf("%s: bounce %q, want %q", name, e.Bounce, tc.bounce)
 		}
 		if got := mt.log.events[0].Suppressed; got != tc.want {
-			t.Errorf("%s: OnEvent told suppressed %q, want %q", name, got, tc.want)
+			t.Errorf("%s: OnEventApplied told suppressed %q, want %q", name, got, tc.want)
 		}
 	}
 }
@@ -256,7 +256,8 @@ func TestAComplaintIsClearedOnlyOnPurpose(t *testing.T) {
 }
 
 // Each suppression keeps the email and detail that made it, and an event that suppresses
-// for a reason the address is already suppressed for tells OnEvent it suppressed nothing.
+// for a reason the address is already suppressed for tells OnEventApplied it suppressed
+// nothing.
 func TestEachReasonKeepsItsFirstSuppression(t *testing.T) {
 	t.Parallel()
 	mt := newMailer(t, MailerConfig{})
@@ -278,7 +279,7 @@ func TestEachReasonKeepsItsFirstSuppression(t *testing.T) {
 		told = append(told, ev.Suppressed)
 	}
 	if want := []SuppressionReason{SuppressedHardBounce, "", SuppressedComplaint}; !slices.Equal(told, want) {
-		t.Errorf("OnEvent told suppressed %q, want %q", told, want)
+		t.Errorf("OnEventApplied told suppressed %q, want %q", told, want)
 	}
 }
 
@@ -363,12 +364,12 @@ func TestAnEventOfASendBeingRecordedWaitsForTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := mt.events.queued()
-	if next, err := mt.Events().Attempt(t.Context(), runs[0]); err != nil || next.Kind != Wait || next.After != eventSendWait {
+	if next, err := mt.EventApplier().Attempt(t.Context(), runs[0]); err != nil || next.Kind != NextWait || next.After != eventSendWait {
 		t.Fatalf("an event mid-send: %+v, %v; want a wait", next, err)
 	}
 	close(release)
 	<-done
-	if next, err := mt.Events().Attempt(t.Context(), runs[0]); err != nil || next.Kind != Done {
+	if next, err := mt.EventApplier().Attempt(t.Context(), runs[0]); err != nil || next.Kind != NextDone {
 		t.Fatalf("after the record: %+v, %v; want done", next, err)
 	}
 	if e := mt.get(t, id); e.State != EmailBounced || !slices.Equal(mt.suppressed(t, "ada@example.org"), []SuppressionReason{SuppressedHardBounce}) {
@@ -407,7 +408,7 @@ func TestEventsHeraldCantMatchSuppressNothing(t *testing.T) {
 		t.Errorf("email %+v moved by others' events", e)
 	}
 	if len(mt.log.events) != 0 {
-		t.Errorf("OnEvent told %+v", mt.log.events)
+		t.Errorf("OnEventApplied told %+v", mt.log.events)
 	}
 }
 
@@ -416,8 +417,8 @@ func TestAHookErrorLeavesTheEventToApplyAgain(t *testing.T) {
 	fail := &failingFirst{n: 1}
 	log := &mailerLog{}
 	hooks := log.hooks()
-	onEvent := hooks.OnEvent
-	hooks.OnEvent = func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error {
+	onEvent := hooks.OnEventApplied
+	hooks.OnEventApplied = func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error {
 		if err := fail.fail(); err != nil {
 			return err
 		}
@@ -429,19 +430,19 @@ func TestAHookErrorLeavesTheEventToApplyAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := mt.events.queued()[0]
-	if _, err := mt.Events().Attempt(t.Context(), run); !errors.Is(err, errHook) {
+	if _, err := mt.EventApplier().Attempt(t.Context(), run); !errors.Is(err, errHook) {
 		t.Fatalf("Attempt = %v, want the hook's error", err)
 	}
 	if e := mt.get(t, id); e.State != EmailAccepted || len(mt.suppressed(t, "ada@example.org")) != 0 {
 		t.Fatalf("a failed hook's apply was kept: %+v", e)
 	}
-	if next, err := mt.Events().Attempt(t.Context(), run); err != nil || next.Kind != Done {
+	if next, err := mt.EventApplier().Attempt(t.Context(), run); err != nil || next.Kind != NextDone {
 		t.Fatalf("again: %+v, %v", next, err)
 	}
 	if e := mt.get(t, id); e.State != EmailComplained || len(log.events) != 1 {
 		t.Errorf("email %+v, told %d; want complained, told once", e, len(log.events))
 	}
-	if next, _ := mt.Events().Attempt(t.Context(), run); next.Kind != Done || len(log.events) != 1 {
+	if next, _ := mt.EventApplier().Attempt(t.Context(), run); next.Kind != NextDone || len(log.events) != 1 {
 		t.Errorf("an applied event applied again")
 	}
 }
@@ -454,13 +455,13 @@ func TestAbandoningAnEventLeavesItStoredUnapplied(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := mt.events.queued()[0]
-	if err := mt.Events().Abandon(t.Context(), run); err != nil {
+	if err := mt.EventApplier().Abandon(t.Context(), run); err != nil {
 		t.Fatal(err)
 	}
 	if got := mt.eventResult(t); got != "abandoned" {
 		t.Errorf("result %q, want abandoned", got)
 	}
-	mt.Events().Attempt(t.Context(), run)
+	mt.EventApplier().Attempt(t.Context(), run)
 	if e := mt.get(t, id); e.State != EmailAccepted {
 		t.Errorf("an abandoned event was applied: %+v", e)
 	}
@@ -543,8 +544,8 @@ func TestSoftBouncesAppliedTogetherCountEachOther(t *testing.T) {
 	arrived.Add(3)
 	log := &mailerLog{}
 	hooks := log.hooks()
-	onEvent := hooks.OnEvent
-	hooks.OnEvent = func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error {
+	onEvent := hooks.OnEventApplied
+	hooks.OnEventApplied = func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error {
 		arrived.Done()
 		together := make(chan struct{})
 		go func() { arrived.Wait(); close(together) }()
@@ -565,7 +566,7 @@ func TestSoftBouncesAppliedTogetherCountEachOther(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, run := range runs {
 		wg.Go(func() {
-			if _, err := mt.Events().Attempt(t.Context(), run); err != nil {
+			if _, err := mt.EventApplier().Attempt(t.Context(), run); err != nil {
 				t.Error(err)
 			}
 		})
@@ -597,7 +598,7 @@ func TestAComplaintAppliesAfterTheProvidersRejection(t *testing.T) {
 		t.Errorf("suppressed %q, want %q", got, want)
 	}
 	if len(mt.log.events) != told+1 || mt.log.events[told].Kind != EventComplaint || mt.log.events[told].Suppressed != SuppressedComplaint {
-		t.Errorf("OnEvent told %+v, want the complaint", mt.log.events[told:])
+		t.Errorf("OnEventApplied told %+v, want the complaint", mt.log.events[told:])
 	}
 }
 
@@ -663,7 +664,7 @@ func TestAComplaintOfAnEmailNeverAcceptedDoesNothing(t *testing.T) {
 	id, run := mt.send(t, to, SendOptions{})
 	mt.attempt(t, t.Context(), run)
 	mt.apply(t, event(id, to, EventComplaint, ""))
-	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailRefused || !e.AcceptedAt.IsZero() {
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailFailureRefused || !e.AcceptedAt.IsZero() {
 		t.Errorf("email %+v, want failed as refused, never accepted", e)
 	}
 	if got := mt.suppressed(t, to); len(got) != 0 {
@@ -726,7 +727,7 @@ func TestTheProvidersSuppressionOutlastsADelivery(t *testing.T) {
 		t.Fatalf("suppressed %q, want %q", got, want)
 	}
 	if got := mt.log.events[len(mt.log.events)-1].Suppressed; got != SuppressedSoftBounces {
-		t.Errorf("OnEvent told %q, want the event's own reason", got)
+		t.Errorf("OnEventApplied told %q, want the event's own reason", got)
 	}
 	mt.apply(t, event(late, to, EventDelivered, ""))
 	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedProvider}; !slices.Equal(got, want) {
@@ -758,7 +759,7 @@ func TestAReactivationClearsOnlyTheProvidersSuppression(t *testing.T) {
 	told := mt.log.events[len(mt.log.events)-2:]
 	if told[0].Kind != EventReactivated || told[0].Unsuppressed != SuppressedProvider || told[0].Recipient != deactivated ||
 		told[0].Email != (EmailID{}) || told[1].Unsuppressed != "" {
-		t.Errorf("OnEvent told %+v; want the first reactivation to clear the provider's suppression, the second nothing", told)
+		t.Errorf("OnEventApplied told %+v; want the first reactivation to clear the provider's suppression, the second nothing", told)
 	}
 }
 

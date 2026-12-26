@@ -37,14 +37,14 @@ func TestResendStartsANewRun(t *testing.T) {
 	e, _ := createAt(t, c, "t", r.URL, AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	first := deliveryOf(t, c, id)
-	if next := attemptRun(t, c, first.RunID); next.Kind != Retry {
+	if next := attemptRun(t, c, first.RunID); next.Kind != NextRetry {
 		t.Fatalf("first attempt: %+v", next)
 	}
 	if err := c.Resend(ctx, "t", e.ID, id); !errors.Is(err, ErrDeliveryQueued) {
 		t.Errorf("Resend of a queued delivery: %v, want ErrDeliveryQueued", err)
 	}
 	c.now = func() time.Time { return first.NextAttemptAt.Add(time.Minute) }
-	if next := attemptRun(t, c, first.RunID); next.Kind != Done || next.Err == nil {
+	if next := attemptRun(t, c, first.RunID); next.Kind != NextDone || next.Err == nil {
 		t.Fatalf("second attempt: %+v, want failed for good", next)
 	}
 
@@ -61,7 +61,7 @@ func TestResendStartsANewRun(t *testing.T) {
 		t.Errorf("queued %v, want the new run %v", got, again.RunID)
 	}
 	// The old run, left over, acts on nothing.
-	if next := attemptRun(t, c, first.RunID); next.Kind != Done || next.Err != nil {
+	if next := attemptRun(t, c, first.RunID); next.Kind != NextDone || next.Err != nil {
 		t.Errorf("the old run: %+v, want done", next)
 	}
 	if err := c.Abandon(ctx, RunID(first.RunID)); err != nil {
@@ -72,7 +72,7 @@ func TestResendStartsANewRun(t *testing.T) {
 	}
 	// The new run starts the schedule afresh, its attempts numbered on.
 	next := attemptRun(t, c, again.RunID)
-	if next.Kind != Retry || next.After != time.Minute {
+	if next.Kind != NextRetry || next.After != time.Minute {
 		t.Errorf("the new run's attempt: %+v, want a retry in a minute", next)
 	}
 	var n int
@@ -82,7 +82,7 @@ func TestResendStartsANewRun(t *testing.T) {
 
 	answer.Store(http.StatusOK)
 	c.now = func() time.Time { return first.NextAttemptAt.Add(time.Hour) }
-	if next := attemptRun(t, c, again.RunID); next.Kind != Done || next.Err != nil {
+	if next := attemptRun(t, c, again.RunID); next.Kind != NextDone || next.Err != nil {
 		t.Fatalf("delivered: %+v", next)
 	}
 	// A delivered one can be sent again too.
@@ -305,7 +305,7 @@ func TestAnOldRunCantRecord(t *testing.T) {
 	if err := c.Resend(ctx, "t", e.ID, id); err != nil {
 		t.Fatal(err)
 	}
-	if next, err := c.Record(ctx, ticket, webhooks.Result{Outcome: webhooks.Delivered, Status: 200}); err != nil || next.Kind != Wait {
+	if next, err := c.Record(ctx, ticket, webhooks.Result{Outcome: webhooks.Delivered, Status: 200}); err != nil || next.Kind != NextWait {
 		t.Errorf("the old run's record = %+v, %v; want nothing recorded, and a look again", next, err)
 	}
 	if d := deliveryOf(t, c, id); d.Status != "queued" || d.Attempts != 0 {

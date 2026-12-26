@@ -9,8 +9,8 @@ import (
 	"github.com/shutthegoatup/herald/internal/dbsqlc"
 )
 
-// Pruned is what a batch of Prune deleted.
-type Pruned struct {
+// PrunedMessages is what a batch of Prune deleted.
+type PrunedMessages struct {
 	// Messages counts the messages deleted, each with its deliveries and attempts.
 	Messages int
 	// More says the batch was full and some of it deleted: call again for the next. A batch
@@ -23,12 +23,12 @@ type Pruned struct {
 // Config.Retention, oldest first, with their deliveries and attempts, keeping any with a
 // delivery still queued. The application runs it on a schedule. A message being sent
 // again or replayed as Prune runs is kept, and pruned by a later call once it has ended.
-func (c *Client) Prune(ctx context.Context, limit int) (Pruned, error) {
+func (c *Client) Prune(ctx context.Context, limit int) (PrunedMessages, error) {
 	limit, err := batchSize(limit)
 	if err != nil || c.retention < 0 {
-		return Pruned{}, err
+		return PrunedMessages{}, err
 	}
-	var out Pruned
+	var out PrunedMessages
 	err = c.inTx(ctx, func(tx pgx.Tx) error {
 		q := c.on(tx)
 		ids, err := c.queries.PruneCandidates(ctx, q, dbsqlc.PruneCandidatesParams{

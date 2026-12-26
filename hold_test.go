@@ -44,7 +44,7 @@ func postAndRecord(t testing.TB, c *Client, r Request) Next {
 func TestA429HoldsTheEndpointWithoutFailingIt(t *testing.T) {
 	t.Parallel()
 	var failing endpointLog
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{OnFailing: failing.hook}})
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{OnEndpointFailing: failing.hook}})
 	r := newReceiver(t, func(n int) (int, string) {
 		if n == 1 {
 			return http.StatusTooManyRequests, "120"
@@ -54,23 +54,23 @@ func TestA429HoldsTheEndpointWithoutFailingIt(t *testing.T) {
 	e, _ := createAt(t, c, "t", r.URL, AllEvents)
 	first, second := publish(t, c, "t", "a", nil), publish(t, c, "t", "a", nil)
 	start := clock.Now()
-	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, first).RunID)); err != nil || v.Kind != Retry || v.After != 2*time.Minute {
+	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, first).RunID)); err != nil || v.Kind != NextRetry || v.After != 2*time.Minute {
 		t.Fatalf("the 429: %+v, %v; want a retry after Retry-After's 2 minutes", v, err)
 	}
 	got := endpointOf(t, c, e.ID)
 	if !got.HeldUntil.Equal(start.Add(2*time.Minute)) || !got.FailingSince.IsZero() || failing.len() != 0 {
-		t.Errorf("after a 429: %+v, OnFailing told %d times; want held 2 minutes, not failing", got, failing.len())
+		t.Errorf("after a 429: %+v, OnEndpointFailing told %d times; want held 2 minutes, not failing", got, failing.len())
 	}
 	clock.Advance(time.Minute)
 	v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, second).RunID))
-	if err != nil || v.Kind != Wait || v.After < time.Minute || v.After >= 2*time.Minute {
+	if err != nil || v.Kind != NextWait || v.After < time.Minute || v.After >= 2*time.Minute {
 		t.Errorf("another delivery while held: %+v, %v; want to wait the minute left, and up to as long again", v, err)
 	}
 	if d := deliveryOf(t, c, second); r.count() != 1 || d.Attempts != 0 {
 		t.Errorf("%d requests, %+v; want the held delivery unsent and uncounted", r.count(), d)
 	}
 	clock.Advance(v.After)
-	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, second).RunID)); err != nil || v.Kind != Done {
+	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, second).RunID)); err != nil || v.Kind != NextDone {
 		t.Errorf("after the hold: %+v, %v; want delivered", v, err)
 	}
 }
@@ -220,7 +220,7 @@ func TestA429ForEverExhaustsButNeverDisables(t *testing.T) {
 	c, clock := newDeliveryClient(t, Config{
 		DisableAfter: time.Hour,
 		Retry:        &webhooks.Retry{Schedule: []time.Duration{time.Hour, time.Hour, time.Hour}},
-		Hooks:        Hooks{OnFailed: failed.hook},
+		Hooks:        Hooks{OnDeliveryFailed: failed.hook},
 	})
 	r := newReceiver(t, always(http.StatusTooManyRequests))
 	e, _ := createAt(t, c, "t", r.URL, AllEvents)
@@ -228,8 +228,8 @@ func TestA429ForEverExhaustsButNeverDisables(t *testing.T) {
 	if got := endpointOf(t, c, e.ID); got.State != EndpointEnabled || !got.FailingSince.IsZero() {
 		t.Errorf("%+v after 3 hours of 429s; want enabled and not failing", got)
 	}
-	if got := failed.list(); len(got) != 1 || got[0].Failure != FailureExhausted || r.count() != 4 {
-		t.Errorf("OnFailed told %+v after %d requests; want exhausted after 4", got, r.count())
+	if got := failed.list(); len(got) != 1 || got[0].Failure != DeliveryFailureExhausted || r.count() != 4 {
+		t.Errorf("OnDeliveryFailed told %+v after %d requests; want exhausted after 4", got, r.count())
 	}
 }
 
@@ -284,10 +284,10 @@ func TestABacklogIsDeliveredToAThrottledEndpoint(t *testing.T) {
 		var left []run
 		for i, p := range taken {
 			v := p.Next
-			if p.Kind == Post {
+			if p.Kind == PreparedPost {
 				v = postAndRecord(t, c, p.Request)
 			}
-			if v.Kind != Done {
+			if v.Kind != NextDone {
 				left = append(left, run{runs[i].id, clock.Now().Add(v.After)})
 			}
 		}
@@ -332,7 +332,7 @@ func TestHoldsGrowUntilTheEndpointAccepts(t *testing.T) {
 		}
 		clock.Advance(want)
 	}
-	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID)); err != nil || v.Kind != Done {
+	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID)); err != nil || v.Kind != NextDone {
 		t.Fatalf("%+v, %v; want delivered", v, err)
 	}
 	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID)); err != nil {
@@ -355,7 +355,7 @@ func TestADisabledEndpointsDeliveriesFailWithoutWaitingOutItsHold(t *testing.T) 
 	if _, err := c.DisableEndpoint(ctx, "t", e.ID); err != nil {
 		t.Fatal(err)
 	}
-	if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != Done {
+	if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != NextDone {
 		t.Errorf("%+v, %v; want failed at once", v, err)
 	}
 	enabled, err := c.EnableEndpoint(ctx, "t", e.ID)
@@ -407,7 +407,7 @@ func TestANewURLStartsTheScheduleAgain(t *testing.T) {
 	var first time.Duration
 	for i := range 3 {
 		v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, retrying).RunID))
-		if err != nil || v.Kind != Retry {
+		if err != nil || v.Kind != NextRetry {
 			t.Fatalf("at the old URL: %+v, %v; want a retry", v, err)
 		}
 		if i == 0 {
@@ -433,12 +433,12 @@ func TestANewURLStartsTheScheduleAgain(t *testing.T) {
 	if d := deliveryOf(t, c, fresh); d.RunID != untried.RunID {
 		t.Errorf("a delivery yet to fail at the old URL started a new run: %+v", d)
 	}
-	if v, err := attemptOnce(ctx, c, RunID(before.RunID)); err != nil || v.Kind != Done {
+	if v, err := attemptOnce(ctx, c, RunID(before.RunID)); err != nil || v.Kind != NextDone {
 		t.Errorf("the old run: %+v, %v; want it done", v, err)
 	}
 	// Failing at the new URL, its schedule is from the start: the first retry's wait.
 	broken.Store(true)
-	if v, err := attemptOnce(ctx, c, RunID(moved.RunID)); err != nil || v.Kind != Retry || v.After != first {
+	if v, err := attemptOnce(ctx, c, RunID(moved.RunID)); err != nil || v.Kind != NextRetry || v.After != first {
 		t.Errorf("failing at the new URL: %+v, %v; want the schedule's first wait, %v", v, err, first)
 	}
 }
@@ -454,7 +454,7 @@ func TestANewURLForgetsTheOldRunsUnrecordedSend(t *testing.T) {
 	e, _ := createAt(t, c, "t", old.URL, AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID))
-	if err != nil || v.Kind != Retry {
+	if err != nil || v.Kind != NextRetry {
 		t.Fatalf("at the old URL: %+v, %v", v, err)
 	}
 	clock.Advance(v.After)
@@ -464,7 +464,7 @@ func TestANewURLForgetsTheOldRunsUnrecordedSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(restartSpread)
-	if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != Done || fixed.count() != 1 {
+	if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != NextDone || fixed.count() != 1 {
 		t.Errorf("the new run: %+v, %v, %d requests; want it delivered at once", v, err, fixed.count())
 	}
 }
@@ -482,7 +482,7 @@ func TestANewURLSpreadsTheBacklog(t *testing.T) { //nolint:paralleltest // sets 
 	var ids []MessageID
 	for range 5 {
 		id := publish(t, c, "t", "a", nil)
-		if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != Retry {
+		if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != NextRetry {
 			t.Fatalf("at the old URL: %+v, %v", v, err)
 		}
 		ids = append(ids, id)
@@ -520,7 +520,7 @@ func TestARestartLeavesWhatFailedAtTheNewURL(t *testing.T) {
 	id := publish(t, c, "t", "a", nil)
 	moved := clock.Now()
 	clock.Advance(time.Second)
-	if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != Retry {
+	if v, err := attemptOnce(ctx, c, RunID(deliveryOf(t, c, id).RunID)); err != nil || v.Kind != NextRetry {
 		t.Fatalf("at the new URL: %+v, %v", v, err)
 	}
 	before := deliveryOf(t, c, id)

@@ -141,7 +141,7 @@ func NewEmail(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	return q
 }
 
-// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.Events,
+// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.EventQueue,
 // whose workers are registered with Mailer.Events. Its jobs are herald.email.event and
 // herald.email.event.sweep, and its queue defaults to "herald_email_events".
 func NewEmailEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
@@ -235,11 +235,11 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 }
 
 // Register adds the workers that run d's attempts and the sweep. d is what the queue was
-// made for: a *herald.Client, or herald.Via one in another process; a *herald.Mailer; or its
-// MailEvents. Every River
-// client that is started on herald's database must have them, and SweepJob among its
-// periodic jobs: River's rescuer and periodic jobs run on whichever client is elected
-// leader, and its rescuer discards a stuck job whose kind the leader can't work.
+// made for: a *herald.Client, or herald.Via one in another process; a *herald.Mailer; or
+// its EventApplier. Every River client that is started on herald's database must have them,
+// and SweepJob among its periodic jobs: River's rescuer and periodic jobs run on whichever
+// client is elected leader, and its rescuer discards a stuck job whose kind the leader
+// can't work.
 func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
 	switch q.kind {
 	case emails:
@@ -314,9 +314,9 @@ func (w *attemptWorker[A]) Work(ctx context.Context, j *river.Job[A]) error {
 
 func result(next herald.Next) error {
 	switch next.Kind {
-	case herald.Done:
+	case herald.NextDone:
 		return nil
-	case herald.Retry, herald.Wait:
+	case herald.NextRetry, herald.NextWait:
 		return river.JobSnooze(next.After)
 	default:
 		return fmt.Errorf("heraldriver: herald returned %v", next.Kind)

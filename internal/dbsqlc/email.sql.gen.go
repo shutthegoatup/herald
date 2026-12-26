@@ -1015,20 +1015,51 @@ func (q *Queries) QueuedEmailRuns(ctx context.Context, db DBTX, runIds []uuid.UU
 	return items, nil
 }
 
-const relayAccepted = `-- name: RelayAccepted :execrows
-UPDATE /* TEMPLATE: schema */email_relay SET holds = 0, held_until = NULL, held_since = NULL, last_error = ''
-WHERE id AND held_since IS NOT NULL
+const relayAccepted = `-- name: RelayAccepted :many
+WITH old AS (
+    SELECT held_until, held_since, holds, last_error FROM /* TEMPLATE: schema */email_relay
+    WHERE id AND held_since IS NOT NULL
+    FOR UPDATE
+)
+UPDATE /* TEMPLATE: schema */email_relay AS r SET holds = 0, held_until = NULL, held_since = NULL, last_error = ''
+FROM old
+WHERE r.id
+RETURNING old.held_until, old.held_since, old.holds, old.last_error
 `
 
+type RelayAcceptedRow struct {
+	HeldUntil *time.Time
+	HeldSince *time.Time
+	Holds     int32
+	LastError string
+}
+
 // The relay accepted an email: a spell, if there was one, ends, and its holds start again
-// from the shortest. A relay that isn't held isn't written, so accepted emails don't queue
-// on its row.
-func (q *Queries) RelayAccepted(ctx context.Context, db DBTX) (int64, error) {
-	result, err := db.Exec(ctx, relayAccepted)
+// from the shortest. It returns the spell as it was. A relay that isn't held isn't written,
+// so accepted emails don't queue on its row.
+func (q *Queries) RelayAccepted(ctx context.Context, db DBTX) ([]RelayAcceptedRow, error) {
+	rows, err := db.Query(ctx, relayAccepted)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	var items []RelayAcceptedRow
+	for rows.Next() {
+		var i RelayAcceptedRow
+		if err := rows.Scan(
+			&i.HeldUntil,
+			&i.HeldSince,
+			&i.Holds,
+			&i.LastError,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const settleEmail = `-- name: SettleEmail :exec

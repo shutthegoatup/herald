@@ -126,8 +126,8 @@ func (c *Client) Attempt(ctx context.Context, run RunID) (Next, error) {
 // queue gave up on them. A queue calls it for each run it gives up on; a delivery that is
 // no longer queued, or was sent again since, is left alone, so calling it again is
 // harmless. Each run is abandoned in its own transaction, so one that fails, as on an
-// OnFailed error, holds up none of the others: in a client bound to a transaction by With,
-// a savepoint of it.
+// OnDeliveryFailed error, holds up none of the others: in a client bound to a transaction
+// by With, a savepoint of it.
 func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 	if len(runs) == 0 {
 		return nil
@@ -144,13 +144,13 @@ func (c *Client) Abandon(ctx context.Context, runs ...RunID) error {
 	for _, r := range queued {
 		err := c.inTx(ctx, func(tx pgx.Tx) error {
 			gone, err := c.queries.AbandonDelivery(ctx, c.on(tx), dbsqlc.AbandonDeliveryParams{RunID: r, Now: c.clock()})
-			if err != nil || c.hooks.OnFailed == nil {
+			if err != nil || c.hooks.OnDeliveryFailed == nil {
 				return err
 			}
 			for _, d := range gone {
-				if err := c.hooks.OnFailed(ctx, tx, Failed{
+				if err := c.hooks.OnDeliveryFailed(ctx, tx, FailedDelivery{
 					Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
-					Failure: FailureAbandoned, Err: errQueueGaveUp,
+					Failure: DeliveryFailureAbandoned, Err: errQueueGaveUp,
 				}); err != nil {
 					return err
 				}
@@ -199,16 +199,16 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	d, err := c.queries.DeliveryToAttempt(ctx, c.conn(), dbsqlc.DeliveryToAttemptParams{RunID: uuid.UUID(run), Now: c.clock()})
 	read := time.Now()
 	if errors.Is(err, pgx.ErrNoRows) {
-		return settled(Next{Kind: Done}) // sent again since, or deleted with its endpoint or message
+		return settled(Next{Kind: NextDone}) // sent again since, or deleted with its endpoint or message
 	}
 	if err != nil {
 		return Prepared{}, err
 	}
 	if d.Status != dbsqlc.DeliveryStatusQueued {
-		return settled(Next{Kind: Done}) // a re-run of a delivery already settled
+		return settled(Next{Kind: NextDone}) // a re-run of a delivery already settled
 	}
 	if wait := d.NextAttemptAt.Sub(d.Now); wait > 0 {
-		return settled(Next{Kind: Wait, After: wait}) // run early, as after a lost lease
+		return settled(Next{Kind: NextWait, After: wait}) // run early, as after a lost lease
 	}
 	// herald's own faults hold the delivery up from when the first began until an attempt
 	// is recorded, an attempt sent and never recorded among them; past FaultLimit it's
@@ -254,7 +254,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 					return fault(err)
 				}
 			}
-			return settled(Next{Kind: Wait, After: wait})
+			return settled(Next{Kind: NextWait, After: wait})
 		}
 	}
 	if d.PostedAt != nil {
@@ -263,11 +263,11 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		}
 		// Sent again, as at least once demands, but further apart each time.
 		if wait := unrecordedWait(d.Unrecorded) - d.Now.Sub(*d.PostedAt); wait > 0 {
-			return settled(Next{Kind: Wait, After: wait})
+			return settled(Next{Kind: NextWait, After: wait})
 		}
 	}
 	if !d.Test && c.hooks.StillWanted != nil {
-		wanted, err := c.hooks.StillWanted(ctx, Wanted{ID: MessageID(d.MessageID), Tenant: Tenant(d.Tenant), EventType: EventType(d.EventType), Body: bytes.Clone(d.Body)})
+		wanted, err := c.hooks.StillWanted(ctx, WantedMessage{ID: MessageID(d.MessageID), Tenant: Tenant(d.Tenant), EventType: EventType(d.EventType), Body: bytes.Clone(d.Body)})
 		if err != nil {
 			return fault(fmt.Errorf("herald: StillWanted: %w", err))
 		}
@@ -284,7 +284,7 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 	if EndpointState(d.EndpointState) != EndpointEnabled && !d.Test {
 		next, err := c.record(ctx, run, d.Attempts, func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, state EndpointState) (Next, error) {
 			if state == EndpointEnabled {
-				return Next{Kind: Wait}, nil // enabled again since it was read: look again
+				return Next{Kind: NextWait}, nil // enabled again since it was read: look again
 			}
 			return c.failDelivery(ctx, tx, l.ID, d.Attempts, dbsqlc.DeliveryFailureEndpointDisabled, l.Now, errEndpointDisabled)
 		})
@@ -322,14 +322,14 @@ func (c *Client) Prepare(ctx context.Context, run RunID) (Prepared, error) {
 		return fault(err) // nothing is sent that can't be known to have been
 	}
 	if marked == 0 {
-		return settled(Next{Kind: Wait}) // settled or sent again since it was read: look again
+		return settled(Next{Kind: NextWait}) // settled or sent again since it was read: look again
 	}
-	return Prepared{Kind: Post, Request: Request{
+	return Prepared{Kind: PreparedPost, Request: Request{
 		URL: d.Url, Header: h, Body: d.Body, Ticket: t, expires: time.Now().Add(RequestLifetime), // this host's clock, as Post reads
 	}}, nil
 }
 
-func settled(next Next) (Prepared, error) { return Prepared{Kind: Settled, Next: next}, nil }
+func settled(next Next) (Prepared, error) { return Prepared{Kind: PreparedSettled, Next: next}, nil }
 
 var (
 	errQueueGaveUp      = errors.New("herald: the queue gave up on the delivery's run")
@@ -421,7 +421,7 @@ var errNotMade = errors.New("herald: cancelled")
 // and this one runs again to see what that left: ending it here could strand a delivery
 // the other run left queued.
 func (c *Client) record(ctx context.Context, run RunID, seen int32, fn func(tx pgx.Tx, l dbsqlc.LockQueuedDeliveryRow, state EndpointState) (Next, error)) (Next, error) {
-	v := Next{Kind: Wait}
+	v := Next{Kind: NextWait}
 	err := c.inTx(ctx, func(tx pgx.Tx) error {
 		locked, err := c.queries.LockQueuedDelivery(ctx, c.on(tx), dbsqlc.LockQueuedDeliveryParams{RunID: uuid.UUID(run), Attempts: seen, Now: c.clock()})
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -491,12 +491,12 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 		if err != nil {
 			return Next{}, err
 		}
-		if len(recovered) == 1 && c.hooks.OnRecovered != nil {
-			if err := c.hooks.OnRecovered(ctx, tx, endpointFrom(recovered[0])); err != nil {
+		if len(recovered) == 1 && c.hooks.OnEndpointRecovered != nil {
+			if err := c.hooks.OnEndpointRecovered(ctx, tx, endpointFrom(recovered[0])); err != nil {
 				return Next{}, err
 			}
 		}
-		return Next{Kind: Done}, nil
+		return Next{Kind: NextDone}, nil
 	case webhooks.Refused:
 		return c.failDelivery(ctx, tx, a.delivery, a.n(), dbsqlc.DeliveryFailureRefused, now, a.res.Err)
 	}
@@ -534,12 +534,12 @@ func (c *Client) settle(ctx context.Context, tx pgx.Tx, a attempt, state Endpoin
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Next{}, err
 	}
-	if failing.Started && c.hooks.OnFailing != nil {
+	if failing.Started && c.hooks.OnEndpointFailing != nil {
 		e, err := c.queries.EndpointByID(ctx, q, a.endpoint)
 		if err != nil {
 			return Next{}, err
 		}
-		if err := c.hooks.OnFailing(ctx, tx, endpointFrom(e)); err != nil {
+		if err := c.hooks.OnEndpointFailing(ctx, tx, endpointFrom(e)); err != nil {
 			return Next{}, err
 		}
 	}
@@ -588,7 +588,7 @@ func (c *Client) retryLater(ctx context.Context, tx pgx.Tx, a attempt, now time.
 	}); err != nil {
 		return Next{}, err
 	}
-	return Next{Kind: Retry, After: wait, Err: a.res.Err}, nil
+	return Next{Kind: NextRetry, After: wait, Err: a.res.Err}, nil
 }
 
 // settleTest ends a test message's delivery on its only attempt, leaving the endpoint as
@@ -597,7 +597,7 @@ func (c *Client) settleTest(ctx context.Context, tx pgx.Tx, a attempt, now time.
 	failure := dbsqlc.DeliveryFailureExhausted
 	switch a.res.Outcome {
 	case webhooks.Delivered:
-		return Next{Kind: Done}, c.queries.DeliveryDelivered(ctx, c.on(tx), dbsqlc.DeliveryDeliveredParams{ID: a.delivery, Attempts: a.n(), Now: &now})
+		return Next{Kind: NextDone}, c.queries.DeliveryDelivered(ctx, c.on(tx), dbsqlc.DeliveryDeliveredParams{ID: a.delivery, Attempts: a.n(), Now: &now})
 	case webhooks.Refused:
 		failure = dbsqlc.DeliveryFailureRefused
 	case webhooks.Gone:
@@ -611,19 +611,19 @@ func (c *Client) failDelivery(ctx context.Context, tx pgx.Tx, id uuid.UUID, atte
 	if err != nil {
 		return Next{}, err
 	}
-	if c.hooks.OnFailed != nil {
-		if err := c.hooks.OnFailed(ctx, tx, Failed{
+	if c.hooks.OnDeliveryFailed != nil {
+		if err := c.hooks.OnDeliveryFailed(ctx, tx, FailedDelivery{
 			Tenant: Tenant(d.Tenant), Endpoint: EndpointID(d.EndpointID), Message: MessageID(d.MessageID), EventType: EventType(d.EventType), Test: d.Test,
 			Failure: DeliveryFailure(f), Err: cause,
 		}); err != nil {
 			return Next{}, err
 		}
 	}
-	return Next{Kind: Done, Err: fmt.Errorf("herald: delivery failed (%s): %w", f, cause)}, nil
+	return Next{Kind: NextDone, Err: fmt.Errorf("herald: delivery failed (%s): %w", f, cause)}, nil
 }
 
-// disable disables the attempt's endpoint for state, and tells OnDisabled, if the endpoint
-// is still enabled and unchanged since the attempt read it.
+// disable disables the attempt's endpoint for state, and tells OnEndpointDisabled, if the
+// endpoint is still enabled and unchanged since the attempt read it.
 func (c *Client) disable(ctx context.Context, tx pgx.Tx, a attempt, state EndpointState, now time.Time) (bool, error) {
 	row, err := c.queries.DisableEndpointFor(ctx, c.on(tx), dbsqlc.DisableEndpointForParams{
 		ID: a.endpoint, Seen: a.endpointSeen, State: dbsqlc.EndpointState(state), Now: now,
@@ -634,8 +634,8 @@ func (c *Client) disable(ctx context.Context, tx pgx.Tx, a attempt, state Endpoi
 	if err != nil {
 		return false, err
 	}
-	if c.hooks.OnDisabled != nil {
-		if err := c.hooks.OnDisabled(ctx, tx, endpointFrom(row)); err != nil {
+	if c.hooks.OnEndpointDisabled != nil {
+		if err := c.hooks.OnEndpointDisabled(ctx, tx, endpointFrom(row)); err != nil {
 			return false, err
 		}
 	}
