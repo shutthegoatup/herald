@@ -139,3 +139,21 @@ func TestARelayWithAnUntrustedCertificateIsSentNothing(t *testing.T) {
 		}
 	}
 }
+
+// A TLSConfig that names no server, as one made only to trust a private CA, verifies the
+// relay's certificate against Host.
+func TestATLSConfigWithoutAServerNameVerifiesTheHost(t *testing.T) {
+	t.Parallel()
+	for security, mode := range map[Security]relayTLS{StartTLS: offersStartTLS, ImplicitTLS: implicitTLS} {
+		r, pool := tlsRelay(t, mode)
+		host, port, _ := net.SplitHostPort(r.addr)
+		p, _ := strconv.Atoi(port)
+		s, err := NewSender(Options{Host: host, Port: p, Security: security, TLSConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := s.Send(t.Context(), message()); res.Outcome != Accepted {
+			t.Errorf("security %d: %+v; want accepted", security, res)
+		}
+	}
+}

@@ -79,7 +79,10 @@ type Result struct {
 	// Step is where a send that wasn't accepted stopped, and says whose the fault is: a
 	// failure to connect, secure the connection or log in is the relay's or the sender's
 	// configuration, the same for every message, while one at the envelope or the message
-	// is this message's. StepNone for an accepted or invalid message.
+	// is this message's. StepNone for an accepted, cancelled or invalid message. A 421 is
+	// the relay's at any step, and a 530 to MAIL FROM, asking for a login, is StepLogin.
+	// Other refusals of the envelope may still be the relay's configuration, such as
+	// relaying denied: Status.Cause says.
 	Step Step
 	// Duration is how long the send took.
 	Duration time.Duration
@@ -126,6 +129,9 @@ func (s Step) String() string {
 // Relay says the step is before any message is named: a failure there is the same for
 // every message until the relay or the sender's configuration changes.
 func (s Step) Relay() bool { return s == StepConnect || s == StepTLS || s == StepLogin }
+
+// quitWait bounds saying goodbye to a relay that has accepted the message.
+const quitWait = 5 * time.Second
 
 // ErrNoStartTLS is a relay that doesn't offer STARTTLS to a Sender that requires it.
 var ErrNoStartTLS = errors.New("email: the relay doesn't offer STARTTLS")
@@ -215,12 +221,15 @@ func (s *Sender) send(ctx context.Context, m Message) Result {
 	conn, step, err := s.connect(ctx)
 	if err != nil {
 		r := notSent(ctx, err)
-		r.Step = step
+		if r.Outcome != Cancelled {
+			r.Step = step
+		}
 		return r
 	}
 	defer func() { _ = conn.Quit() }() // after a 250, a failed QUIT changes nothing
 	err = s.mail.SendWithSMTPClient(conn, msg)
 	if msg.IsDelivered() {
+		_ = conn.UpdateDeadline(quitWait) // a relay slow to say goodbye doesn't hold the send
 		return Result{Outcome: Accepted, Code: 250, Response: msg.ServerResponse()}
 	}
 	var se *gomail.SendError
@@ -277,10 +286,14 @@ func (s *Sender) connect(ctx context.Context) (*smtp.Client, Step, error) {
 // answered reads a send that failed after the connection was made.
 func answered(ctx context.Context, se *gomail.SendError) Result {
 	r := Result{Code: se.ErrorCode(), Err: se, Status: replyStatus(se), Step: StepMessage}
-	switch se.Reason {
-	case gomail.ErrSMTPMailFrom, gomail.ErrSMTPRcptTo:
+	switch {
+	case r.Code == 421: // the relay is closing the session (RFC 5321 §3.8), whatever the step
+		r.Step = StepConnect
+	case se.Reason == gomail.ErrSMTPMailFrom && r.Code == 530: // login required (RFC 4954 §6)
+		r.Step = StepLogin
+	case se.Reason == gomail.ErrSMTPMailFrom, se.Reason == gomail.ErrSMTPRcptTo:
 		r.Step = StepEnvelope
-	case gomail.ErrConnCheck:
+	case se.Reason == gomail.ErrConnCheck:
 		r.Step = StepConnect
 	}
 	switch {
@@ -300,13 +313,16 @@ func answered(ctx context.Context, se *gomail.SendError) Result {
 		// Lost before the end of the message: a relay discards what it didn't receive whole.
 		r.Outcome = Deferred
 	}
+	if r.Outcome == Cancelled {
+		r.Step = StepNone
+	}
 	return r
 }
 
 // notSent reads a failure before the message was sent, as in connecting, TLS or logging in.
 func notSent(ctx context.Context, err error) Result {
 	r := Result{Outcome: Deferred, Err: err}
-	if errors.Is(err, ErrNoStartTLS) {
+	if errors.Is(err, ErrNoStartTLS) || errors.Is(err, smtp.ErrUnencrypted) {
 		r.Outcome = Refused
 	}
 	var reply *textproto.Error
@@ -341,8 +357,13 @@ func replyStatus(se *gomail.SendError) Status {
 }
 
 func (s *Sender) tlsConfig() *tls.Config {
-	if s.opts.TLSConfig != nil {
+	if s.opts.TLSConfig == nil {
+		return &tls.Config{ServerName: s.opts.Host, MinVersion: tls.VersionTLS12}
+	}
+	if s.opts.TLSConfig.ServerName != "" {
 		return s.opts.TLSConfig
 	}
-	return &tls.Config{ServerName: s.opts.Host, MinVersion: tls.VersionTLS12}
+	c := s.opts.TLSConfig.Clone()
+	c.ServerName = s.opts.Host
+	return c
 }

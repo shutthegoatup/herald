@@ -491,10 +491,99 @@ func TestAPasswordIsNeverSentInTheClearToAnotherHost(t *testing.T) {
 		_ = s.Close()
 	})
 	res := r.sender(t, Options{Username: "herald", Password: "secret"}).Send(t.Context(), message())
-	if res.Outcome == Accepted || res.Step != StepLogin {
-		t.Errorf("%+v; want a failure at login", res)
+	if res.Outcome != Refused || res.Step != StepLogin {
+		t.Errorf("%+v; want refused at login", res)
 	}
 	if len(r.logins()) != 0 {
 		t.Errorf("the relay was sent %d logins in the clear, want none", len(r.logins()))
+	}
+}
+
+func TestACancelBeforeTheEnvelopeBlamesNoRelay(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c) // never greets
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	time.AfterFunc(100*time.Millisecond, cancel)
+	r := &relay{addr: l.Addr().String()}
+	res := r.sender(t, Options{}).Send(ctx, message())
+	if res.Outcome != Cancelled || res.Step != StepNone {
+		t.Errorf("%+v; want cancelled, at no step", res)
+	}
+}
+
+func TestRefusalsOfTheSessionAtTheEnvelopeAreTheRelays(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name  string
+		reply error
+		want  Outcome
+		step  Step
+	}{
+		{"a 421 closing the session", reply(421, [3]int{4, 3, 2}, "closing"), Deferred, StepConnect},
+		{"a 530 asking for a login", reply(530, [3]int{5, 7, 0}, "authentication required"), Refused, StepLogin},
+	} {
+		r := newRelay(t, func(r *relay) { r.mail = func() error { return tt.reply } })
+		res := r.sender(t, Options{}).Send(t.Context(), message())
+		if res.Outcome != tt.want || res.Step != tt.step || !res.Step.Relay() {
+			t.Errorf("%s: %+v; want %v at %v", tt.name, res, tt.want, tt.step)
+		}
+	}
+}
+
+// go-mail checks the connection and resets it after the 250, before Send returns; only the
+// goodbye is Sender's to bound.
+func TestARelaySlowToSayGoodbyeDoesntHoldTheSend(t *testing.T) {
+	t.Parallel()
+	r := rawRelay(t, func(c net.Conn, r *bufio.Reader) {
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			switch {
+			case line == ".\r\n":
+				_, _ = io.WriteString(c, "250 2.0.0 OK id=1\r\n")
+			case strings.HasPrefix(line, "QUIT"):
+				_, _ = io.Copy(io.Discard, r)
+				return
+			case strings.HasPrefix(line, "NOOP"), strings.HasPrefix(line, "RSET"):
+				_, _ = io.WriteString(c, "250 OK\r\n")
+			}
+		}
+	})
+	res := r.sender(t, Options{Timeout: 30 * time.Second}).Send(t.Context(), message())
+	if res.Outcome != Accepted || res.Duration > 15*time.Second {
+		t.Errorf("%+v; want accepted within the goodbye's bound", res)
+	}
+}
+
+func TestASenderSendsConcurrently(t *testing.T) {
+	t.Parallel()
+	r := newRelay(t, func(*relay) {})
+	s := r.sender(t, Options{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if res := s.Send(t.Context(), message()); res.Outcome != Accepted {
+				t.Errorf("%+v; want accepted", res)
+			}
+		})
+	}
+	wg.Wait()
+	if len(r.received()) != 8 {
+		t.Errorf("the relay received %d messages, want 8", len(r.received()))
 	}
 }
