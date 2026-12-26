@@ -545,19 +545,20 @@ func (q *Queries) LockEmailEvent(ctx context.Context, db DBTX, arg LockEmailEven
 }
 
 const lockEmailForEvent = `-- name: LockEmailForEvent :one
-SELECT id, tenant, recipient, state, bounce, sending_at
+SELECT id, tenant, recipient, state, bounce, sending_at, accepted_at
 FROM /* TEMPLATE: schema */email
 WHERE id = $1
 FOR UPDATE
 `
 
 type LockEmailForEventRow struct {
-	ID        uuid.UUID
-	Tenant    string
-	Recipient string
-	State     EmailState
-	Bounce    *EmailBounce
-	SendingAt *time.Time
+	ID         uuid.UUID
+	Tenant     string
+	Recipient  string
+	State      EmailState
+	Bounce     *EmailBounce
+	SendingAt  *time.Time
+	AcceptedAt *time.Time
 }
 
 func (q *Queries) LockEmailForEvent(ctx context.Context, db DBTX, id uuid.UUID) (LockEmailForEventRow, error) {
@@ -570,6 +571,7 @@ func (q *Queries) LockEmailForEvent(ctx context.Context, db DBTX, id uuid.UUID) 
 		&i.State,
 		&i.Bounce,
 		&i.SendingAt,
+		&i.AcceptedAt,
 	)
 	return i, err
 }

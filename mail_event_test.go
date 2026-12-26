@@ -532,40 +532,28 @@ func TestSoftBouncesAppliedTogetherCountEachOther(t *testing.T) {
 	}
 }
 
-// A complaint is the person's word: it applies to an email that failed, as one the
-// provider rejected after accepting it, and the application is told.
-func TestAComplaintAppliesAfterAFailure(t *testing.T) {
+// A complaint is the person's word: it applies to an email the provider rejected after
+// accepting it, and the application is told.
+func TestAComplaintAppliesAfterTheProvidersRejection(t *testing.T) {
 	t.Parallel()
-	for name, fail := range map[string]func(mt mailerTest, to string) EmailID{
-		"rejected by the provider": func(mt mailerTest, to string) EmailID {
-			id := mt.accepted(t, to)
-			mt.apply(t, event(id, to, EventRejected, ""))
-			return id
-		},
-		"refused by the relay": func(mt mailerTest, to string) EmailID {
-			mt.sender.then(email.Result{Outcome: email.Refused, Code: 554, Err: errors.New("no")})
-			id, run := mt.send(t, to, SendOptions{})
-			mt.attempt(t, t.Context(), run)
-			return id
-		},
-	} {
-		mt := newMailer(t, MailerConfig{})
-		const to = "ada@example.org"
-		id := fail(mt, to)
-		if e := mt.get(t, id); e.State != EmailFailed {
-			t.Fatalf("%s: email %+v, want failed", name, e)
-		}
-		told := len(mt.log.events)
-		mt.apply(t, event(id, to, EventComplaint, ""))
-		if e := mt.get(t, id); e.State != EmailComplained {
-			t.Errorf("%s: email %s, want complained", name, e.State)
-		}
-		if got := mt.suppressed(t, to); got != SuppressedComplaint {
-			t.Errorf("%s: suppressed %q, want a complaint", name, got)
-		}
-		if len(mt.log.events) != told+1 || mt.log.events[told].Kind != EventComplaint || mt.log.events[told].Suppressed != SuppressedComplaint {
-			t.Errorf("%s: OnEvent told %+v, want the complaint", name, mt.log.events[told:])
-		}
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	id := mt.accepted(t, to)
+	accepted := mt.get(t, id).AcceptedAt
+	mt.apply(t, event(id, to, EventRejected, ""))
+	if e := mt.get(t, id); e.State != EmailFailed {
+		t.Fatalf("email %+v, want failed", e)
+	}
+	told := len(mt.log.events)
+	mt.apply(t, event(id, to, EventComplaint, ""))
+	if e := mt.get(t, id); e.State != EmailComplained || !e.AcceptedAt.Equal(accepted) {
+		t.Errorf("email %+v, want complained, accepted when it was", e)
+	}
+	if got := mt.suppressed(t, to); got != SuppressedComplaint {
+		t.Errorf("suppressed %q, want a complaint", got)
+	}
+	if len(mt.log.events) != told+1 || mt.log.events[told].Kind != EventComplaint || mt.log.events[told].Suppressed != SuppressedComplaint {
+		t.Errorf("OnEvent told %+v, want the complaint", mt.log.events[told:])
 	}
 }
 
@@ -593,11 +581,11 @@ func TestAnEmailsEventsAreListedInOrder(t *testing.T) {
 		kind   EmailEventKind
 		result EmailEventResult
 	}{
-		{EventRejected, EventApplied},
-		{EventHardBounce, EventUnsent},
-		{EventComplaint, EventApplied},
-		{EventDelivered, EventMismatched},
-		{EventUnsubscribed, EventPending},
+		{EventRejected, ResultApplied},
+		{EventHardBounce, ResultUnsent},
+		{EventComplaint, ResultApplied},
+		{EventDelivered, ResultMismatched},
+		{EventUnsubscribed, ResultPending},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("%d events, want %d: %+v", len(got), len(want), got)
@@ -618,5 +606,26 @@ func TestAnEmailsEventsAreListedInOrder(t *testing.T) {
 	}
 	if evs, err := mt.EmailEvents(t.Context(), "acme", mt.accepted(t, "linus@example.org")); err != nil || len(evs) != 0 {
 		t.Errorf("an email with no events: %+v, %v", evs, err)
+	}
+}
+
+// A complaint of an email the relay never accepted, so the person never had, is
+// misattributed: it suppresses nothing and leaves the email as it failed.
+func TestAComplaintOfAnEmailNeverAcceptedDoesNothing(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	mt.sender.then(email.Result{Outcome: email.Refused, Code: 554, Err: errors.New("no")})
+	id, run := mt.send(t, to, SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	mt.apply(t, event(id, to, EventComplaint, ""))
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailRefused || !e.AcceptedAt.IsZero() {
+		t.Errorf("email %+v, want failed as refused, never accepted", e)
+	}
+	if got := mt.suppressed(t, to); got != "" {
+		t.Errorf("suppressed %q", got)
+	}
+	if got := mt.eventResult(t); got != string(ResultUnsent) || len(mt.log.events) != 0 {
+		t.Errorf("result %q, told %d; want unsent, untold", got, len(mt.log.events))
 	}
 }

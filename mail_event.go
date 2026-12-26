@@ -53,8 +53,8 @@ const (
 	// EventSoftBounce is a bounce the provider took to be temporary. Soft bounces of three
 	// emails to an address within a week, with none delivered since, suppress it.
 	EventSoftBounce EmailEventKind = "soft_bounce"
-	// EventComplaint is the recipient marking the email as spam. It applies whatever came
-	// of the email before, a failure included.
+	// EventComplaint is the recipient marking the email as spam. It applies to an email
+	// the provider accepted whatever came of it after, the provider's rejection included.
 	EventComplaint EmailEventKind = "complaint"
 	// EventRejected is the provider refusing to deliver an email it accepted, as to an
 	// address it suppresses itself: herald suppresses it too.
@@ -295,9 +295,9 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 		}
 		return left(dbsqlc.EmailEventResultUnsent)
 	case dbsqlc.EmailStateFailed:
-		// Never accepted, or rejected by the provider since: only a complaint can still
-		// come of it, and a complaint is the person's word, whatever herald made of the email.
-		if ev.Kind != dbsqlc.EmailEventKindComplaint {
+		// Never accepted, so the person never had it, or rejected by the provider since:
+		// then only a complaint can still come of it, and it is the person's word.
+		if ev.Kind != dbsqlc.EmailEventKindComplaint || row.AcceptedAt == nil {
 			return left(dbsqlc.EmailEventResultUnsent)
 		}
 	}
@@ -394,22 +394,23 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 	return applying{result: dbsqlc.EmailEventResultApplied, kind: kind, counts: counts}, nil
 }
 
-// EmailEventResult says what applying a stored event did.
+// EmailEventResult says what applying a stored event did. A stored event of no email
+// herald has, unmatched, is never listed, so has no constant.
 type EmailEventResult string
 
 const (
-	// EventPending is an event not yet applied.
-	EventPending EmailEventResult = ""
-	// EventApplied changed or confirmed its email, and OnEvent was told.
-	EventApplied EmailEventResult = "applied"
-	// EventMismatched named another address than its email's, and did nothing.
-	EventMismatched EmailEventResult = "mismatched"
-	// EventUnsent was of an email not sent, or failed, and did nothing.
-	EventUnsent EmailEventResult = "unsent"
-	// EventIgnored was of a kind herald doesn't act on.
-	EventIgnored EmailEventResult = "ignored"
-	// EventAbandoned is an event its queue gave up on applying.
-	EventAbandoned EmailEventResult = "abandoned"
+	// ResultPending is an event not yet applied.
+	ResultPending EmailEventResult = ""
+	// ResultApplied changed or confirmed its email, and OnEvent was told.
+	ResultApplied EmailEventResult = "applied"
+	// ResultMismatched named another address than its email's, and did nothing.
+	ResultMismatched EmailEventResult = "mismatched"
+	// ResultUnsent was of an email not sent, or failed, and did nothing.
+	ResultUnsent EmailEventResult = "unsent"
+	// ResultIgnored was of a kind herald doesn't act on.
+	ResultIgnored EmailEventResult = "ignored"
+	// ResultAbandoned is an event its queue gave up on applying.
+	ResultAbandoned EmailEventResult = "abandoned"
 )
 
 // StoredEmailEvent is an event as herald stored it, and what applying it did.

@@ -192,7 +192,7 @@ WHERE run_id = @run_id AND applied_at IS NULL
 FOR UPDATE;
 
 -- name: LockEmailForEvent :one
-SELECT id, tenant, recipient, state, bounce, sending_at
+SELECT id, tenant, recipient, state, bounce, sending_at, accepted_at
 FROM /* TEMPLATE: schema */email
 WHERE id = @id
 FOR UPDATE;
