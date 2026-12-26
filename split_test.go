@@ -68,7 +68,7 @@ func TestPrepareRefusesWhatTheClientsSenderWould(t *testing.T) {
 	createAt(t, loose, "t", r.URL, AllEvents)
 	id := publish(t, strict, "t", "a", nil)
 	next, err := Via(strict, localSender).Attempt(t.Context(), RunID(deliveryOf(t, strict, id).RunID))
-	if err != nil || next.Kind != Done || next.Err == nil {
+	if err != nil || next.Kind != NextDone || next.Err == nil {
 		t.Fatalf("Attempt = %+v, %v; want failed for good", next, err)
 	}
 	if d := deliveryOf(t, strict, id); *d.Failure != "refused" || r.count() != 0 {
@@ -146,7 +146,7 @@ func TestViaRecordOutlivesTheHandler(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	remote := cancelling{Client: c, cancel: cancel}
-	if next, err := Via(remote, localSender).Attempt(ctx, RunID(deliveryOf(t, c, id).RunID)); err != nil || next.Kind != Done {
+	if next, err := Via(remote, localSender).Attempt(ctx, RunID(deliveryOf(t, c, id).RunID)); err != nil || next.Kind != NextDone {
 		t.Fatalf("Attempt = %+v, %v; want the answer recorded", next, err)
 	}
 	if d := deliveryOf(t, c, id); d.Status != "delivered" {
@@ -177,9 +177,9 @@ func TestRequestCarriesTheTimeItHasLeft(t *testing.T) {
 	// The worker's clock is an hour fast; the request still has its minute there.
 	req.expires = time.Now().Add(30 * time.Second)
 	var back Prepared
-	roundTrip(t, Prepared{Kind: Post, Request: req}, &back)
+	roundTrip(t, Prepared{Kind: PreparedPost, Request: req}, &back)
 	left := time.Until(back.Request.Expires())
-	if back.Kind != Post || left <= 25*time.Second || left > 30*time.Second {
+	if back.Kind != PreparedPost || left <= 25*time.Second || left > 30*time.Second {
 		t.Errorf("came back with %v left: %+v", left, back)
 	}
 	if back.Request.URL != req.URL || !bytes.Equal(back.Request.Body, req.Body) ||
@@ -198,7 +198,7 @@ func TestStillWanted(t *testing.T) {
 	ctx := t.Context()
 	var answer atomic.Value
 	var asked atomic.Int32
-	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(_ context.Context, m Wanted) (bool, error) {
+	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(_ context.Context, m WantedMessage) (bool, error) {
 		asked.Add(1)
 		if m.Tenant != "t" || m.EventType != "a" || len(m.Body) == 0 {
 			t.Errorf("asked about %+v", m)
@@ -212,7 +212,7 @@ func TestStillWanted(t *testing.T) {
 
 	answer.Store([2]any{false, error(nil)})
 	id := publish(t, c, "t", "a", nil)
-	if next := attemptRun(t, c, deliveryOf(t, c, id).RunID); next.Kind != Done || next.Err == nil {
+	if next := attemptRun(t, c, deliveryOf(t, c, id).RunID); next.Kind != NextDone || next.Err == nil {
 		t.Errorf("unwanted: %+v", next)
 	}
 	if d := deliveryOf(t, c, id); *d.Failure != "unwanted" || r.count() != 0 {
@@ -250,10 +250,10 @@ func TestJSONForms(t *testing.T) {
 	if gotRes.Outcome != res.Outcome || gotRes.Status != 429 || gotRes.RetryAfter != res.RetryAfter || gotRes.Duration != res.Duration || gotRes.Err.Error() != res.Err.Error() {
 		t.Errorf("result came back as %+v", gotRes)
 	}
-	next := Next{Kind: Retry, After: 5 * time.Second, Err: errors.New("answered 503")}
+	next := Next{Kind: NextRetry, After: 5 * time.Second, Err: errors.New("answered 503")}
 	var gotNext Next
 	roundTrip(t, next, &gotNext)
-	if gotNext.Kind != Retry || gotNext.After != next.After || gotNext.Err.Error() != "answered 503" {
+	if gotNext.Kind != NextRetry || gotNext.After != next.After || gotNext.Err.Error() != "answered 503" {
 		t.Errorf("next came back as %+v", gotNext)
 	}
 	for _, bad := range []string{`{"kind":"later"}`, `{"kind":0}`, `{}`} {
@@ -330,7 +330,7 @@ func TestPrepareSignsAtTheDatabasesTime(t *testing.T) {
 // Time spent preparing, as in a slow StillWanted, moves the signature on with it.
 func TestPrepareSignsAfterStillWanted(t *testing.T) {
 	t.Parallel()
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, WantedMessage) (bool, error) {
 		time.Sleep(1100 * time.Millisecond)
 		return true, nil
 	}}})

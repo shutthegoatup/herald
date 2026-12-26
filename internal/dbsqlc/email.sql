@@ -137,12 +137,19 @@ FROM old
 WHERE r.id
 RETURNING r.held_until::timestamptz AS held_until, (old.held_since IS NULL)::boolean AS began;
 
--- name: RelayAccepted :execrows
+-- name: RelayAccepted :many
 -- The relay accepted an email: a spell, if there was one, ends, and its holds start again
--- from the shortest. A relay that isn't held isn't written, so accepted emails don't queue
--- on its row.
-UPDATE /* TEMPLATE: schema */email_relay SET holds = 0, held_until = NULL, held_since = NULL, last_error = ''
-WHERE id AND held_since IS NOT NULL;
+-- from the shortest. It returns the spell as it was. A relay that isn't held isn't written,
+-- so accepted emails don't queue on its row.
+WITH old AS (
+    SELECT held_until, held_since, holds, last_error FROM /* TEMPLATE: schema */email_relay
+    WHERE id AND held_since IS NOT NULL
+    FOR UPDATE
+)
+UPDATE /* TEMPLATE: schema */email_relay AS r SET holds = 0, held_until = NULL, held_since = NULL, last_error = ''
+FROM old
+WHERE r.id
+RETURNING old.held_until, old.held_since, old.holds, old.last_error;
 
 -- name: EmailRelay :one
 SELECT held_until, holds, held_since, last_error FROM /* TEMPLATE: schema */email_relay WHERE id;

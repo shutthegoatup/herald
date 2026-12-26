@@ -30,24 +30,24 @@ const RequestLifetime = time.Minute
 type PreparedKind int
 
 const (
-	// Post is an attempt to make: post Prepared.Request, then Record its result.
-	Post PreparedKind = iota + 1
-	// Settled is a run with nothing to post. Prepared.Next says what it does next.
-	Settled
+	// PreparedPost is an attempt to make: post Prepared.Request, then Record its result.
+	PreparedPost PreparedKind = iota + 1
+	// PreparedSettled is a run with nothing to post. Prepared.Next says what it does next.
+	PreparedSettled
 )
 
 func (k PreparedKind) String() string {
 	switch k {
-	case Post:
+	case PreparedPost:
 		return "post"
-	case Settled:
+	case PreparedSettled:
 		return "settled"
 	}
 	return fmt.Sprintf("PreparedKind(%d)", int(k))
 }
 
 func (k PreparedKind) MarshalText() ([]byte, error) {
-	if k != Post && k != Settled {
+	if k != PreparedPost && k != PreparedSettled {
 		return nil, fmt.Errorf("herald: no text for %v", k)
 	}
 	return []byte(k.String()), nil
@@ -56,9 +56,9 @@ func (k PreparedKind) MarshalText() ([]byte, error) {
 func (k *PreparedKind) UnmarshalText(text []byte) error {
 	switch string(text) {
 	case "post":
-		*k = Post
+		*k = PreparedPost
 	case "settled":
-		*k = Settled
+		*k = PreparedSettled
 	default:
 		return fmt.Errorf("herald: unknown prepared kind %q", text)
 	}
@@ -82,9 +82,9 @@ func (p *Prepared) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	switch {
-	case w.Kind == Post && w.Request.Ticket.run == (RunID{}):
+	case w.Kind == PreparedPost && w.Request.Ticket.run == (RunID{}):
 		return errors.New("herald: a prepared post with no request")
-	case w.Kind == Settled && w.Next.Kind == 0:
+	case w.Kind == PreparedSettled && w.Next.Kind == 0:
 		return errors.New("herald: a settled run with no next")
 	case w.Kind == 0:
 		return errors.New("herald: a prepared run of no kind")
@@ -209,7 +209,7 @@ type Remote interface {
 }
 
 // Deliverer makes and abandons runs' attempts, for a queue's workers: a *Client, what Via
-// returns, a *Mailer, or its *MailEvents.
+// returns, a *Mailer, or its *EventApplier.
 type Deliverer interface {
 	Attempt(ctx context.Context, run RunID) (Next, error)
 	Abandon(ctx context.Context, runs ...RunID) error
@@ -232,9 +232,9 @@ func (v via) Attempt(ctx context.Context, run RunID) (Next, error) {
 		return Next{}, err
 	}
 	switch p.Kind {
-	case Settled:
+	case PreparedSettled:
 		return p.Next, nil
-	case Post:
+	case PreparedPost:
 	default:
 		return Next{}, fmt.Errorf("herald: Prepare returned %v", p.Kind)
 	}
@@ -267,7 +267,7 @@ func recordRetrying(ctx context.Context, record func(context.Context) (Next, err
 }
 
 func (k NextKind) MarshalText() ([]byte, error) {
-	if k != Done && k != Retry && k != Wait {
+	if k != NextDone && k != NextRetry && k != NextWait {
 		return nil, fmt.Errorf("herald: no text for %v", k)
 	}
 	return []byte(k.String()), nil
@@ -276,11 +276,11 @@ func (k NextKind) MarshalText() ([]byte, error) {
 func (k *NextKind) UnmarshalText(text []byte) error {
 	switch string(text) {
 	case "done":
-		*k = Done
+		*k = NextDone
 	case "retry":
-		*k = Retry
+		*k = NextRetry
 	case "wait":
-		*k = Wait
+		*k = NextWait
 	default:
 		return fmt.Errorf("herald: unknown next kind %q", text)
 	}

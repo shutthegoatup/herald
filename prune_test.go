@@ -46,7 +46,7 @@ func TestPrune(t *testing.T) {
 	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".delivery SET status = 'queued', failure = NULL WHERE message_id = $1", string(stillQueued)); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []Pruned{{Messages: 2, More: true}, {Messages: 1}, {}} {
+	for _, want := range []PrunedMessages{{Messages: 2, More: true}, {Messages: 1}, {}} {
 		if got, err := c.Prune(ctx, 2); err != nil || got != want {
 			t.Fatalf("Prune = %+v, %v; want %+v", got, err, want)
 		}
@@ -68,7 +68,7 @@ func TestPrune(t *testing.T) {
 	createAt(t, never, "t", "https://example.com/a", AllEvents)
 	kept := publish(t, never, "t", "a", nil)
 	endAll(t, never)
-	if got, err := never.Prune(ctx, 0); err != nil || got != (Pruned{}) || !messageExists(t, never, kept) {
+	if got, err := never.Prune(ctx, 0); err != nil || got != (PrunedMessages{}) || !messageExists(t, never, kept) {
 		t.Errorf("a negative retention pruned: %+v, %v", got, err)
 	}
 }
@@ -211,10 +211,10 @@ func TestPruneBesideAnother(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if got, err := c.With(tx).Prune(ctx, 2); err != nil || got != (Pruned{Messages: 2, More: true}) {
+	if got, err := c.With(tx).Prune(ctx, 2); err != nil || got != (PrunedMessages{Messages: 2, More: true}) {
 		t.Fatalf("the first Prune = %+v, %v", got, err)
 	}
-	if got, err := c.Prune(ctx, 2); err != nil || got != (Pruned{}) {
+	if got, err := c.Prune(ctx, 2); err != nil || got != (PrunedMessages{}) {
 		t.Errorf("the second Prune = %+v, %v; want nothing, and no more", got, err)
 	}
 	if err := tx.Commit(ctx); err != nil {

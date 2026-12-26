@@ -15,8 +15,8 @@
 // again on the schedule of Config.Retry. An endpoint that throttles, with 429, 502 or 504,
 // or answers with a Retry-After, is held: its other deliveries wait too, uncounted, as
 // Endpoint.HeldUntil says. One that answers 410 Gone, or fails every attempt for
-// Config.DisableAfter, is disabled, as Svix does, and the application hears
-// through Hooks.OnDisabled. Enabling it again sends nothing by itself: [Client.Resend],
+// Config.DisableAfter, is disabled, as Svix does, and the application hears through
+// Hooks.OnEndpointDisabled. Enabling it again sends nothing by itself: [Client.Resend],
 // [Client.RecoverFailed] and [Client.ReplayMissing] send what it should have had, and
 // [Client.SendTest] sends it a test message.
 //
@@ -37,10 +37,11 @@
 // What the relay says after accepting an email comes as an [EmailEvent], read from its
 // callback by a provider's package, [github.com/shutthegoatup/herald/smtp2go] or
 // [github.com/shutthegoatup/herald/postmark].
-// [Mailer.RecordEvent] stores each once, and the workers of MailerConfig.Events apply it,
-// through [Mailer.Events]: the email moves only towards its worst outcome, the address is
-// suppressed as the event says, and MailerHooks.OnEvent is told. An address is suppressed
-// once for each reason, and is sent to again only when each is cleared.
+// [Mailer.RecordEvent] stores each once, and the workers of MailerConfig.EventQueue apply
+// it, through [Mailer.EventApplier]: the email moves only towards its worst outcome, the
+// address is suppressed as the event says, and MailerHooks.OnEventApplied is told. An
+// address is suppressed once for each reason, and is sent to again only when each is
+// cleared.
 //
 // A callback can be lost. [Mailer.Sweep], called every few minutes, asks the provider
 // through MailerConfig.Lookup what came of each email accepted or unknown with no outcome,

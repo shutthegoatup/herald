@@ -261,12 +261,12 @@ func TestRerunAfterALostLease(t *testing.T) {
 	d := deliveryOf(t, c, id)
 
 	v, err := c.Attempt(ctx, RunID(d.RunID))
-	if err != nil || v.Kind != Retry || v.After != 5*time.Second {
+	if err != nil || v.Kind != NextRetry || v.After != 5*time.Second {
 		t.Fatalf("first run = %+v, %v; want a retry in 5s", v, err)
 	}
 	clock.Advance(time.Second)
 	v, err = c.Attempt(ctx, RunID(d.RunID))
-	if err != nil || v.Kind != Wait || v.After != 4*time.Second {
+	if err != nil || v.Kind != NextWait || v.After != 4*time.Second {
 		t.Errorf("an early re-run = %+v, %v; want a snooze until the retry is due", v, err)
 	}
 	if after := deliveryOf(t, c, id); after.Attempts != 1 || r.count() != 1 {
@@ -279,11 +279,11 @@ func TestRerunAfterALostLease(t *testing.T) {
 	ticket := prepared(t, c, d.RunID).Ticket
 	res := webhooks.Result{Outcome: webhooks.Failed, Status: 500, Err: &webhooks.StatusError{Status: 500}}
 	won, err := c.Record(ctx, ticket, res)
-	if err != nil || won.Kind != Retry {
+	if err != nil || won.Kind != NextRetry {
 		t.Fatalf("the first record = %+v, %v", won, err)
 	}
 	lost, err := c.Record(ctx, ticket, res)
-	if err != nil || lost.Kind != Wait || lost.After != 0 {
+	if err != nil || lost.Kind != NextWait || lost.After != 0 {
 		t.Errorf("the second record = %+v, %v; want a snooze to look again", lost, err)
 	}
 	var attempts int
@@ -325,7 +325,7 @@ func TestRecordOutlivesTheHandler(t *testing.T) {
 	ticket := prepared(t, c, d.RunID).Ticket
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // shutdown, just after the endpoint answered
-	if v, err := c.Record(ctx, ticket, webhooks.Result{Outcome: webhooks.Delivered, Status: 200}); err != nil || v.Kind != Done || v.Err != nil {
+	if v, err := c.Record(ctx, ticket, webhooks.Result{Outcome: webhooks.Delivered, Status: 200}); err != nil || v.Kind != NextDone || v.Err != nil {
 		t.Fatalf("Record = %+v, %v", v, err)
 	}
 	if got := deliveryOf(t, c, id); got.Status != "delivered" {
@@ -489,7 +489,7 @@ func prepared(t testing.TB, c *Client, run uuid.UUID) Request {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Kind != Post {
+	if p.Kind != PreparedPost {
 		t.Fatalf("Prepare = %+v, want an attempt to post", p)
 	}
 	return p.Request
@@ -514,16 +514,16 @@ func TestDetachKeepsTheDeadlineNotTheCancellation(t *testing.T) {
 	}
 }
 
-// An OnFailed that fails rolls the abandoning back, for the queue to try again.
+// An OnDeliveryFailed that fails rolls the abandoning back, for the queue to try again.
 func TestOnFailedFailureKeepsTheDeliveryQueued(t *testing.T) {
 	t.Parallel()
-	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnFailed: func(context.Context, pgx.Tx, Failed) error {
+	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnDeliveryFailed: func(context.Context, pgx.Tx, FailedDelivery) error {
 		return errors.New("notices unavailable")
 	}}})
 	createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
 	if err := c.Abandon(t.Context(), RunID(deliveryOf(t, c, id).RunID)); err == nil {
-		t.Error("Abandon with a failing OnFailed: no error")
+		t.Error("Abandon with a failing OnDeliveryFailed: no error")
 	}
 	if d := deliveryOf(t, c, id); d.Status != "queued" {
 		t.Errorf("delivery %+v, want still queued", d)
@@ -545,7 +545,7 @@ func runUntilSettled(t testing.TB, c *Client, clock *testClock, id MessageID) ti
 		switch {
 		case err != nil:
 			clock.Advance(FaultWait)
-		case v.Kind == Wait || v.Kind == Retry:
+		case v.Kind == NextWait || v.Kind == NextRetry:
 			clock.Advance(max(v.After, time.Second))
 		}
 	}
@@ -555,7 +555,7 @@ func runUntilSettled(t testing.TB, c *Client, clock *testClock, id MessageID) ti
 
 type failedLog struct {
 	mu    sync.Mutex
-	seen  []Failed
+	seen  []FailedDelivery
 	err   error
 	tried int
 }
@@ -566,7 +566,7 @@ func (l *failedLog) calls() int {
 	return l.tried
 }
 
-func (l *failedLog) hook(_ context.Context, _ pgx.Tx, a Failed) error {
+func (l *failedLog) hook(_ context.Context, _ pgx.Tx, a FailedDelivery) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.tried++
@@ -577,7 +577,7 @@ func (l *failedLog) hook(_ context.Context, _ pgx.Tx, a Failed) error {
 	return nil
 }
 
-func (l *failedLog) list() []Failed {
+func (l *failedLog) list() []FailedDelivery {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return slices.Clone(l.seen)
@@ -585,7 +585,7 @@ func (l *failedLog) list() []Failed {
 
 func attemptOnce(ctx context.Context, c *Client, run RunID) (Next, error) {
 	p, err := c.Prepare(ctx, run)
-	if err != nil || p.Kind != Post {
+	if err != nil || p.Kind != PreparedPost {
 		return p.Next, err
 	}
 	return c.Record(ctx, p.Request.Ticket, p.Request.Post(ctx, localSender))
@@ -597,8 +597,8 @@ func TestAnUnrecordedSendIsSentLessOftenThenAbandoned(t *testing.T) {
 	t.Parallel()
 	var told failedLog
 	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{
-		OnDisabled: func(context.Context, pgx.Tx, Endpoint) error { return errors.New("notices unavailable") },
-		OnFailed:   told.hook,
+		OnEndpointDisabled: func(context.Context, pgx.Tx, Endpoint) error { return errors.New("notices unavailable") },
+		OnDeliveryFailed:   told.hook,
 	}})
 	r := newReceiver(t, always(http.StatusGone))
 	createAt(t, c, "t", r.URL, AllEvents)
@@ -615,7 +615,7 @@ func TestAnUnrecordedSendIsSentLessOftenThenAbandoned(t *testing.T) {
 		t.Errorf("%d requests in %v, want them further apart the longer it went on", n, took)
 	}
 	if got := told.list(); len(got) != 1 || !errors.Is(got[0].Err, errUnrecorded) {
-		t.Errorf("OnFailed told %+v, want it once, as never recorded", got)
+		t.Errorf("OnDeliveryFailed told %+v, want it once, as never recorded", got)
 	}
 }
 
@@ -624,7 +624,7 @@ func TestAnUnrecordedSendIsSentLessOftenThenAbandoned(t *testing.T) {
 func TestOneFaultAfterABacklogAbandonsNothing(t *testing.T) {
 	t.Parallel()
 	var failing atomic.Bool
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, WantedMessage) (bool, error) {
 		if failing.Swap(false) {
 			return false, errors.New("store unavailable")
 		}
@@ -653,7 +653,7 @@ func TestAResendStartsTheFaultClockAfresh(t *testing.T) {
 	t.Parallel()
 	var failing atomic.Bool
 	failing.Store(true)
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, WantedMessage) (bool, error) {
 		if failing.Load() {
 			return false, errors.New("store unavailable")
 		}
@@ -683,14 +683,14 @@ func TestAResendStartsTheFaultClockAfresh(t *testing.T) {
 	}
 }
 
-// An OnFailed that fails on the way to abandoning a delivery for faults rolls it back,
-// for the queue to try again.
+// An OnDeliveryFailed that fails on the way to abandoning a delivery for faults rolls it
+// back, for the queue to try again.
 func TestOnFailedFailureOnAFaultKeepsTheDeliveryQueued(t *testing.T) {
 	t.Parallel()
 	told := failedLog{err: errors.New("notices unavailable")}
 	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{
-		StillWanted: func(context.Context, Wanted) (bool, error) { return false, errors.New("store unavailable") },
-		OnFailed:    told.hook,
+		StillWanted:      func(context.Context, WantedMessage) (bool, error) { return false, errors.New("store unavailable") },
+		OnDeliveryFailed: told.hook,
 	}})
 	createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
@@ -702,7 +702,7 @@ func TestOnFailedFailureOnAFaultKeepsTheDeliveryQueued(t *testing.T) {
 		clock.Advance(defaultFaultLimit + time.Minute)
 	}
 	if d := deliveryOf(t, c, id); d.Status != "queued" || len(told.list()) != 0 || told.calls() != 1 {
-		t.Errorf("delivery %+v, OnFailed called %d times; want still queued, the hook tried once", d, told.calls())
+		t.Errorf("delivery %+v, OnDeliveryFailed called %d times; want still queued, the hook tried once", d, told.calls())
 	}
 }
 
@@ -710,7 +710,7 @@ func TestOnFailedFailureOnAFaultKeepsTheDeliveryQueued(t *testing.T) {
 func TestFaultsThatKeepComingAreAbandoned(t *testing.T) {
 	t.Parallel()
 	c, clock := newDeliveryClient(t, Config{FaultLimit: time.Hour, Hooks: Hooks{
-		StillWanted: func(context.Context, Wanted) (bool, error) { return false, errors.New("store unavailable") },
+		StillWanted: func(context.Context, WantedMessage) (bool, error) { return false, errors.New("store unavailable") },
 	}})
 	createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id := publish(t, c, "t", "a", nil)
@@ -720,11 +720,11 @@ func TestFaultsThatKeepComingAreAbandoned(t *testing.T) {
 	}
 }
 
-// One run's OnFailed failing holds up none of the others Abandon is given.
+// One run's OnDeliveryFailed failing holds up none of the others Abandon is given.
 func TestAbandonAbandonsEachRunAlone(t *testing.T) {
 	t.Parallel()
 	var poisoned MessageID
-	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnFailed: func(_ context.Context, _ pgx.Tx, a Failed) error {
+	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{OnDeliveryFailed: func(_ context.Context, _ pgx.Tx, a FailedDelivery) error {
 		if a.Message == poisoned {
 			return errors.New("no such tenant")
 		}
@@ -745,7 +745,7 @@ func TestAbandonAbandonsEachRunAlone(t *testing.T) {
 // clock and still abandons: what it writes outlives the run.
 func TestAFaultAtTheDeadlineStillCounts(t *testing.T) {
 	t.Parallel()
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ WantedMessage) (bool, error) {
 		<-ctx.Done()
 		return false, ctx.Err()
 	}}})
@@ -776,7 +776,7 @@ func TestOneUnrecordedSendAfterAnOutageIsSentSoon(t *testing.T) {
 	t.Parallel()
 	var failing atomic.Bool
 	failing.Store(true)
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, WantedMessage) (bool, error) {
 		if failing.Load() {
 			return false, errors.New("store unavailable")
 		}
@@ -791,11 +791,11 @@ func TestOneUnrecordedSendAfterAnOutageIsSentSoon(t *testing.T) {
 	}
 	clock.Advance(23 * time.Hour)
 	failing.Store(false)
-	if p, err := c.Prepare(t.Context(), run); err != nil || p.Kind != Post {
+	if p, err := c.Prepare(t.Context(), run); err != nil || p.Kind != PreparedPost {
 		t.Fatalf("after the outage: %+v, %v; want a request, then dropped", p, err)
 	}
 	p, err := c.Prepare(t.Context(), run)
-	if err != nil || p.Kind != Settled || p.Next.Kind != Wait || p.Next.After != FaultWait {
+	if err != nil || p.Kind != PreparedSettled || p.Next.Kind != NextWait || p.Next.After != FaultWait {
 		t.Errorf("after one dropped request: %+v, %v; want to send again after %v", p, err, FaultWait)
 	}
 	took := runUntilSettled(t, c, clock, id)
@@ -809,7 +809,7 @@ func TestARecordedAttemptStopsTheFaultClock(t *testing.T) {
 	t.Parallel()
 	var failing atomic.Bool
 	failing.Store(true)
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(context.Context, WantedMessage) (bool, error) {
 		if failing.Load() {
 			return false, errors.New("store unavailable")
 		}
@@ -823,7 +823,7 @@ func TestARecordedAttemptStopsTheFaultClock(t *testing.T) {
 		t.Fatal("a faulted run: no error")
 	}
 	failing.Store(false)
-	if v, err := attemptOnce(t.Context(), c, run); err != nil || v.Kind != Retry {
+	if v, err := attemptOnce(t.Context(), c, run); err != nil || v.Kind != NextRetry {
 		t.Fatalf("the recorded attempt: %+v, %v; want a retry", v, err)
 	}
 	failing.Store(true)
@@ -850,7 +850,7 @@ func faultingSince(t testing.TB, c *Client, id MessageID) *time.Time {
 func TestAStoppedRunIsNoFault(t *testing.T) {
 	t.Parallel()
 	var hang atomic.Bool
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ WantedMessage) (bool, error) {
 		if hang.Load() {
 			<-ctx.Done()
 			return false, ctx.Err()
@@ -888,7 +888,7 @@ func TestAStoppedRunIsNoFault(t *testing.T) {
 // FaultLimit like any other.
 func TestFailingToRecordUnwantedIsAFault(t *testing.T) {
 	t.Parallel()
-	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ Wanted) (bool, error) {
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ WantedMessage) (bool, error) {
 		<-ctx.Done()
 		return false, nil
 	}}})
@@ -921,7 +921,7 @@ func TestASupersededRunMarksNothing(t *testing.T) {
 	var once sync.Once
 	var e Endpoint
 	var id MessageID
-	c, _ = newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ Wanted) (bool, error) {
+	c, _ = newDeliveryClient(t, Config{Hooks: Hooks{StillWanted: func(ctx context.Context, _ WantedMessage) (bool, error) {
 		var err error
 		once.Do(func() {
 			if err = c.Abandon(ctx, RunID(deliveryOf(t, c, id).RunID)); err == nil {
@@ -933,10 +933,10 @@ func TestASupersededRunMarksNothing(t *testing.T) {
 	e, _ = createAt(t, c, "t", "https://example.com/a", AllEvents)
 	id = publish(t, c, "t", "a", nil)
 	old := RunID(deliveryOf(t, c, id).RunID)
-	if p, err := c.Prepare(t.Context(), old); err != nil || p.Kind != Settled {
+	if p, err := c.Prepare(t.Context(), old); err != nil || p.Kind != PreparedSettled {
 		t.Fatalf("the superseded run: %+v, %v; want nothing to send", p, err)
 	}
-	if p, err := c.Prepare(t.Context(), RunID(deliveryOf(t, c, id).RunID)); err != nil || p.Kind != Post {
+	if p, err := c.Prepare(t.Context(), RunID(deliveryOf(t, c, id).RunID)); err != nil || p.Kind != PreparedPost {
 		t.Errorf("the resent run: %+v, %v; want a request", p, err)
 	}
 }
@@ -957,7 +957,7 @@ func TestARecordedAttemptResetsUnrecordedSends(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if p.Kind == Post {
+			if p.Kind == PreparedPost {
 				return
 			}
 			clock.Advance(max(p.Next.After, time.Second))
@@ -967,12 +967,12 @@ func TestARecordedAttemptResetsUnrecordedSends(t *testing.T) {
 		drop()
 	}
 	clock.Advance(maxUnrecordedWait)
-	if v, err := attemptOnce(t.Context(), c, run); err != nil || v.Kind != Retry {
+	if v, err := attemptOnce(t.Context(), c, run); err != nil || v.Kind != NextRetry {
 		t.Fatalf("the recorded attempt: %+v, %v; want a retry", v, err)
 	}
 	clock.Advance(time.Hour)
 	drop()
-	if p, err := c.Prepare(t.Context(), run); err != nil || p.Next.Kind != Wait || p.Next.After != FaultWait {
+	if p, err := c.Prepare(t.Context(), run); err != nil || p.Next.Kind != NextWait || p.Next.After != FaultWait {
 		t.Errorf("after one dropped send since a recorded attempt: %+v, %v; want to wait %v", p, err, FaultWait)
 	}
 }
@@ -1018,7 +1018,7 @@ func TestTheApplicationIsToldOfFailures(t *testing.T) {
 	var failed failedLog
 	c, clock := newDeliveryClient(t, Config{
 		Retry: &webhooks.Retry{Schedule: []time.Duration{}},
-		Hooks: Hooks{OnFailing: failing.hook, OnRecovered: recovered.hook, OnFailed: failed.hook},
+		Hooks: Hooks{OnEndpointFailing: failing.hook, OnEndpointRecovered: recovered.hook, OnDeliveryFailed: failed.hook},
 	})
 	r := newReceiver(t, func(n int) (int, string) {
 		if n <= 3 {
@@ -1038,36 +1038,36 @@ func TestTheApplicationIsToldOfFailures(t *testing.T) {
 	first := send()
 	send()
 	if failing.len() != 1 || failing.seen[0].ID != e.ID || failing.seen[0].FailingSince.IsZero() {
-		t.Errorf("after two failures, OnFailing told %+v, want the endpoint once, failing", failing.seen)
+		t.Errorf("after two failures, OnEndpointFailing told %+v, want the endpoint once, failing", failing.seen)
 	}
-	if got := failed.list(); len(got) != 2 || got[0].Message != first || got[0].Failure != FailureExhausted || got[0].Err == nil {
-		t.Errorf("OnFailed told %+v, want both deliveries, exhausted, with why", got)
+	if got := failed.list(); len(got) != 2 || got[0].Message != first || got[0].Failure != DeliveryFailureExhausted || got[0].Err == nil {
+		t.Errorf("OnDeliveryFailed told %+v, want both deliveries, exhausted, with why", got)
 	}
 	clock.Advance(quietFor(c.retry, c.faultLimit) + time.Minute)
 	send()
 	if failing.len() != 2 {
-		t.Errorf("a failure after going quiet: OnFailing told %d times, want a second spell", failing.len())
+		t.Errorf("a failure after going quiet: OnEndpointFailing told %d times, want a second spell", failing.len())
 	}
 	if recovered.len() != 0 {
-		t.Fatalf("OnRecovered told %+v before any success", recovered.seen)
+		t.Fatalf("OnEndpointRecovered told %+v before any success", recovered.seen)
 	}
 	send()
 	send()
 	if recovered.len() != 1 || recovered.seen[0].ID != e.ID || !recovered.seen[0].FailingSince.IsZero() {
-		t.Errorf("OnRecovered told %+v, want the endpoint once, no longer failing", recovered.seen)
+		t.Errorf("OnEndpointRecovered told %+v, want the endpoint once, no longer failing", recovered.seen)
 	}
 }
 
-// OnFailed is told why a delivery failed, a test message's among them: here unwanted,
-// gone, abandoned and to a disabled endpoint. Exhausted is in
+// OnDeliveryFailed is told why a delivery failed, a test message's among them: here
+// unwanted, gone, abandoned and to a disabled endpoint. Exhausted is in
 // TestTheApplicationIsToldOfFailures.
 func TestOnFailedSaysWhy(t *testing.T) {
 	t.Parallel()
 	var failed failedLog
 	var unwanted atomic.Value
 	c, _ := newDeliveryClient(t, Config{Hooks: Hooks{
-		OnFailed:    failed.hook,
-		StillWanted: func(_ context.Context, m Wanted) (bool, error) { return m.ID != unwanted.Load(), nil },
+		OnDeliveryFailed: failed.hook,
+		StillWanted:      func(_ context.Context, m WantedMessage) (bool, error) { return m.ID != unwanted.Load(), nil },
 	}})
 	r := newReceiver(t, always(http.StatusGone))
 	e, _ := createAt(t, c, "t", r.URL, AllEvents)
@@ -1106,13 +1106,14 @@ func TestOnFailedSaysWhy(t *testing.T) {
 	for _, f := range failed.list() {
 		got = append(got, why{f.Message, f.Failure, f.Test})
 	}
-	want := []why{{u, FailureUnwanted, false}, {gone, FailureGone, true}, {abandoned, FailureAbandoned, true}, {disabled, FailureEndpointDisabled, false}}
+	want := []why{{u, DeliveryFailureUnwanted, false}, {gone, DeliveryFailureGone, true}, {abandoned, DeliveryFailureAbandoned, true}, {disabled, DeliveryFailureEndpointDisabled, false}}
 	if !slices.Equal(got, want) {
-		t.Errorf("OnFailed told %+v, want %+v", got, want)
+		t.Errorf("OnDeliveryFailed told %+v, want %+v", got, want)
 	}
 }
 
-// OnFailing or OnRecovered failing rolls the attempt's record back, for it to be made again.
+// OnEndpointFailing or OnEndpointRecovered failing rolls the attempt's record back, for it
+// to be made again.
 func TestEndpointHookFailuresRollTheRecordBack(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -1120,8 +1121,8 @@ func TestEndpointHookFailuresRollTheRecordBack(t *testing.T) {
 		status int
 		hooks  func(*endpointLog) Hooks
 	}{
-		{"OnFailing", http.StatusInternalServerError, func(l *endpointLog) Hooks { return Hooks{OnFailing: l.hook} }},
-		{"OnRecovered", http.StatusOK, func(l *endpointLog) Hooks { return Hooks{OnRecovered: l.hook} }},
+		{"OnEndpointFailing", http.StatusInternalServerError, func(l *endpointLog) Hooks { return Hooks{OnEndpointFailing: l.hook} }},
+		{"OnEndpointRecovered", http.StatusOK, func(l *endpointLog) Hooks { return Hooks{OnEndpointRecovered: l.hook} }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

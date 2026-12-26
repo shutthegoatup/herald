@@ -108,7 +108,7 @@ func newMailSuite(t *testing.T, h MailHarness, sender *countingSender) *mailSuit
 }
 
 // newMailSuiteVia sends through via, which sends on through sender.
-func newMailSuiteVia(t *testing.T, h MailHarness, sender *countingSender, via herald.MailSender) *mailSuite {
+func newMailSuiteVia(t *testing.T, h MailHarness, sender *countingSender, via herald.EmailSender) *mailSuite {
 	t.Helper()
 	return newMailSuiteWith(t, h, sender, herald.MailerConfig{Sender: via})
 }
@@ -119,7 +119,7 @@ func newMailSuiteWith(t *testing.T, h MailHarness, sender *countingSender, cfg h
 	t.Helper()
 	p := Pool(t)
 	q := h.MailQueue(t, p)
-	cfg.Schema, cfg.Queue, cfg.Events, cfg.Logger = Schema(t, "herald_mail"), q, q.Events(), Quiet
+	cfg.Schema, cfg.Queue, cfg.EventQueue, cfg.Logger = Schema(t, "herald_mail"), q, q.Events(), Quiet
 	if cfg.Sender == nil {
 		cfg.Sender = sender
 	}
@@ -285,7 +285,7 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	s.waitFor(bounced, herald.EmailBounced)
 	s.waitFor(deactivated, herald.EmailBounced)
 	s.waitFor(complained, herald.EmailComplained)
-	if e := s.waitFor(refused, herald.EmailFailed); e.Failure != herald.EmailRejected {
+	if e := s.waitFor(refused, herald.EmailFailed); e.Failure != herald.EmailFailureRejected {
 		t.Errorf("an email Postmark refused after taking it: %+v, want rejected", e)
 	}
 	for addr, want := range map[string]herald.SuppressionReason{

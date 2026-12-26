@@ -14,8 +14,8 @@ import (
 	"github.com/shutthegoatup/herald/internal/dbsqlc"
 )
 
-// MailSender sends one email: an *email.Sender, or a test's fake.
-type MailSender interface {
+// EmailSender sends one email: an *email.Sender, or a test's fake.
+type EmailSender interface {
 	Send(ctx context.Context, m email.Message) email.Result
 }
 
@@ -39,12 +39,12 @@ type MailerConfig struct {
 
 	// Sender sends each email to the relay: an *email.Sender, or one wrapping it, as
 	// postmark.Sender does. Required.
-	Sender MailSender
+	Sender EmailSender
 
-	// Events applies the relay's events that RecordEvent stores, as bounces and
+	// EventQueue applies the relay's events that RecordEvent stores, as bounces and
 	// complaints: a Queue of its own, so they don't wait behind sends, or share their rate
 	// limit. Required to record events.
-	Events Queue
+	EventQueue Queue
 
 	// ProviderSuppressions, if set, is cleared by Unsuppress with herald's own.
 	ProviderSuppressions ProviderSuppressions
@@ -99,13 +99,13 @@ type MailerConfig struct {
 // from the send's answer, which is kept: an email isn't sent again for a hook's error.
 // Keep them to writes in the same database.
 type MailerHooks struct {
-	// OnFailed is told of each email that fails for good.
-	OnFailed func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
+	// OnEmailFailed is told of each email that fails for good.
+	OnEmailFailed func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
 
-	// OnUnknown is told of each email sent whose answer was lost: the relay may have
+	// OnEmailUnknown is told of each email sent whose answer was lost: the relay may have
 	// accepted it, so herald won't send it again. The relay's events, or its records,
 	// settle it.
-	OnUnknown func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
+	OnEmailUnknown func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
 
 	// OnRelayHeld is told when the relay is first held after accepting an email: it
 	// couldn't be reached, secured or logged in to. Every email waits, uncounted, until it
@@ -113,14 +113,15 @@ type MailerHooks struct {
 	OnRelayHeld func(ctx context.Context, tx pgx.Tx, r Relay) error
 
 	// OnRelayRecovered is told when a held relay next accepts an email, ending the spell
-	// OnRelayHeld told of.
-	OnRelayRecovered func(ctx context.Context, tx pgx.Tx) error
+	// OnRelayHeld told of: the relay as it was in the spell.
+	OnRelayRecovered func(ctx context.Context, tx pgx.Tx, r Relay) error
 
-	// OnEvent is told of each event the relay sent of an email herald sent, once applied:
-	// what the email is now, and whether its address was suppressed for it. A bounce whose
-	// status has email.CausePolicy is the sender's reputation, not the address: herald
-	// suppresses nothing for it, and an application would alert whoever sends.
-	OnEvent func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error
+	// OnEventApplied is told of each event the relay sent of an email herald sent, once
+	// applied: what the email is now, and whether its address was suppressed for it. A
+	// bounce whose status has email.CausePolicy is the sender's reputation, not the
+	// address: herald suppresses nothing for it, and an application would alert whoever
+	// sends.
+	OnEventApplied func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error
 }
 
 // SettledEmail is an email a hook is told of, as it is settled.
@@ -178,7 +179,7 @@ type Mailer struct {
 	provider    ProviderSuppressions
 	lookup      EmailLookup
 	lookupAfter []time.Duration
-	sender      MailSender
+	sender      EmailSender
 	retry       []time.Duration
 	sendLimit   time.Duration
 	// grace is negative for none.
@@ -240,7 +241,7 @@ func NewMailer(db DB, cfg MailerConfig) (*Mailer, error) {
 	}
 	return &Mailer{
 		db: db, queries: dbsqlc.New(), schema: cfg.Schema, sql: newSchemaSQL(cfg.Schema),
-		queue: cfg.Queue, events: cfg.Events, provider: cfg.ProviderSuppressions, lookup: cfg.Lookup, lookupAfter: cfg.LookupAfter, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
+		queue: cfg.Queue, events: cfg.EventQueue, provider: cfg.ProviderSuppressions, lookup: cfg.Lookup, lookupAfter: cfg.LookupAfter, sender: cfg.Sender, retry: cfg.Retry, sendLimit: cfg.SendLimit,
 		grace: cfg.ShutdownGrace, retention: cfg.Retention, logger: cfg.Logger, hooks: cfg.Hooks,
 		now: cfg.Now,
 	}, nil
@@ -327,18 +328,20 @@ const (
 type EmailFailure string
 
 const (
-	// EmailRefused is a permanent refusal of the email by the relay, such as for its content.
-	EmailRefused EmailFailure = "refused"
-	// EmailRejected is a permanent refusal of the recipient by the relay.
-	EmailRejected EmailFailure = "rejected"
-	// EmailSuppressed is an email to an address that is suppressed: it wasn't sent.
-	EmailSuppressed EmailFailure = "suppressed"
-	// EmailExpired is an email that couldn't be sent by its SendOptions.NotAfter.
-	EmailExpired EmailFailure = "expired"
-	// EmailExhausted is an email the relay deferred more times than MailerConfig.Retry allows.
-	EmailExhausted EmailFailure = "exhausted"
-	// EmailInvalid is an email that couldn't be sent as it was.
-	EmailInvalid EmailFailure = "invalid"
-	// EmailAbandoned is an email its queue gave up on before sending it.
-	EmailAbandoned EmailFailure = "abandoned"
+	// EmailFailureRefused is a permanent refusal of the email by the relay, such as for its
+	// content.
+	EmailFailureRefused EmailFailure = "refused"
+	// EmailFailureRejected is a permanent refusal of the recipient by the relay.
+	EmailFailureRejected EmailFailure = "rejected"
+	// EmailFailureSuppressed is an email to an address that is suppressed: it wasn't sent.
+	EmailFailureSuppressed EmailFailure = "suppressed"
+	// EmailFailureExpired is an email that couldn't be sent by its SendOptions.NotAfter.
+	EmailFailureExpired EmailFailure = "expired"
+	// EmailFailureExhausted is an email the relay deferred more times than
+	// MailerConfig.Retry allows.
+	EmailFailureExhausted EmailFailure = "exhausted"
+	// EmailFailureInvalid is an email that couldn't be sent as it was.
+	EmailFailureInvalid EmailFailure = "invalid"
+	// EmailFailureAbandoned is an email its queue gave up on before sending it.
+	EmailFailureAbandoned EmailFailure = "abandoned"
 )

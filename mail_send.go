@@ -89,10 +89,10 @@ func address(a string) string { return strings.ToLower(a) }
 // transaction by With: the mark must commit before the send.
 func (m *Mailer) Attempt(ctx context.Context, run RunID) (Next, error) {
 	if ctx.Err() != nil {
-		return Next{Kind: Wait}, nil
+		return Next{Kind: NextWait}, nil
 	}
 	var (
-		next = Next{Kind: Done}
+		next = Next{Kind: NextDone}
 		send *dbsqlc.LockEmailToSendRow
 	)
 	// The mark commits whether or not ctx ends meanwhile: a mark cancelled half-way could be
@@ -138,19 +138,19 @@ func (m *Mailer) prepare(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailToS
 	case row.SendingAt != nil:
 		lostAfter := m.sendLimit + max(m.grace, 0) + sendSlack
 		if since := now.Sub(*row.SendingAt); since < lostAfter {
-			return Next{Kind: Wait, After: lostAfter - since}, nil, nil
+			return Next{Kind: NextWait, After: lostAfter - since}, nil, nil
 		}
-		return Next{Kind: Done}, nil, m.unknown(ctx, tx, row.ID, row.Attempts, now, outcome, errLost)
+		return Next{Kind: NextDone}, nil, m.unknown(ctx, tx, row.ID, row.Attempts, now, outcome, errLost)
 	case row.NotAfter != nil && !now.Before(*row.NotAfter):
-		return m.fail(ctx, tx, row.ID, row.Attempts, now, outcome, EmailExpired, nil)
+		return m.fail(ctx, tx, row.ID, row.Attempts, now, outcome, EmailFailureExpired, nil)
 	case row.Suppressed:
-		return m.fail(ctx, tx, row.ID, row.Attempts, now, outcome, EmailSuppressed, nil)
+		return m.fail(ctx, tx, row.ID, row.Attempts, now, outcome, EmailFailureSuppressed, nil)
 	case now.Before(row.NextAttemptAt):
-		return Next{Kind: Wait, After: until(row.NextAttemptAt.Sub(now), now, row.NotAfter)}, nil, nil
+		return Next{Kind: NextWait, After: until(row.NextAttemptAt.Sub(now), now, row.NotAfter)}, nil, nil
 	case row.HeldUntil != nil && now.Before(*row.HeldUntil):
 		held := row.HeldUntil.Sub(now)
 		// Spread over as long again, so a backlog doesn't come back at once.
-		return Next{Kind: Wait, After: until(held+rand.N(held), now, row.NotAfter)}, nil, nil
+		return Next{Kind: NextWait, After: until(held+rand.N(held), now, row.NotAfter)}, nil, nil
 	}
 	if err := m.queries.MarkEmailSending(ctx, q, dbsqlc.MarkEmailSendingParams{ID: row.ID, Now: &now}); err != nil {
 		return Next{}, nil, err
@@ -223,7 +223,7 @@ func (m *Mailer) settle(ctx context.Context, send dbsqlc.LockEmailToSendRow, res
 }
 
 func (m *Mailer) settleOnce(ctx context.Context, send dbsqlc.LockEmailToSendRow, res email.Result) (Next, error) {
-	next := Next{Kind: Done}
+	next := Next{Kind: NextDone}
 	err := m.inTx(ctx, func(tx pgx.Tx) error {
 		row, err := m.queries.LockEmailSent(ctx, m.on(tx), dbsqlc.LockEmailSentParams{ID: send.ID, SendingAt: send.SendingAt, Now: m.clock()})
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -251,10 +251,10 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 		switch res.Outcome {
 		case email.Accepted, email.Refused, email.Rejected, email.Invalid:
 		default:
-			return Next{Kind: Done}, nil
+			return Next{Kind: NextDone}, nil
 		}
 		if res.Step.Relay() {
-			return Next{Kind: Done}, nil
+			return Next{Kind: NextDone}, nil
 		}
 	}
 	answered := row.Attempts + 1
@@ -267,21 +267,29 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 		if err != nil {
 			return Next{}, err
 		}
-		if ended > 0 && m.hooks.OnRelayRecovered != nil {
-			if err := m.hooks.OnRelayRecovered(ctx, tx); err != nil {
+		if len(ended) > 0 && m.hooks.OnRelayRecovered != nil {
+			spell := ended[0]
+			r := Relay{Holds: int(spell.Holds), Err: spell.LastError}
+			if spell.HeldUntil != nil {
+				r.HeldUntil = *spell.HeldUntil
+			}
+			if spell.HeldSince != nil {
+				r.HeldSince = *spell.HeldSince
+			}
+			if err := m.hooks.OnRelayRecovered(ctx, tx, r); err != nil {
 				return Next{}, err
 			}
 		}
-		return Next{Kind: Done}, nil
+		return Next{Kind: NextDone}, nil
 	case res.Outcome == email.Cancelled:
-		return Next{Kind: Wait}, m.clear(ctx, q, row.ID, now, now, res)
+		return Next{Kind: NextWait}, m.clear(ctx, q, row.ID, now, now, res)
 	case res.Outcome == email.Invalid:
-		return m.failNext(ctx, tx, row.ID, row.Attempts, now, outcome, EmailInvalid, &res)
+		return m.failNext(ctx, tx, row.ID, row.Attempts, now, outcome, EmailFailureInvalid, &res)
 	case res.Step.Relay():
 		return m.holdRelay(ctx, tx, row.ID, now, res)
 	case res.Outcome == email.Deferred:
 		if int(answered) > len(m.retry) {
-			return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailExhausted, &res)
+			return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailFailureExhausted, &res)
 		}
 		wait := m.retry[answered-1]
 		p := settleParams(row.ID, dbsqlc.EmailStateQueued, nil, answered, now, res)
@@ -289,7 +297,7 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 		if err := m.settleEmail(ctx, q, p); err != nil {
 			return Next{}, err
 		}
-		return Next{Kind: Retry, After: wait, Err: res.Err}, nil
+		return Next{Kind: NextRetry, After: wait, Err: res.Err}, nil
 	case res.Outcome == email.Rejected:
 		if res.Status.Cause() == email.CauseAddress {
 			if _, err := m.queries.SuppressEmailAddress(ctx, q, dbsqlc.SuppressEmailAddressParams{
@@ -299,20 +307,20 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 				return Next{}, err
 			}
 		}
-		return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailRejected, &res)
+		return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailFailureRejected, &res)
 	case res.Outcome == email.Refused:
-		return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailRefused, &res)
+		return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailFailureRefused, &res)
 	default: // email.Unknown
 		if err := m.settleEmail(ctx, q, settleParams(row.ID, dbsqlc.EmailStateUnknown, nil, answered, now, res)); err != nil {
 			return Next{}, err
 		}
-		if m.hooks.OnUnknown != nil {
+		if m.hooks.OnEmailUnknown != nil {
 			outcome.State = EmailUnknown
-			if err := m.hooks.OnUnknown(ctx, tx, outcome); err != nil {
+			if err := m.hooks.OnEmailUnknown(ctx, tx, outcome); err != nil {
 				return Next{}, err
 			}
 		}
-		return Next{Kind: Done}, nil
+		return Next{Kind: NextDone}, nil
 	}
 }
 
@@ -333,7 +341,7 @@ func (m *Mailer) holdRelay(ctx context.Context, tx pgx.Tx, id uuid.UUID, now tim
 		}
 	}
 	held := h.HeldUntil.Sub(now)
-	return Next{Kind: Wait, After: held + rand.N(held)}, nil
+	return Next{Kind: NextWait, After: held + rand.N(held)}, nil
 }
 
 func (m *Mailer) clear(ctx context.Context, q templated, id uuid.UUID, now, next time.Time, res email.Result) error {
@@ -358,23 +366,23 @@ func (m *Mailer) failNext(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts
 		return Next{}, err
 	}
 	outcome.State, outcome.Failure = EmailFailed, f
-	if m.hooks.OnFailed != nil {
-		if err := m.hooks.OnFailed(ctx, tx, outcome); err != nil {
+	if m.hooks.OnEmailFailed != nil {
+		if err := m.hooks.OnEmailFailed(ctx, tx, outcome); err != nil {
 			return Next{}, err
 		}
 	}
-	return Next{Kind: Done, Err: fmt.Errorf("herald: the email failed as %s: %w", f, cmpErr(r.Err, errors.New(string(f))))}, nil
+	return Next{Kind: NextDone, Err: fmt.Errorf("herald: the email failed as %s: %w", f, cmpErr(r.Err, errors.New(string(f))))}, nil
 }
 
 func (m *Mailer) unknown(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, cause error) error {
 	if err := m.settleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateUnknown, nil, attempts, now, email.Result{Err: cause})); err != nil {
 		return err
 	}
-	if m.hooks.OnUnknown == nil {
+	if m.hooks.OnEmailUnknown == nil {
 		return nil
 	}
 	outcome.State, outcome.Err = EmailUnknown, cause
-	return m.hooks.OnUnknown(ctx, tx, outcome)
+	return m.hooks.OnEmailUnknown(ctx, tx, outcome)
 }
 
 func settleParams(id uuid.UUID, state dbsqlc.EmailState, failure *dbsqlc.EmailFailure, attempts int32, now time.Time, res email.Result) dbsqlc.SettleEmailParams {
@@ -444,14 +452,14 @@ func (m *Mailer) Abandon(ctx context.Context, runs ...RunID) error {
 			outcome := SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: errQueueGaveUpOnEmail}
 			if row.State == dbsqlc.EmailStateUnknown {
 				outcome.State = EmailUnknown
-				if m.hooks.OnUnknown != nil {
-					return m.hooks.OnUnknown(ctx, tx, outcome)
+				if m.hooks.OnEmailUnknown != nil {
+					return m.hooks.OnEmailUnknown(ctx, tx, outcome)
 				}
 				return nil
 			}
-			outcome.State, outcome.Failure = EmailFailed, EmailAbandoned
-			if m.hooks.OnFailed != nil {
-				return m.hooks.OnFailed(ctx, tx, outcome)
+			outcome.State, outcome.Failure = EmailFailed, EmailFailureAbandoned
+			if m.hooks.OnEmailFailed != nil {
+				return m.hooks.OnEmailFailed(ctx, tx, outcome)
 			}
 			return nil
 		})

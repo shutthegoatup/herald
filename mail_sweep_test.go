@@ -76,7 +76,7 @@ func (mt mailerTest) sweep(t testing.TB) Swept {
 func (mt mailerTest) applyQueued(t testing.TB, from int) {
 	t.Helper()
 	for _, run := range mt.events.queued()[from:] {
-		if _, err := mt.Events().Attempt(t.Context(), run); err != nil {
+		if _, err := mt.EventApplier().Attempt(t.Context(), run); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -286,7 +286,7 @@ func TestAnEmailBeingLookedUpIsLeftToItsSweep(t *testing.T) {
 func (mt mailerTest) sweeper(t testing.TB, lookup EmailLookup) *Mailer {
 	t.Helper()
 	m, err := NewMailer(pool(t), MailerConfig{
-		Schema: mt.schema, Queue: &fakeQueue{}, Events: mt.events, Sender: &scriptedSender{}, Now: mt.clock.Now, Logger: quiet, Lookup: lookup,
+		Schema: mt.schema, Queue: &fakeQueue{}, EventQueue: mt.events, Sender: &scriptedSender{}, Now: mt.clock.Now, Logger: quiet, Lookup: lookup,
 	})
 	if err != nil {
 		t.Fatal(err)

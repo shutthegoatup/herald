@@ -174,7 +174,7 @@ func TestResultRefusesAnUnsetNext(t *testing.T) {
 		t.Error("an unset Next settled a job")
 	}
 	var snoozed *river.JobSnoozeError
-	if err := result(herald.Next{Kind: herald.Retry, After: time.Minute}); !errors.As(err, &snoozed) || snoozed.Duration != time.Minute {
+	if err := result(herald.Next{Kind: herald.NextRetry, After: time.Minute}); !errors.As(err, &snoozed) || snoozed.Duration != time.Minute {
 		t.Errorf("a retry: %v, want an uncounted snooze", err)
 	}
 }

@@ -47,51 +47,52 @@ type Hooks struct {
 	// checks. Its error is returned wrapped in ErrInvalidURL.
 	ValidateURL func(*url.URL) error
 
-	// OnDisabled is told, in the transaction that disables it, of an endpoint herald
-	// disabled: it answered 410 Gone, or failed for Config.DisableAfter. Its State says
-	// which. An error rolls the transaction back and the attempt is made again later, as an
-	// attempt never recorded is (see Config.FaultLimit), so
-	// keep it to writes in the same database, such as queueing a notice to the tenant.
-	OnDisabled func(ctx context.Context, tx pgx.Tx, e Endpoint) error
+	// OnEndpointDisabled is told, in the transaction that disables it, of an endpoint
+	// herald disabled: it answered 410 Gone, or failed for Config.DisableAfter. Its State
+	// says which. An error rolls the transaction back and the attempt is made again later,
+	// as an attempt never recorded is (see Config.FaultLimit), so keep it to writes in the
+	// same database, such as queueing a notice to the tenant.
+	OnEndpointDisabled func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 
 	// StillWanted is asked, before each attempt but a test message's, whether the message
 	// is still wanted: say not, such as when what it tells of was deleted, and the
 	// delivery fails as unwanted, unposted and uncounted against the endpoint. An error is
 	// herald's own, and the attempt is made again later: see FaultWait.
-	StillWanted func(ctx context.Context, m Wanted) (bool, error)
+	StillWanted func(ctx context.Context, m WantedMessage) (bool, error)
 
-	// OnFailed is told, in the transaction that fails it, of each delivery that fails for
-	// good, a test message's among them. Its Failure says why: FailureAbandoned is one
-	// herald gave up on through no fault of its endpoint's, as its own faults held it up for
-	// Config.FaultLimit or its queue gave up on a worker that kept dying. An error rolls the
-	// transaction back and herald tries again later; one that always errors keeps the
-	// delivery queued. RecoverFailed and Resend send failed deliveries again.
-	OnFailed func(ctx context.Context, tx pgx.Tx, f Failed) error
+	// OnDeliveryFailed is told, in the transaction that fails it, of each delivery that
+	// fails for good, a test message's among them. Its Failure says why:
+	// DeliveryFailureAbandoned is one herald gave up on through no fault of its endpoint's,
+	// as its own faults held it up for Config.FaultLimit or its queue gave up on a worker
+	// that kept dying. An error rolls the transaction back and herald tries again later;
+	// one that always errors keeps the delivery queued. RecoverFailed and Resend send
+	// failed deliveries again.
+	OnDeliveryFailed func(ctx context.Context, tx pgx.Tx, f FailedDelivery) error
 
-	// OnFailing is told, in the transaction of the attempt, when an endpoint begins
+	// OnEndpointFailing is told, in the transaction of the attempt, when an endpoint begins
 	// failing: its first failed attempt, or its first since it went quiet long enough for
 	// its failure clock to restart. Its FailingSince is when. It comes once a spell, so an
 	// application can warn the endpoint's owner before Config.DisableAfter disables it.
 	//
 	// A spell ends untold when the endpoint goes quiet long enough for its clock to
 	// restart, and when the application changes its URL or enables it, so clear what
-	// OnFailing started there too. OnRecovered may come without OnFailing, for a spell
-	// begun before the hook was set.
+	// OnEndpointFailing started there too. OnEndpointRecovered may come without
+	// OnEndpointFailing, for a spell begun before the hook was set.
 	//
-	// An error from OnFailing, OnRecovered or OnDisabled rolls back the attempt's record,
-	// and the attempt is made again: a hook that always errors keeps its endpoint's
-	// deliveries from being recorded, so they are sent again and abandoned after
-	// Config.FaultLimit. Keep them to writes in the same database.
-	OnFailing func(ctx context.Context, tx pgx.Tx, e Endpoint) error
+	// An error from OnEndpointFailing, OnEndpointRecovered or OnEndpointDisabled rolls back
+	// the attempt's record, and the attempt is made again: a hook that always errors keeps
+	// its endpoint's deliveries from being recorded, so they are sent again and abandoned
+	// after Config.FaultLimit. Keep them to writes in the same database.
+	OnEndpointFailing func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 
-	// OnRecovered is told, in the transaction of the attempt, when an endpoint that was
-	// failing accepts a delivery, ending the spell OnFailing told of. See OnFailing for its
-	// errors.
-	OnRecovered func(ctx context.Context, tx pgx.Tx, e Endpoint) error
+	// OnEndpointRecovered is told, in the transaction of the attempt, when an endpoint that
+	// was failing accepts a delivery, ending the spell OnEndpointFailing told of. See
+	// OnEndpointFailing for its errors.
+	OnEndpointRecovered func(ctx context.Context, tx pgx.Tx, e Endpoint) error
 }
 
-// Failed is a delivery OnFailed is told of.
-type Failed struct {
+// FailedDelivery is a delivery OnDeliveryFailed is told of.
+type FailedDelivery struct {
 	Tenant    Tenant
 	Endpoint  EndpointID
 	Message   MessageID
@@ -105,8 +106,8 @@ type Failed struct {
 	Err error
 }
 
-// Wanted is the message StillWanted is asked about.
-type Wanted struct {
+// WantedMessage is the message StillWanted is asked about.
+type WantedMessage struct {
 	ID        MessageID
 	Tenant    Tenant
 	EventType EventType

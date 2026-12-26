@@ -34,20 +34,22 @@ func (s DeliveryStatus) valid() bool {
 type DeliveryFailure string
 
 const (
-	// FailureExhausted is a delivery whose attempts all failed.
-	FailureExhausted DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureExhausted)
-	// FailureRefused is a delivery the Sender wouldn't make, such as to a private address.
-	FailureRefused DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureRefused)
-	// FailureGone is a delivery the endpoint answered 410 Gone.
-	FailureGone DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureGone)
-	// FailureEndpointDisabled is a delivery to an endpoint disabled before it was made.
-	FailureEndpointDisabled DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureEndpointDisabled)
-	// FailureAbandoned is a delivery herald gave up on through no fault of its endpoint's:
-	// its own faults held it up for Config.FaultLimit, or its queue gave up on a worker
-	// that kept dying.
-	FailureAbandoned DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureAbandoned)
-	// FailureUnwanted is a delivery Hooks.StillWanted said was no longer wanted.
-	FailureUnwanted DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureUnwanted)
+	// DeliveryFailureExhausted is a delivery whose attempts all failed.
+	DeliveryFailureExhausted DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureExhausted)
+	// DeliveryFailureRefused is a delivery the Sender wouldn't make, such as to a private
+	// address.
+	DeliveryFailureRefused DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureRefused)
+	// DeliveryFailureGone is a delivery the endpoint answered 410 Gone.
+	DeliveryFailureGone DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureGone)
+	// DeliveryFailureEndpointDisabled is a delivery to an endpoint disabled before it was
+	// made.
+	DeliveryFailureEndpointDisabled DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureEndpointDisabled)
+	// DeliveryFailureAbandoned is a delivery herald gave up on through no fault of its
+	// endpoint's: its own faults held it up for Config.FaultLimit, or its queue gave up on
+	// a worker that kept dying.
+	DeliveryFailureAbandoned DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureAbandoned)
+	// DeliveryFailureUnwanted is a delivery Hooks.StillWanted said was no longer wanted.
+	DeliveryFailureUnwanted DeliveryFailure = DeliveryFailure(dbsqlc.DeliveryFailureUnwanted)
 )
 
 // Delivery is a message's delivery to one endpoint.

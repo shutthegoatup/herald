@@ -69,7 +69,7 @@ const (
 	// sender's reputation.
 	EventRejected EmailEventKind = "rejected"
 	// EventUnsubscribed is the recipient unsubscribing through the provider. herald keeps
-	// it and tells OnEvent: what unsubscribing means is the application's.
+	// it and tells OnEventApplied: what unsubscribing means is the application's.
 	EventUnsubscribed EmailEventKind = "unsubscribed"
 	// EventReactivated is the provider lifting its own suppression of the recipient: it
 	// is of the address, not an email, and clears the suppression herald holds on the
@@ -121,7 +121,7 @@ func (id *EmailEventID) UnmarshalText(b []byte) error {
 	return nil
 }
 
-// AppliedEvent is an event OnEvent is told of.
+// AppliedEvent is an event OnEventApplied is told of.
 type AppliedEvent struct {
 	ID   EmailEventID
 	Kind EmailEventKind
@@ -144,8 +144,8 @@ type AppliedEvent struct {
 	Unsuppressed SuppressionReason
 }
 
-// ErrNoEventQueue is a RecordEvent on a Mailer with no MailerConfig.Events.
-var ErrNoEventQueue = errors.New("herald: MailerConfig.Events is required to record events")
+// ErrNoEventQueue is a RecordEvent on a Mailer with no MailerConfig.EventQueue.
+var ErrNoEventQueue = errors.New("herald: MailerConfig.EventQueue is required to record events")
 
 // ErrInvalidEvent is an event that can't be stored as it is.
 var ErrInvalidEvent = errors.New("herald: invalid email event")
@@ -199,13 +199,13 @@ func (m *Mailer) RecordEvent(ctx context.Context, ev EmailEvent) (bool, error) {
 	return stored, nil
 }
 
-// MailEvents applies a Mailer's recorded events, for the workers of MailerConfig.Events.
-// It is a Deliverer.
-type MailEvents struct{ m *Mailer }
+// EventApplier applies a Mailer's recorded events, for the workers of
+// MailerConfig.EventQueue. It is a Deliverer.
+type EventApplier struct{ m *Mailer }
 
-// Events returns what applies the Mailer's recorded events, for the workers of its
-// MailerConfig.Events.
-func (m *Mailer) Events() *MailEvents { return &MailEvents{m: m} }
+// EventApplier returns what applies the Mailer's recorded events, for the workers of its
+// MailerConfig.EventApplier.
+func (m *Mailer) EventApplier() *EventApplier { return &EventApplier{m: m} }
 
 // eventSendWait is how long an event of an email whose send is still being recorded
 // waits to be applied: the record follows the relay's answer at once, unless it failed.
@@ -220,9 +220,9 @@ const (
 
 // Attempt applies the run's event, if it hasn't been. An error is herald's own: see
 // FaultWait.
-func (e *MailEvents) Attempt(ctx context.Context, run RunID) (Next, error) {
+func (e *EventApplier) Attempt(ctx context.Context, run RunID) (Next, error) {
 	m := e.m
-	next := Next{Kind: Done}
+	next := Next{Kind: NextDone}
 	err := m.inTx(ctx, func(tx pgx.Tx) error {
 		q := m.on(tx)
 		ev, err := m.queries.LockEmailEvent(ctx, q, dbsqlc.LockEmailEventParams{RunID: uuid.UUID(run), Now: m.clock()})
@@ -237,7 +237,7 @@ func (e *MailEvents) Attempt(ctx context.Context, run RunID) (Next, error) {
 			return err
 		}
 		if applied.wait > 0 {
-			next = Next{Kind: Wait, After: applied.wait}
+			next = Next{Kind: NextWait, After: applied.wait}
 			return nil
 		}
 		return m.queries.ApplyEmailEvent(ctx, q, dbsqlc.ApplyEmailEventParams{
@@ -252,7 +252,7 @@ func (e *MailEvents) Attempt(ctx context.Context, run RunID) (Next, error) {
 
 // Abandon gives up on the runs' events, as their queue did: they stay stored, as
 // abandoned, until pruned, and change nothing.
-func (e *MailEvents) Abandon(ctx context.Context, runs ...RunID) error {
+func (e *EventApplier) Abandon(ctx context.Context, runs ...RunID) error {
 	if len(runs) == 0 {
 		return nil
 	}
@@ -445,12 +445,12 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 			suppressed = SuppressionReason(r)
 		}
 	}
-	if m.hooks.OnEvent != nil {
+	if m.hooks.OnEventApplied != nil {
 		applied := AppliedEvent{
 			ID: EmailEventID(ev.ID), Kind: EmailEventKind(kind), Email: EmailID(row.ID), Tenant: Tenant(row.Tenant),
 			Recipient: row.Recipient, Status: status, Detail: ev.Detail, State: EmailState(to.state), Suppressed: suppressed,
 		}
-		if err := m.hooks.OnEvent(ctx, tx, applied); err != nil {
+		if err := m.hooks.OnEventApplied(ctx, tx, applied); err != nil {
 			return applying{}, err
 		}
 	}
@@ -491,12 +491,12 @@ func (m *Mailer) applyReactivation(ctx context.Context, tx pgx.Tx, ev dbsqlc.Loc
 			return applying{}, err
 		}
 	}
-	if m.hooks.OnEvent != nil {
+	if m.hooks.OnEventApplied != nil {
 		applied := AppliedEvent{ID: EmailEventID(ev.ID), Kind: EventReactivated, Recipient: ev.Recipient, Detail: ev.Detail}
 		if n > 0 {
 			applied.Unsuppressed = SuppressedProvider
 		}
-		if err := m.hooks.OnEvent(ctx, tx, applied); err != nil {
+		if err := m.hooks.OnEventApplied(ctx, tx, applied); err != nil {
 			return applying{}, err
 		}
 	}
@@ -510,7 +510,7 @@ type EmailEventResult string
 const (
 	// ResultPending is an event not yet applied.
 	ResultPending EmailEventResult = ""
-	// ResultApplied changed or confirmed its email, and OnEvent was told.
+	// ResultApplied changed or confirmed its email, and OnEventApplied was told.
 	ResultApplied EmailEventResult = "applied"
 	// ResultMismatched named another address than its email's, and did nothing.
 	ResultMismatched EmailEventResult = "mismatched"

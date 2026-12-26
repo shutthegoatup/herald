@@ -57,19 +57,19 @@ type mailerLog struct {
 	mu              sync.Mutex
 	failed, unknown []SettledEmail
 	held            []Relay
-	recovered       int
+	recovered       []Relay
 	events          []AppliedEvent
 }
 
 func (l *mailerLog) hooks() MailerHooks {
 	return MailerHooks{
-		OnFailed: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
+		OnEmailFailed: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.failed = append(l.failed, e)
 			return nil
 		},
-		OnUnknown: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
+		OnEmailUnknown: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.unknown = append(l.unknown, e)
@@ -81,13 +81,13 @@ func (l *mailerLog) hooks() MailerHooks {
 			l.held = append(l.held, r)
 			return nil
 		},
-		OnRelayRecovered: func(context.Context, pgx.Tx) error {
+		OnRelayRecovered: func(_ context.Context, _ pgx.Tx, r Relay) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
-			l.recovered++
+			l.recovered = append(l.recovered, r)
 			return nil
 		},
-		OnEvent: func(_ context.Context, _ pgx.Tx, e AppliedEvent) error {
+		OnEventApplied: func(_ context.Context, _ pgx.Tx, e AppliedEvent) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.events = append(l.events, e)
@@ -112,11 +112,11 @@ func newMailer(t testing.TB, cfg MailerConfig) mailerTest {
 	if cfg.Schema == "" {
 		cfg.Schema = fmt.Sprintf("herald_test_%x", rand.Uint64())
 	}
-	cfg.Queue, cfg.Events, cfg.Now, cfg.Logger = mt.queue, mt.events, mt.clock.Now, quiet
+	cfg.Queue, cfg.EventQueue, cfg.Now, cfg.Logger = mt.queue, mt.events, mt.clock.Now, quiet
 	if cfg.Sender == nil {
 		cfg.Sender = mt.sender
 	}
-	if cfg.Hooks.OnFailed == nil {
+	if cfg.Hooks.OnEmailFailed == nil {
 		cfg.Hooks = mt.log.hooks()
 	}
 	m, err := NewMailer(p, cfg)
@@ -175,7 +175,7 @@ func TestAnAcceptedEmailIsSentOnceWithItsID(t *testing.T) {
 	t.Parallel()
 	mt := newMailer(t, MailerConfig{})
 	id, run := mt.send(t, "Ada <Ada@Example.org>", SendOptions{})
-	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || next.Err != nil {
+	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || next.Err != nil {
 		t.Fatalf("next = %+v, want done", next)
 	}
 	sent := mt.sender.sends()
@@ -186,7 +186,7 @@ func TestAnAcceptedEmailIsSentOnceWithItsID(t *testing.T) {
 	if e.State != EmailAccepted || e.Recipient != "ada@example.org" || e.Attempts != 1 || e.Sending || e.AcceptedAt.IsZero() || e.Response != "2.0.0 OK" {
 		t.Errorf("email = %+v, want accepted to ada@example.org", e)
 	}
-	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || len(mt.sender.sends()) != 1 {
+	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || len(mt.sender.sends()) != 1 {
 		t.Errorf("running again: %+v, %d sends; want done, nothing sent again", next, len(mt.sender.sends()))
 	}
 }
@@ -234,11 +234,11 @@ func TestASendMarkedAndNeverRecordedBecomesUnknownAndIsNotSentAgain(t *testing.T
 		t.Fatal(err)
 	}
 	next := mt.attempt(t, t.Context(), run)
-	if next.Kind != Wait || next.After <= 0 {
+	if next.Kind != NextWait || next.After <= 0 {
 		t.Fatalf("while the send may still be under way: %+v, want a wait", next)
 	}
 	mt.clock.Advance(next.After)
-	if next := mt.attempt(t, t.Context(), run); next.Kind != Done {
+	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone {
 		t.Fatalf("after: %+v, want done", next)
 	}
 	if len(mt.sender.sends()) != 0 {
@@ -248,7 +248,7 @@ func TestASendMarkedAndNeverRecordedBecomesUnknownAndIsNotSentAgain(t *testing.T
 		t.Errorf("email = %+v, want unknown, its mark kept", e)
 	}
 	if len(mt.log.unknown) != 1 || mt.log.unknown[0].ID != id {
-		t.Errorf("OnUnknown told of %+v, want the email once", mt.log.unknown)
+		t.Errorf("OnEmailUnknown told of %+v, want the email once", mt.log.unknown)
 	}
 }
 
@@ -276,7 +276,7 @@ func TestALateAnswerReplacesAnInferredUnknown(t *testing.T) {
 		t.Fatalf("email = %+v, want unknown while its send is out", e)
 	}
 	close(release)
-	if next := <-done; next.Kind != Done {
+	if next := <-done; next.Kind != NextDone {
 		t.Errorf("next = %+v, want done", next)
 	}
 	if e := mt.get(t, id); e.State != EmailAccepted || e.Sending {
@@ -293,22 +293,22 @@ func TestADeferredEmailFollowsTheRetriesThenIsExhausted(t *testing.T) {
 	id, run := mt.send(t, "ada@example.org", SendOptions{})
 	for i, wait := range retry {
 		next := mt.attempt(t, t.Context(), run)
-		if next.Kind != Retry || next.After != wait {
+		if next.Kind != NextRetry || next.After != wait {
 			t.Fatalf("send %d: %+v, want a retry after %v", i+1, next, wait)
 		}
-		if early := mt.attempt(t, t.Context(), run); early.Kind != Wait || len(mt.sender.sends()) != i+1 {
+		if early := mt.attempt(t, t.Context(), run); early.Kind != NextWait || len(mt.sender.sends()) != i+1 {
 			t.Fatalf("before it is due: %+v, want a wait and no send", early)
 		}
 		mt.clock.Advance(wait)
 	}
-	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || next.Err == nil {
+	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || next.Err == nil {
 		t.Fatalf("last: %+v, want done with why", next)
 	}
-	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailExhausted || e.Attempts != 3 || e.Code != 451 || e.Step != email.StepEnvelope {
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailFailureExhausted || e.Attempts != 3 || e.Code != 451 || e.Step != email.StepEnvelope {
 		t.Errorf("email = %+v, want failed as exhausted after 3", e)
 	}
-	if len(mt.log.failed) != 1 || mt.log.failed[0].Failure != EmailExhausted {
-		t.Errorf("OnFailed told of %+v, want it exhausted", mt.log.failed)
+	if len(mt.log.failed) != 1 || mt.log.failed[0].Failure != EmailFailureExhausted {
+		t.Errorf("OnEmailFailed told of %+v, want it exhausted", mt.log.failed)
 	}
 }
 
@@ -322,10 +322,10 @@ func TestARelayFaultHoldsEveryEmailUncountedAndIsToldOnce(t *testing.T) {
 	first, run1 := mt.send(t, "ada@example.org", SendOptions{})
 	_, run2 := mt.send(t, "grace@example.org", SendOptions{})
 	next := mt.attempt(t, t.Context(), run1)
-	if next.Kind != Wait || next.After < relayHold || next.After > 2*relayHold {
+	if next.Kind != NextWait || next.After < relayHold || next.After > 2*relayHold {
 		t.Fatalf("next = %+v, want a wait of the hold, spread", next)
 	}
-	if held := mt.attempt(t, t.Context(), run2); held.Kind != Wait || len(mt.sender.sends()) != 1 {
+	if held := mt.attempt(t, t.Context(), run2); held.Kind != NextWait || len(mt.sender.sends()) != 1 {
 		t.Fatalf("another email while held: %+v after %d sends; want a wait, unsent", held, len(mt.sender.sends()))
 	}
 	r, err := mt.Relay(t.Context())
@@ -336,21 +336,24 @@ func TestARelayFaultHoldsEveryEmailUncountedAndIsToldOnce(t *testing.T) {
 		t.Errorf("relay = %+v, want held once with why", r)
 	}
 	mt.clock.Advance(relayHold)
-	if next := mt.attempt(t, t.Context(), run1); next.Kind != Wait || next.After < 2*relayHold {
+	if next := mt.attempt(t, t.Context(), run1); next.Kind != NextWait || next.After < 2*relayHold {
 		t.Errorf("held again: %+v, want a longer hold", next)
 	}
 	if len(mt.log.held) != 1 {
 		t.Errorf("OnRelayHeld told %d times, want once a spell", len(mt.log.held))
 	}
 	mt.clock.Advance(2 * relayHold)
-	if next := mt.attempt(t, t.Context(), run1); next.Kind != Done {
+	if next := mt.attempt(t, t.Context(), run1); next.Kind != NextDone {
 		t.Fatalf("once the relay accepts: %+v, want done", next)
 	}
 	if e := mt.get(t, first); e.State != EmailAccepted || e.Attempts != 1 {
 		t.Errorf("email = %+v, want accepted, the held sends uncounted", e)
 	}
-	if r, _ := mt.Relay(t.Context()); r.Holds != 0 || mt.log.recovered != 1 {
-		t.Errorf("relay = %+v, recovered %d; want its holds reset, told once", r, mt.log.recovered)
+	if r, _ := mt.Relay(t.Context()); r.Holds != 0 || len(mt.log.recovered) != 1 {
+		t.Errorf("relay = %+v, recovered %v; want its holds reset, told once", r, mt.log.recovered)
+	}
+	if spell := mt.log.recovered[0]; spell.Holds != 2 || spell.HeldSince.IsZero() || spell.Err == "" {
+		t.Errorf("OnRelayRecovered told %+v, want the spell that ended: two holds, since when, and why", spell)
 	}
 }
 
@@ -366,7 +369,7 @@ func TestARejectedAddressIsSuppressedOnlyWhenTheAddressIsAtFault(t *testing.T) {
 	if got := mt.suppressed(t, "ada@example.org"); len(got) != 0 {
 		t.Errorf("after a policy refusal: suppressed %q, want not", got)
 	}
-	if e := mt.get(t, policy); e.State != EmailFailed || e.Failure != EmailRejected {
+	if e := mt.get(t, policy); e.State != EmailFailed || e.Failure != EmailFailureRejected {
 		t.Errorf("email = %+v, want rejected", e)
 	}
 	gone, run := mt.send(t, "ada@example.org", SendOptions{})
@@ -377,7 +380,7 @@ func TestARejectedAddressIsSuppressedOnlyWhenTheAddressIsAtFault(t *testing.T) {
 	}
 	suppressed, run := mt.send(t, "Ada@Example.org", SendOptions{})
 	mt.attempt(t, t.Context(), run)
-	if e := mt.get(t, suppressed); e.State != EmailFailed || e.Failure != EmailSuppressed || len(mt.sender.sends()) != 2 {
+	if e := mt.get(t, suppressed); e.State != EmailFailed || e.Failure != EmailFailureSuppressed || len(mt.sender.sends()) != 2 {
 		t.Errorf("email = %+v after %d sends, want suppressed, unsent", e, len(mt.sender.sends()))
 	}
 	if err := mt.Unsuppress(t.Context(), "ada@example.org"); err != nil {
@@ -396,13 +399,13 @@ func TestPermanentAnswersFailAtOnce(t *testing.T) {
 		res  email.Result
 		want EmailFailure
 	}{
-		{email.Result{Outcome: email.Refused, Step: email.StepMessage, Code: 554, Err: errors.New("content")}, EmailRefused},
-		{email.Result{Outcome: email.Invalid, Err: email.ErrMessage}, EmailInvalid},
+		{email.Result{Outcome: email.Refused, Step: email.StepMessage, Code: 554, Err: errors.New("content")}, EmailFailureRefused},
+		{email.Result{Outcome: email.Invalid, Err: email.ErrMessage}, EmailFailureInvalid},
 	} {
 		mt := newMailer(t, MailerConfig{})
 		mt.sender.then(tt.res)
 		id, run := mt.send(t, "ada@example.org", SendOptions{})
-		if next := mt.attempt(t, t.Context(), run); next.Kind != Done || next.Err == nil {
+		if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || next.Err == nil {
 			t.Errorf("%v: next = %+v, want done with why", tt.want, next)
 		}
 		if e := mt.get(t, id); e.State != EmailFailed || e.Failure != tt.want {
@@ -432,7 +435,7 @@ func TestAnEmailHeldPastItsNotAfterExpiresUnsent(t *testing.T) {
 	mt.attempt(t, t.Context(), run)
 	mt.clock.Advance(time.Hour)
 	mt.attempt(t, t.Context(), run)
-	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailExpired || len(mt.sender.sends()) != 1 {
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailFailureExpired || len(mt.sender.sends()) != 1 {
 		t.Errorf("email = %+v after %d sends, want expired", e, len(mt.sender.sends()))
 	}
 }
@@ -446,7 +449,7 @@ func TestAShutdownBeforeTheSendSendsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	next, err := mt.Attempt(ctx, run)
-	if err == nil && (next.Kind != Wait || next.After != 0) {
+	if err == nil && (next.Kind != NextWait || next.After != 0) {
 		t.Errorf("next = %+v, want a wait", next)
 	}
 	if len(mt.sender.sends()) != 0 {
@@ -458,7 +461,7 @@ func TestAShutdownBeforeTheSendSendsNothing(t *testing.T) {
 	if r, _ := mt.Relay(t.Context()); r.Holds != 0 {
 		t.Errorf("relay = %+v, want a shutdown to hold nothing", r)
 	}
-	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || mt.get(t, id).State != EmailAccepted {
+	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || mt.get(t, id).State != EmailAccepted {
 		t.Errorf("run again: %+v, want accepted", next)
 	}
 }
@@ -489,7 +492,7 @@ func TestAShutdownDuringASendLetsItFinish(t *testing.T) {
 		<-started
 		cancel()
 	}()
-	if next, err := mt.Attempt(ctx, run); err != nil || next.Kind != Done {
+	if next, err := mt.Attempt(ctx, run); err != nil || next.Kind != NextDone {
 		t.Fatalf("Attempt = %+v, %v; want done", next, err)
 	}
 	if e := mt.get(t, id); e.State != EmailAccepted {
@@ -533,7 +536,7 @@ func TestAbandoningSettlesByWhetherItWasSent(t *testing.T) {
 	if err := mt.Abandon(t.Context(), run1, run2, run1); err != nil {
 		t.Fatal(err)
 	}
-	if e := mt.get(t, unsent); e.State != EmailFailed || e.Failure != EmailAbandoned {
+	if e := mt.get(t, unsent); e.State != EmailFailed || e.Failure != EmailFailureAbandoned {
 		t.Errorf("unsent = %+v, want abandoned", e)
 	}
 	if e := mt.get(t, marked); e.State != EmailUnknown {
@@ -618,7 +621,7 @@ func TestAShutdownAfterTheMarkSendsNothing(t *testing.T) {
 	id, run := mt.send(t, "ada@example.org", SendOptions{})
 	ctx, cancel := context.WithCancel(t.Context())
 	next, err := mt.With(cancelOnMark{DB: pool(t), cancel: cancel}).Attempt(ctx, run)
-	if err != nil || next.Kind != Wait {
+	if err != nil || next.Kind != NextWait {
 		t.Fatalf("Attempt = %+v, %v; want a wait", next, err)
 	}
 	if len(mt.sender.sends()) != 0 {
@@ -657,8 +660,8 @@ func TestAHookErrorAfterASendIsRecordedByTheNextRun(t *testing.T) {
 	} {
 		log, once := &mailerLog{}, &failingFirst{n: recordTries}
 		hooks := log.hooks()
-		onFailed, onHeld := hooks.OnFailed, hooks.OnRelayHeld
-		hooks.OnFailed = func(ctx context.Context, tx pgx.Tx, e SettledEmail) error {
+		onFailed, onHeld := hooks.OnEmailFailed, hooks.OnRelayHeld
+		hooks.OnEmailFailed = func(ctx context.Context, tx pgx.Tx, e SettledEmail) error {
 			if err := once.fail(); err != nil {
 				return err
 			}
@@ -683,7 +686,7 @@ func TestAHookErrorAfterASendIsRecordedByTheNextRun(t *testing.T) {
 		}
 		switch res.Outcome {
 		case email.Rejected:
-			if e.Failure != EmailRejected || len(log.failed) != 1 {
+			if e.Failure != EmailFailureRejected || len(log.failed) != 1 {
 				t.Errorf("%s: email = %+v, told %d; want rejected, told once", name, e, len(log.failed))
 			}
 			if got := mt.suppressed(t, "ada@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedRejected}) {
@@ -749,10 +752,10 @@ func TestAnAcceptanceDuringAHoldEndsIt(t *testing.T) {
 	mt.attempt(t, t.Context(), second)
 	close(release)
 	<-done
-	if r, _ := mt.Relay(t.Context()); !r.HeldUntil.IsZero() || r.Holds != 0 || mt.log.recovered != 1 {
-		t.Errorf("relay = %+v, recovered %d; want no hold, told once", r, mt.log.recovered)
+	if r, _ := mt.Relay(t.Context()); !r.HeldUntil.IsZero() || r.Holds != 0 || len(mt.log.recovered) != 1 {
+		t.Errorf("relay = %+v, recovered %v; want no hold, told once", r, mt.log.recovered)
 	}
-	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || mt.get(t, third).State != EmailAccepted {
+	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || mt.get(t, third).State != EmailAccepted {
 		t.Errorf("an email after: %+v, want sent at once", next)
 	}
 }
@@ -779,7 +782,7 @@ func TestALateRejectionReplacesAnInferredUnknown(t *testing.T) {
 	mt.attempt(t, t.Context(), run)
 	close(release)
 	<-done
-	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailRejected {
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailFailureRejected {
 		t.Errorf("email = %+v, want rejected", e)
 	}
 	if got := mt.suppressed(t, "ada@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedRejected}) {
@@ -794,7 +797,7 @@ func TestAWaitEndsByTheEmailsNotAfter(t *testing.T) {
 	_, first := mt.send(t, "ada@example.org", SendOptions{})
 	mt.attempt(t, t.Context(), first)
 	_, run := mt.send(t, "grace@example.org", SendOptions{NotAfter: mt.clock.Now().Add(5 * time.Second)})
-	if next := mt.attempt(t, t.Context(), run); next.Kind != Wait || next.After > 5*time.Second {
+	if next := mt.attempt(t, t.Context(), run); next.Kind != NextWait || next.After > 5*time.Second {
 		t.Errorf("next = %+v, want a wait to the email's NotAfter", next)
 	}
 }

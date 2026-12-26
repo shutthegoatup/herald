@@ -51,9 +51,9 @@ const MetadataKey = "herald-email"
 // Sender sends through s, setting each message's MetadataKey to its email's ID, as the
 // X-PM-Metadata- header Postmark reads and doesn't send on. Postmark keeps ten metadata
 // fields of a message: leave room for this one.
-func Sender(s herald.MailSender) herald.MailSender { return sender{next: s} }
+func Sender(s herald.EmailSender) herald.EmailSender { return sender{next: s} }
 
-type sender struct{ next herald.MailSender }
+type sender struct{ next herald.EmailSender }
 
 func (s sender) Send(ctx context.Context, m email.Message) email.Result {
 	h := maps.Clone(m.Header)

@@ -58,7 +58,7 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 		ShutdownTimeout: 50 * time.Millisecond,
 	})
 	q.Register(w, m, drover.Concurrency(concurrency))
-	q.events.Register(w, m.Events(), drover.Concurrency(concurrency))
+	q.events.Register(w, m.EventApplier(), drover.Concurrency(concurrency))
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
