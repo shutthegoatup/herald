@@ -26,6 +26,7 @@ WITH clock AS (
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     failing_since = CASE WHEN e.url = @url THEN e.failing_since END,
     last_failed_at = CASE WHEN e.url = @url THEN e.last_failed_at END,
+    held_until = CASE WHEN e.url = @url THEN e.held_until END,
     url = @url,
     description = @description,
     event_types = @event_types::text[],

@@ -1,0 +1,306 @@
+package herald
+
+import (
+	"net/http"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/shutthegoatup/herald/webhooks"
+)
+
+func endpointOf(t testing.TB, c *Client, id EndpointID) Endpoint {
+	t.Helper()
+	e, err := c.GetEndpoint(t.Context(), "t", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// prepareAll prepares a POST of each delivery before any is answered, as concurrent
+// workers would.
+func prepareAll(t testing.TB, c *Client, ids ...MessageID) []Request {
+	t.Helper()
+	var out []Request
+	for _, id := range ids {
+		out = append(out, prepared(t, c, deliveryOf(t, c, id).RunID))
+	}
+	return out
+}
+
+func postAndRecord(t testing.TB, c *Client, r Request) Next {
+	t.Helper()
+	v, err := c.Record(t.Context(), r.Ticket, r.Post(t.Context(), localSender))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestA429HoldsTheEndpointWithoutFailingIt(t *testing.T) {
+	t.Parallel()
+	var failing endpointLog
+	c, clock := newDeliveryClient(t, Config{Hooks: Hooks{OnFailing: failing.hook}})
+	r := newReceiver(t, func(n int) (int, string) {
+		if n == 1 {
+			return http.StatusTooManyRequests, "120"
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	first, second := publish(t, c, "t", "a", nil), publish(t, c, "t", "a", nil)
+	start := clock.Now()
+	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, first).RunID)); err != nil || v.Kind != Retry || v.After != 2*time.Minute {
+		t.Fatalf("the 429: %+v, %v; want a retry after Retry-After's 2 minutes", v, err)
+	}
+	got := endpointOf(t, c, e.ID)
+	if !got.HeldUntil.Equal(start.Add(2*time.Minute)) || !got.FailingSince.IsZero() || failing.len() != 0 {
+		t.Errorf("after a 429: %+v, OnFailing told %d times; want held 2 minutes, not failing", got, failing.len())
+	}
+	clock.Advance(time.Minute)
+	v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, second).RunID))
+	if err != nil || v.Kind != Wait || v.After < time.Minute || v.After >= 2*time.Minute {
+		t.Errorf("another delivery while held: %+v, %v; want to wait the minute left, and up to as long again", v, err)
+	}
+	if d := deliveryOf(t, c, second); r.count() != 1 || d.Attempts != 0 {
+		t.Errorf("%d requests, %+v; want the held delivery unsent and uncounted", r.count(), d)
+	}
+	clock.Advance(v.After)
+	if v, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, second).RunID)); err != nil || v.Kind != Done {
+		t.Errorf("after the hold: %+v, %v; want delivered", v, err)
+	}
+}
+
+func TestThrottlingHoldsTheEndpointAndStillCounts(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		hold       time.Duration
+	}{
+		{"502 without Retry-After", http.StatusBadGateway, "", throttleHold},
+		{"504 without Retry-After", http.StatusGatewayTimeout, "", throttleHold},
+		{"503 with Retry-After", http.StatusServiceUnavailable, "300", 5 * time.Minute},
+		{"502 asking for a day", http.StatusBadGateway, strconv.Itoa(24 * 60 * 60), maxHold},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, clock := newDeliveryClient(t, Config{})
+			r := newReceiver(t, func(int) (int, string) { return tt.status, tt.retryAfter })
+			e, _ := createAt(t, c, "t", r.URL, AllEvents)
+			id := publish(t, c, "t", "a", nil)
+			if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, id).RunID)); err != nil {
+				t.Fatal(err)
+			}
+			got := endpointOf(t, c, e.ID)
+			if !got.HeldUntil.Equal(clock.Now().Add(tt.hold)) || got.FailingSince.IsZero() {
+				t.Errorf("%+v; want held for %v, and failing", got, tt.hold)
+			}
+		})
+	}
+}
+
+func TestAFailureWithoutRetryAfterHoldsNothing(t *testing.T) {
+	t.Parallel()
+	c, _ := newDeliveryClient(t, Config{})
+	r := newReceiver(t, always(http.StatusInternalServerError))
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	id := publish(t, c, "t", "a", nil)
+	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, id).RunID)); err != nil {
+		t.Fatal(err)
+	}
+	if got := endpointOf(t, c, e.ID); !got.HeldUntil.IsZero() {
+		t.Errorf("held until %v after a 500", got.HeldUntil)
+	}
+}
+
+// Answers to attempts in flight together: a shorter hold and a success after the longest
+// leave it as it is.
+func TestLaterAnswersNeitherShortenNorEndAHold(t *testing.T) {
+	t.Parallel()
+	c, clock := newDeliveryClient(t, Config{})
+	r := newReceiver(t, func(n int) (int, string) {
+		switch n {
+		case 1:
+			return http.StatusTooManyRequests, "600"
+		case 2:
+			return http.StatusTooManyRequests, "60"
+		}
+		return http.StatusOK, ""
+	})
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	requests := prepareAll(t, c, publish(t, c, "t", "a", nil), publish(t, c, "t", "a", nil), publish(t, c, "t", "a", nil))
+	for _, req := range requests {
+		postAndRecord(t, c, req)
+	}
+	if got := endpointOf(t, c, e.ID); !got.HeldUntil.Equal(clock.Now().Add(10 * time.Minute)) {
+		t.Errorf("held until %v, want the first answer's 10 minutes", got.HeldUntil)
+	}
+}
+
+func TestTestMessagesNeitherHoldNorWait(t *testing.T) {
+	t.Parallel()
+	c, clock := newDeliveryClient(t, Config{})
+	r := newReceiver(t, func(int) (int, string) { return http.StatusTooManyRequests, "120" })
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	test := func() {
+		t.Helper()
+		id, err := c.SendTest(t.Context(), "t", e.ID, "a", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, id).RunID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	test()
+	if got := endpointOf(t, c, e.ID); !got.HeldUntil.IsZero() {
+		t.Errorf("a test message's 429 held the endpoint until %v", got.HeldUntil)
+	}
+	if _, err := attemptOnce(t.Context(), c, RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID)); err != nil {
+		t.Fatal(err)
+	}
+	if got := endpointOf(t, c, e.ID); !got.HeldUntil.After(clock.Now()) {
+		t.Fatalf("held until %v, want the endpoint held", got.HeldUntil)
+	}
+	test()
+	if r.count() != 3 {
+		t.Errorf("%d requests, want the test message sent while the endpoint was held", r.count())
+	}
+}
+
+func TestANewURLEndsAHold(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, clock := newDeliveryClient(t, Config{})
+	e, _ := createAt(t, c, "t", "https://example.com/a", AllEvents)
+	if _, err := pool(t).Exec(ctx, "UPDATE "+c.Schema()+".endpoint SET held_until = $1", clock.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	same, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: e.URL, Description: "renamed", EventTypes: e.EventTypes})
+	if err != nil || !same.HeldUntil.Equal(clock.Now().Add(time.Hour)) {
+		t.Errorf("a change that kept the URL: %+v, %v; want it held still", same, err)
+	}
+	moved, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: "https://example.org/b", EventTypes: e.EventTypes})
+	if err != nil || !moved.HeldUntil.IsZero() {
+		t.Errorf("a new URL: %+v, %v; want it no longer held", moved, err)
+	}
+}
+
+func TestAnOldURLsAnswerHoldsNothing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c, _ := newDeliveryClient(t, Config{})
+	r := newReceiver(t, func(int) (int, string) { return http.StatusTooManyRequests, "120" })
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	req := prepareAll(t, c, publish(t, c, "t", "a", nil))[0]
+	if _, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: r.URL + "/new", EventTypes: e.EventTypes}); err != nil {
+		t.Fatal(err)
+	}
+	postAndRecord(t, c, req)
+	if got := endpointOf(t, c, e.ID); !got.HeldUntil.IsZero() {
+		t.Errorf("the old URL's 429 held the new one until %v", got.HeldUntil)
+	}
+}
+
+// An endpoint that answers 429 for ever is never disabled; its deliveries exhaust their
+// schedule as any other's.
+func TestA429ForEverExhaustsButNeverDisables(t *testing.T) {
+	t.Parallel()
+	var failed failedLog
+	c, clock := newDeliveryClient(t, Config{
+		DisableAfter: time.Hour,
+		Retry:        &webhooks.Retry{Schedule: []time.Duration{time.Hour, time.Hour, time.Hour}},
+		Hooks:        Hooks{OnFailed: failed.hook},
+	})
+	r := newReceiver(t, always(http.StatusTooManyRequests))
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	runUntilSettled(t, c, clock, publish(t, c, "t", "a", nil))
+	if got := endpointOf(t, c, e.ID); got.State != EndpointEnabled || !got.FailingSince.IsZero() {
+		t.Errorf("%+v after 3 hours of 429s; want enabled and not failing", got)
+	}
+	if got := failed.list(); len(got) != 1 || got[0].Failure != FailureExhausted || r.count() != 4 {
+		t.Errorf("OnFailed told %+v after %d requests; want exhausted after 4", got, r.count())
+	}
+}
+
+// A backlog sent to an endpoint that takes so many a minute, and throttles the rest until
+// the next, is delivered, its retries spent sparingly, as a queue would run it.
+func TestABacklogIsDeliveredToAThrottledEndpoint(t *testing.T) {
+	t.Parallel()
+	c, clock := newDeliveryClient(t, Config{DisableAfter: time.Minute})
+	const perMinute, backlog = 10, 60
+	var window time.Time
+	taken, throttled := 0, 0
+	r := newReceiver(t, func(int) (int, string) {
+		now := clock.Now()
+		if w := now.Truncate(time.Minute); !w.Equal(window) {
+			window, taken = w, 0
+		}
+		if taken == perMinute {
+			throttled++
+			return http.StatusTooManyRequests, strconv.Itoa(int(window.Add(time.Minute).Sub(now).Seconds()) + 1)
+		}
+		taken++
+		return http.StatusOK, ""
+	})
+	e, _ := createAt(t, c, "t", r.URL, AllEvents)
+	type run struct {
+		id RunID
+		at time.Time
+	}
+	var runs []run
+	for range backlog {
+		runs = append(runs, run{RunID(deliveryOf(t, c, publish(t, c, "t", "a", nil)).RunID), clock.Now()})
+	}
+	// Workers take what is due within the second, together: each prepares before any posts.
+	const workers = 20
+	for len(runs) > 0 {
+		slices.SortStableFunc(runs, func(a, b run) int { return a.at.Compare(b.at) })
+		if wait := runs[0].at.Sub(clock.Now()); wait > 0 {
+			clock.Advance(wait)
+		}
+		n := 0
+		for n < min(workers, len(runs)) && runs[n].at.Before(clock.Now().Add(time.Second)) {
+			n++
+		}
+		taken := make([]Prepared, n)
+		for i := range taken {
+			p, err := c.Prepare(t.Context(), runs[i].id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			taken[i] = p
+		}
+		var left []run
+		for i, p := range taken {
+			v := p.Next
+			if p.Kind == Post {
+				v = postAndRecord(t, c, p.Request)
+			}
+			if v.Kind != Done {
+				left = append(left, run{runs[i].id, clock.Now().Add(v.After)})
+			}
+		}
+		runs = append(left, runs[n:]...)
+	}
+	var delivered int
+	if err := pool(t).QueryRow(t.Context(), "SELECT count(*) FROM "+c.Schema()+".delivery WHERE status = 'delivered'").Scan(&delivered); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// The first burst's 10 over the limit, and a few as each minute's hold ends: 40 if all
+	// the held come back at once.
+	const mostThrottled = 30
+	t.Logf("%d delivered with %d throttled answers", delivered, throttled)
+	if delivered != backlog || throttled > mostThrottled {
+		t.Errorf("%d of %d delivered, after %d throttled answers; want all, after at most %d", delivered, backlog, throttled, mostThrottled)
+	}
+	if got := endpointOf(t, c, e.ID); got.State != EndpointEnabled {
+		t.Errorf("%+v; want enabled", got)
+	}
+}

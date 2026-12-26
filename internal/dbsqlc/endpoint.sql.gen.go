@@ -21,7 +21,7 @@ INSERT INTO /* TEMPLATE: schema */endpoint (
 )
 SELECT $1, $2, $3, $4, $5::text[], 'enabled', c.now, c.now, c.now
 FROM clock AS c
-RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision
+RETURNING id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision, held_until
 `
 
 type CreateEndpointParams struct {
@@ -56,6 +56,7 @@ func (q *Queries) CreateEndpoint(ctx context.Context, db DBTX, arg CreateEndpoin
 		&i.FailingSince,
 		&i.LastFailedAt,
 		&i.Revision,
+		&i.HeldUntil,
 	)
 	return i, err
 }
@@ -88,7 +89,7 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
     updated_at = CASE WHEN e.state = 'enabled' THEN c.now ELSE e.updated_at END
 FROM clock AS c
 WHERE e.id = $1 AND e.tenant = $2
-RETURNING e.id, e.tenant, e.url, e.description, e.event_types, e.state, e.state_changed_at, e.created_at, e.updated_at, e.failing_since, e.last_failed_at, e.revision
+RETURNING e.id, e.tenant, e.url, e.description, e.event_types, e.state, e.state_changed_at, e.created_at, e.updated_at, e.failing_since, e.last_failed_at, e.revision, e.held_until
 `
 
 type DisableEndpointParams struct {
@@ -114,6 +115,7 @@ func (q *Queries) DisableEndpoint(ctx context.Context, db DBTX, arg DisableEndpo
 		&i.FailingSince,
 		&i.LastFailedAt,
 		&i.Revision,
+		&i.HeldUntil,
 	)
 	return i, err
 }
@@ -130,7 +132,7 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
     updated_at = CASE WHEN e.state = 'enabled' THEN e.updated_at ELSE c.now END
 FROM clock AS c
 WHERE e.id = $1 AND e.tenant = $2
-RETURNING e.id, e.tenant, e.url, e.description, e.event_types, e.state, e.state_changed_at, e.created_at, e.updated_at, e.failing_since, e.last_failed_at, e.revision
+RETURNING e.id, e.tenant, e.url, e.description, e.event_types, e.state, e.state_changed_at, e.created_at, e.updated_at, e.failing_since, e.last_failed_at, e.revision, e.held_until
 `
 
 type EnableEndpointParams struct {
@@ -155,12 +157,13 @@ func (q *Queries) EnableEndpoint(ctx context.Context, db DBTX, arg EnableEndpoin
 		&i.FailingSince,
 		&i.LastFailedAt,
 		&i.Revision,
+		&i.HeldUntil,
 	)
 	return i, err
 }
 
 const getEndpoint = `-- name: GetEndpoint :one
-SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2
+SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision, held_until FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2
 `
 
 type GetEndpointParams struct {
@@ -184,12 +187,13 @@ func (q *Queries) GetEndpoint(ctx context.Context, db DBTX, arg GetEndpointParam
 		&i.FailingSince,
 		&i.LastFailedAt,
 		&i.Revision,
+		&i.HeldUntil,
 	)
 	return i, err
 }
 
 const listEndpoints = `-- name: ListEndpoints :many
-SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision FROM /* TEMPLATE: schema */endpoint
+SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision, held_until FROM /* TEMPLATE: schema */endpoint
 WHERE tenant = $1 AND id > $2
 ORDER BY id
 LIMIT $3
@@ -223,6 +227,7 @@ func (q *Queries) ListEndpoints(ctx context.Context, db DBTX, arg ListEndpointsP
 			&i.FailingSince,
 			&i.LastFailedAt,
 			&i.Revision,
+			&i.HeldUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -277,6 +282,7 @@ WITH clock AS (
 UPDATE /* TEMPLATE: schema */endpoint AS e SET
     failing_since = CASE WHEN e.url = $1 THEN e.failing_since END,
     last_failed_at = CASE WHEN e.url = $1 THEN e.last_failed_at END,
+    held_until = CASE WHEN e.url = $1 THEN e.held_until END,
     url = $1,
     description = $2,
     event_types = $3::text[],
@@ -284,7 +290,7 @@ UPDATE /* TEMPLATE: schema */endpoint AS e SET
     updated_at = c.now
 FROM clock AS c
 WHERE e.id = $4 AND e.tenant = $5
-RETURNING e.id, e.tenant, e.url, e.description, e.event_types, e.state, e.state_changed_at, e.created_at, e.updated_at, e.failing_since, e.last_failed_at, e.revision
+RETURNING e.id, e.tenant, e.url, e.description, e.event_types, e.state, e.state_changed_at, e.created_at, e.updated_at, e.failing_since, e.last_failed_at, e.revision, e.held_until
 `
 
 type UpdateEndpointParams struct {
@@ -320,6 +326,7 @@ func (q *Queries) UpdateEndpoint(ctx context.Context, db DBTX, arg UpdateEndpoin
 		&i.FailingSince,
 		&i.LastFailedAt,
 		&i.Revision,
+		&i.HeldUntil,
 	)
 	return i, err
 }

@@ -29,7 +29,7 @@ WITH clock AS (
 )
 SELECT
     d.id, d.status, d.attempts, d.round_base, d.next_attempt_at, d.posted_at, d.unrecorded, d.faulting_since,
-    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision,
+    e.id AS endpoint_id, e.tenant, e.url, e.state AS endpoint_state, e.revision AS endpoint_revision, e.held_until,
     m.id AS message_id, m.event_type, m.body, m.test,
     c.now::timestamptz AS now
 FROM /* TEMPLATE: schema */delivery AS d
@@ -114,6 +114,11 @@ RETURNING coalesce(
     e.failing_since <= sqlc.arg('now')::timestamptz - sqlc.narg('disable_after')::interval, false
 )::boolean AS overdue,
 coalesce(o.failing_since IS NULL OR o.last_failed_at < sqlc.arg('now')::timestamptz - sqlc.arg('quiet')::interval, false)::boolean AS started;
+
+-- name: HoldEndpoint :exec
+-- Holds the endpoint until the time given, or later if it is held so already.
+UPDATE /* TEMPLATE: schema */endpoint SET held_until = greatest(held_until, @until::timestamptz)
+WHERE id = @id AND revision = @seen;
 
 -- name: DisableEndpointFor :one
 -- herald's own disabling, of an endpoint still enabled and unchanged; no row otherwise.

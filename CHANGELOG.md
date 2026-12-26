@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `herald`: an endpoint that throttles, answering 429, 502 or 504, or that answers with a
+  `Retry-After`, is held: its other deliveries wait, uncounted, until then, and come back
+  over as long again so a backlog doesn't return at once. A hold lasts as long as
+  `Retry-After` asks, to an hour, or 30 seconds without one; `Endpoint.HeldUntil` says
+  until when. Before, only the delivery that was answered waited. A 429 no longer counts
+  towards disabling the endpoint, so one that answers 429 for ever is never disabled,
+  though its deliveries still exhaust their schedule. Test messages neither hold nor wait,
+  and a new URL ends a hold. Migration 007 adds the column.
 - `herald`: herald's own faults, such as its Sealer, `StillWanted` or database failing,
   are waited out for `Config.FaultLimit` (24 hours), counted from the first until an
   attempt is recorded, so an outage shorter than that delivers late rather than never.

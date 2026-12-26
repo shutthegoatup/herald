@@ -90,8 +90,12 @@ type Endpoint struct {
 	// FailingSince is when the endpoint's current run of failed attempts began; zero while
 	// its latest attempt succeeded.
 	FailingSince time.Time
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	// HeldUntil is when the endpoint's latest throttled answer, or Retry-After, lets herald
+	// send it more; until then its deliveries wait, uncounted. Zero, or past, while it
+	// isn't held. A test message isn't held.
+	HeldUntil time.Time
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // EndpointInput is what the application sets on an endpoint.
@@ -306,8 +310,13 @@ func endpointFrom(row dbsqlc.Endpoint) Endpoint {
 	if row.FailingSince != nil {
 		failingSince = *row.FailingSince
 	}
+	var heldUntil time.Time
+	if row.HeldUntil != nil {
+		heldUntil = *row.HeldUntil
+	}
 	return Endpoint{
 		FailingSince:   failingSince,
+		HeldUntil:      heldUntil,
 		ID:             EndpointID(row.ID),
 		Tenant:         Tenant(row.Tenant),
 		URL:            row.Url,
