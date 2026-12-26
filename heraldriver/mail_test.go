@@ -1,0 +1,101 @@
+package heraldriver
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivermigrate"
+
+	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/internal/heraldtest"
+)
+
+func TestMailConformance(t *testing.T) { heraldtest.RunMail(t, mailHarness{}) }
+
+type mailHarness struct{}
+
+type mailQueue struct {
+	*Queue
+	pool   *pgxpool.Pool
+	schema string
+}
+
+func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQueue {
+	t.Helper()
+	schema := heraldtest.Schema(t, "herald_river")
+	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: heraldtest.Quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Migrate(t.Context(), rivermigrate.DirectionUp, nil); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Schema: schema, Logger: heraldtest.Quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mailQueue{Queue: NewEmail(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond}), pool: pool, schema: schema}
+}
+
+func (mailQueue) Prepare(testing.TB, *herald.Mailer) {}
+
+func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() {
+	t.Helper()
+	workers := river.NewWorkers()
+	if err := q.Register(workers, m); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{
+		Schema:               q.schema,
+		Logger:               heraldtest.Quiet,
+		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}},
+		Workers:              workers,
+		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob()},
+		FetchCooldown:        time.Millisecond,
+		FetchPollInterval:    2 * time.Millisecond,
+		JobTimeout:           q.timeout,
+		RescueStuckJobsAfter: Config{Timeout: q.timeout}.RescueAfter(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithoutCancel(t.Context())
+	if err := rc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			stop, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if err := rc.Stop(stop); err != nil {
+				t.Errorf("stopping River: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// One River client can work a Client's attempts and a Mailer's sends together.
+func TestAClientAndAMailerRegisterTogether(t *testing.T) {
+	t.Parallel()
+	workers := river.NewWorkers()
+	if err := New(nil, Config{}).Register(workers, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewEmail(nil, Config{}).Register(workers, nil); err != nil {
+		t.Errorf("registering a Mailer's workers beside a Client's: %v", err)
+	}
+	if New(nil, Config{}).SweepJob() == nil || NewEmail(nil, Config{}).queue != "herald_email" {
+		t.Error("the email queue isn't apart")
+	}
+}

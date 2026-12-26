@@ -3,6 +3,10 @@ package heraldriver_test
 import (
 	"context"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -19,7 +23,8 @@ func (keyRing) Seal(context.Context, herald.SecretOwner, string) (string, error)
 func (keyRing) Open(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
 
 func Example() {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	pool, err := pgxpool.New(ctx, "postgres://localhost/app")
 	if err != nil {
 		log.Fatal(err)
@@ -49,9 +54,19 @@ func Example() {
 		log.Fatal(err)
 	}
 	rc.PeriodicJobs().Add(queue.SweepJob())
-	if err := rc.Start(ctx); err != nil {
+	// River stops at once, cancelling running jobs, when Start's context ends: start it on
+	// one that doesn't, and Stop it on SIGINT or SIGTERM, letting running attempts finish.
+	if err := rc.Start(context.WithoutCancel(ctx)); err != nil {
 		log.Fatal(err)
 	}
+	defer func() {
+		<-ctx.Done()
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := rc.Stop(stopCtx); err != nil {
+			log.Fatal(err)
+		}
+	}()
 
 	// Publish in the transaction that makes the change.
 	tx, err := pool.Begin(ctx)

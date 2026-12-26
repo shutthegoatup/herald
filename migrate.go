@@ -61,19 +61,21 @@ type Migration struct {
 // Migrations returns the steps Migrate applies to an empty database, for a host that runs
 // its DDL through its own tooling. Run each in a transaction, in order; Migrate then finds
 // the work done.
-func (c *Client) Migrations() ([]Migration, error) {
+func (c *Client) Migrations() ([]Migration, error) { return schemaMigrations(c.schema, c.sql) }
+
+func schemaMigrations(schemaName string, sql *schemaSQL) ([]Migration, error) {
 	all, err := migrations()
 	if err != nil {
 		return nil, err
 	}
-	schema := pgx.Identifier{c.schema}.Sanitize()
+	schema := pgx.Identifier{schemaName}.Sanitize()
 	out := make([]Migration, len(all))
 	for i, m := range all {
 		var b strings.Builder
 		if i == 0 {
 			fmt.Fprintf(&b, "%s;\n\n%s;\n\n", createSchema(schema), createMigrationTable(schema))
 		}
-		b.WriteString(strings.TrimSpace(c.sql.rewrite(m.sql)))
+		b.WriteString(strings.TrimSpace(sql.rewrite(m.sql)))
 		fmt.Fprintf(&b, "\n\nINSERT INTO %s.migration (version) VALUES (%d);\n", schema, m.version)
 		out[i] = Migration{Version: m.version, SQL: b.String()}
 	}
@@ -83,14 +85,16 @@ func (c *Client) Migrations() ([]Migration, error) {
 // Migrate creates or upgrades herald's schema. Racing calls are safe: one migrates and the rest find the work
 // done. It returns ErrSchemaVersion if the schema is newer than this version of herald
 // knows.
-func (c *Client) Migrate(ctx context.Context) error {
+func (c *Client) Migrate(ctx context.Context) error { return migrate(ctx, c.db, c.schema, c.sql) }
+
+func migrate(ctx context.Context, db DB, schemaName string, sql *schemaSQL) error {
 	all, err := migrations()
 	if err != nil {
 		return err
 	}
-	schema := pgx.Identifier{c.schema}.Sanitize()
-	return c.inTx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "herald.migrate."+c.schema); err != nil {
+	schema := pgx.Identifier{schemaName}.Sanitize()
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "herald.migrate."+schemaName); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, createSchema(schema)); err != nil {
@@ -104,10 +108,10 @@ func (c *Client) Migrate(ctx context.Context) error {
 			return err
 		}
 		if current > len(all) {
-			return fmt.Errorf("%w: schema %q is at version %d, this herald knows %d", ErrSchemaVersion, c.schema, current, len(all))
+			return fmt.Errorf("%w: schema %q is at version %d, this herald knows %d", ErrSchemaVersion, schemaName, current, len(all))
 		}
 		for _, m := range all[current:] {
-			if _, err := tx.Exec(ctx, c.sql.rewrite(m.sql)); err != nil {
+			if _, err := tx.Exec(ctx, sql.rewrite(m.sql)); err != nil {
 				return fmt.Errorf("herald: migration %d: %w", m.version, err)
 			}
 			if _, err := tx.Exec(ctx, "INSERT INTO "+schema+".migration (version) VALUES ($1)", m.version); err != nil {

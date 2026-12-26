@@ -75,6 +75,22 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 // Declare creates the queue and its dead-letter queue, or updates them, for the client's
 // schedule. Run it after migrating drover, and again when the schedule changes.
 func (q *Queue) Declare(ctx context.Context, c *herald.Client) error {
+	return q.declare(ctx, c.MaxAttempts(), -1, 0)
+}
+
+// DeclareEmail creates or updates the queue and its dead-letter queue for a Mailer's
+// sends, as Declare does for a Client's attempts. Give the Mailer its own Queue, by
+// Config.Queue: a Client's and a Mailer's runs can't share one. rateLimit and ratePeriod
+// bound the sends that start across every worker, as the relay's own limit asks, such as
+// 10 a second; rateLimit 0 is no limit. A held relay's waits count as starts.
+func (q *Queue) DeclareEmail(ctx context.Context, m *herald.Mailer, rateLimit int, ratePeriod time.Duration) error {
+	if rateLimit <= 0 {
+		rateLimit, ratePeriod = -1, 0
+	}
+	return q.declare(ctx, m.MaxAttempts(), rateLimit, ratePeriod)
+}
+
+func (q *Queue) declare(ctx context.Context, maxAttempts, rateLimit int, ratePeriod time.Duration) error {
 	// What herald relies on is set here, not left to the application's queue defaults: a
 	// time limit would cut an endpoint short as herald's fault, never the endpoint's; a long
 	// lease or retry delay would leave a dead worker's delivery for as long; a limit on what
@@ -93,10 +109,9 @@ func (q *Queue) Declare(ctx context.Context, c *herald.Client) error {
 	if err := q.drover.DeclareQueue(ctx, q.abandoned(), pinned(drover.QueueConfig{MaxAttempts: crashAllowance})); err != nil {
 		return err
 	}
-	return q.drover.DeclareQueue(ctx, q.name, pinned(drover.QueueConfig{
-		MaxAttempts: c.MaxAttempts() + crashAllowance,
-		DeadLetter:  q.abandoned(),
-	}))
+	cfg := pinned(drover.QueueConfig{MaxAttempts: maxAttempts + crashAllowance, DeadLetter: q.abandoned()})
+	cfg.RateLimit, cfg.RatePeriod = rateLimit, ratePeriod
+	return q.drover.DeclareQueue(ctx, q.name, cfg)
 }
 
 // Register has the worker run d's attempts and fail what drover gives up on. d is a

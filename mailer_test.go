@@ -1,0 +1,619 @@
+package herald
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/shutthegoatup/herald/email"
+)
+
+// scriptedSender answers each send with the next of its answers, or Accepted when they run
+// out, and keeps what it was sent.
+type scriptedSender struct {
+	mu      sync.Mutex
+	answers []func(ctx context.Context) email.Result
+	sent    []email.Message
+}
+
+func (s *scriptedSender) Send(ctx context.Context, m email.Message) email.Result {
+	s.mu.Lock()
+	s.sent = append(s.sent, m)
+	var answer func(context.Context) email.Result
+	if len(s.answers) > 0 {
+		answer, s.answers = s.answers[0], s.answers[1:]
+	}
+	s.mu.Unlock()
+	if answer == nil {
+		return email.Result{Outcome: email.Accepted, Code: 250, Response: "2.0.0 OK"}
+	}
+	return answer(ctx)
+}
+
+func (s *scriptedSender) then(answers ...email.Result) *scriptedSender {
+	for _, r := range answers {
+		s.answers = append(s.answers, func(context.Context) email.Result { return r })
+	}
+	return s
+}
+
+func (s *scriptedSender) sends() []email.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]email.Message(nil), s.sent...)
+}
+
+type mailerLog struct {
+	mu              sync.Mutex
+	failed, unknown []EmailOutcome
+	held            []Relay
+	recovered       int
+}
+
+func (l *mailerLog) hooks() MailerHooks {
+	return MailerHooks{
+		OnFailed: func(_ context.Context, _ pgx.Tx, e EmailOutcome) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.failed = append(l.failed, e)
+			return nil
+		},
+		OnUnknown: func(_ context.Context, _ pgx.Tx, e EmailOutcome) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.unknown = append(l.unknown, e)
+			return nil
+		},
+		OnRelayHeld: func(_ context.Context, _ pgx.Tx, r Relay) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.held = append(l.held, r)
+			return nil
+		},
+		OnRelayRecovered: func(context.Context, pgx.Tx) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.recovered++
+			return nil
+		},
+	}
+}
+
+type mailerTest struct {
+	*Mailer
+	queue  *fakeQueue
+	sender *scriptedSender
+	clock  *testClock
+	log    *mailerLog
+}
+
+func newMailer(t testing.TB, cfg MailerConfig) mailerTest {
+	t.Helper()
+	p := pool(t)
+	mt := mailerTest{queue: &fakeQueue{}, sender: &scriptedSender{}, clock: &testClock{now: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}, log: &mailerLog{}}
+	if cfg.Schema == "" {
+		cfg.Schema = fmt.Sprintf("herald_test_%x", rand.Uint64())
+	}
+	cfg.Queue, cfg.Now, cfg.Logger = mt.queue, mt.clock.Now, quiet
+	if cfg.Sender == nil {
+		cfg.Sender = mt.sender
+	}
+	if cfg.Hooks.OnFailed == nil {
+		cfg.Hooks = mt.log.hooks()
+	}
+	m, err := NewMailer(p, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := p.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+cfg.Schema+" CASCADE"); err != nil {
+			t.Errorf("dropping schema: %v", err)
+		}
+	})
+	if err := m.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mt.Mailer = m
+	return mt
+}
+
+func letter(to string) email.Message {
+	return email.Message{From: "Alerts <alerts@example.com>", To: to, Subject: "Disk full", Text: "The disk is full."}
+}
+
+func (mt mailerTest) send(t testing.TB, to string, opts SendOptions) (EmailID, RunID) {
+	t.Helper()
+	before := len(mt.queue.queued())
+	id, err := mt.Send(t.Context(), "acme", letter(to), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := mt.queue.queued()
+	if len(runs) != before+1 {
+		t.Fatalf("Send queued %d runs, want 1", len(runs)-before)
+	}
+	return id, runs[len(runs)-1]
+}
+
+func (mt mailerTest) attempt(t testing.TB, ctx context.Context, run RunID) Next {
+	t.Helper()
+	next, err := mt.Attempt(ctx, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func (mt mailerTest) get(t testing.TB, id EmailID) Email {
+	t.Helper()
+	e, err := mt.GetEmail(t.Context(), "acme", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestAnAcceptedEmailIsSentOnceWithItsID(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	id, run := mt.send(t, "Ada <Ada@Example.org>", SendOptions{})
+	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || next.Err != nil {
+		t.Fatalf("next = %+v, want done", next)
+	}
+	sent := mt.sender.sends()
+	if len(sent) != 1 || sent[0].ID != id.String() || sent[0].To != "Ada <Ada@Example.org>" {
+		t.Fatalf("sent %+v, want the email once with its ID", sent)
+	}
+	e := mt.get(t, id)
+	if e.State != EmailAccepted || e.Recipient != "ada@example.org" || e.Attempts != 1 || e.Sending || e.AcceptedAt.IsZero() || e.Response != "2.0.0 OK" {
+		t.Errorf("email = %+v, want accepted to ada@example.org", e)
+	}
+	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || len(mt.sender.sends()) != 1 {
+		t.Errorf("running again: %+v, %d sends; want done, nothing sent again", next, len(mt.sender.sends()))
+	}
+}
+
+func TestSendCommitsWithTheCaller(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	tx, err := pool(t).Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := mt.With(tx).Send(t.Context(), "acme", letter("ada@example.org"), SendOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mt.GetEmail(t.Context(), "acme", id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("after a rollback: %v, want ErrNotFound", err)
+	}
+}
+
+func TestAnEmailThatCantBeSentIsRefusedAtSend(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	if _, err := mt.Send(t.Context(), "acme", letter("not an address"), SendOptions{}); !errors.Is(err, email.ErrMessage) {
+		t.Errorf("Send = %v, want email.ErrMessage", err)
+	}
+	if _, err := mt.Send(t.Context(), "", letter("ada@example.org"), SendOptions{}); !errors.Is(err, ErrInvalidTenant) {
+		t.Errorf("Send = %v, want ErrInvalidTenant", err)
+	}
+	if n := len(mt.queue.queued()); n != 0 {
+		t.Errorf("%d runs queued, want none", n)
+	}
+}
+
+// A run that finds a send marked with no outcome, as after a worker died mid-send, never
+// sends it again: the relay may have taken it.
+func TestASendMarkedAndNeverRecordedBecomesUnknownAndIsNotSentAgain(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	if _, err := pool(t).Exec(t.Context(), "UPDATE "+mt.schema+".email SET sending_at = $1", mt.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	next := mt.attempt(t, t.Context(), run)
+	if next.Kind != Wait || next.After <= 0 {
+		t.Fatalf("while the send may still be under way: %+v, want a wait", next)
+	}
+	mt.clock.Advance(next.After)
+	if next := mt.attempt(t, t.Context(), run); next.Kind != Done {
+		t.Fatalf("after: %+v, want done", next)
+	}
+	if len(mt.sender.sends()) != 0 {
+		t.Errorf("sent %d times, want never", len(mt.sender.sends()))
+	}
+	if e := mt.get(t, id); e.State != EmailUnknown || !e.Sending {
+		t.Errorf("email = %+v, want unknown, its mark kept", e)
+	}
+	if len(mt.log.unknown) != 1 || mt.log.unknown[0].ID != id {
+		t.Errorf("OnUnknown told of %+v, want the email once", mt.log.unknown)
+	}
+}
+
+// A send that answers after a run took it for lost is recorded: the answer is better than
+// the guess.
+func TestALateAnswerReplacesAnInferredUnknown(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	sending, release := make(chan struct{}), make(chan struct{})
+	mt.sender.answers = []func(context.Context) email.Result{func(context.Context) email.Result {
+		close(sending)
+		<-release
+		return email.Result{Outcome: email.Accepted, Code: 250}
+	}}
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	done := make(chan Next)
+	go func() {
+		next, _ := mt.Attempt(t.Context(), run)
+		done <- next
+	}()
+	<-sending
+	mt.clock.Advance(mt.sendLimit + mt.grace + sendSlack)
+	mt.attempt(t, t.Context(), run)
+	if e := mt.get(t, id); e.State != EmailUnknown {
+		t.Fatalf("email = %+v, want unknown while its send is out", e)
+	}
+	close(release)
+	if next := <-done; next.Kind != Done {
+		t.Errorf("next = %+v, want done", next)
+	}
+	if e := mt.get(t, id); e.State != EmailAccepted || e.Sending {
+		t.Errorf("email = %+v, want accepted", e)
+	}
+}
+
+func TestADeferredEmailFollowsTheRetriesThenIsExhausted(t *testing.T) {
+	t.Parallel()
+	retry := []time.Duration{time.Minute, time.Hour}
+	mt := newMailer(t, MailerConfig{Retry: retry})
+	deferred := email.Result{Outcome: email.Deferred, Step: email.StepEnvelope, Code: 451, Err: errors.New("try later")}
+	mt.sender.then(deferred, deferred, deferred)
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	for i, wait := range retry {
+		next := mt.attempt(t, t.Context(), run)
+		if next.Kind != Retry || next.After != wait {
+			t.Fatalf("send %d: %+v, want a retry after %v", i+1, next, wait)
+		}
+		if early := mt.attempt(t, t.Context(), run); early.Kind != Wait || len(mt.sender.sends()) != i+1 {
+			t.Fatalf("before it is due: %+v, want a wait and no send", early)
+		}
+		mt.clock.Advance(wait)
+	}
+	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || next.Err == nil {
+		t.Fatalf("last: %+v, want done with why", next)
+	}
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailExhausted || e.Attempts != 3 || e.Code != 451 || e.Step != email.StepEnvelope {
+		t.Errorf("email = %+v, want failed as exhausted after 3", e)
+	}
+	if len(mt.log.failed) != 1 || mt.log.failed[0].Failure != EmailExhausted {
+		t.Errorf("OnFailed told of %+v, want it exhausted", mt.log.failed)
+	}
+}
+
+// A relay that can't be logged in to is the same for every email: it is held, every email
+// waits uncounted, and the application hears once.
+func TestARelayFaultHoldsEveryEmailUncountedAndIsToldOnce(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	login := email.Result{Outcome: email.Refused, Step: email.StepLogin, Code: 535, Err: errors.New("authentication failed")}
+	mt.sender.then(login, login)
+	first, run1 := mt.send(t, "ada@example.org", SendOptions{})
+	_, run2 := mt.send(t, "grace@example.org", SendOptions{})
+	next := mt.attempt(t, t.Context(), run1)
+	if next.Kind != Wait || next.After < relayHold || next.After > 2*relayHold {
+		t.Fatalf("next = %+v, want a wait of the hold, spread", next)
+	}
+	if held := mt.attempt(t, t.Context(), run2); held.Kind != Wait || len(mt.sender.sends()) != 1 {
+		t.Fatalf("another email while held: %+v after %d sends; want a wait, unsent", held, len(mt.sender.sends()))
+	}
+	r, err := mt.Relay(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.HeldUntil.IsZero() || r.Holds != 1 || r.Err == "" {
+		t.Errorf("relay = %+v, want held once with why", r)
+	}
+	mt.clock.Advance(relayHold)
+	if next := mt.attempt(t, t.Context(), run1); next.Kind != Wait || next.After < 2*relayHold {
+		t.Errorf("held again: %+v, want a longer hold", next)
+	}
+	if len(mt.log.held) != 1 {
+		t.Errorf("OnRelayHeld told %d times, want once a spell", len(mt.log.held))
+	}
+	mt.clock.Advance(2 * relayHold)
+	if next := mt.attempt(t, t.Context(), run1); next.Kind != Done {
+		t.Fatalf("once the relay accepts: %+v, want done", next)
+	}
+	if e := mt.get(t, first); e.State != EmailAccepted || e.Attempts != 1 {
+		t.Errorf("email = %+v, want accepted, the held sends uncounted", e)
+	}
+	if r, _ := mt.Relay(t.Context()); r.Holds != 0 || mt.log.recovered != 1 {
+		t.Errorf("relay = %+v, recovered %d; want its holds reset, told once", r, mt.log.recovered)
+	}
+}
+
+func TestARejectedAddressIsSuppressedOnlyWhenTheAddressIsAtFault(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	mt.sender.then(
+		email.Result{Outcome: email.Rejected, Step: email.StepEnvelope, Code: 550, Status: email.Status{Class: 5, Subject: 7, Detail: 1}, Err: errors.New("relaying denied")},
+		email.Result{Outcome: email.Rejected, Step: email.StepEnvelope, Code: 550, Status: email.Status{Class: 5, Subject: 1, Detail: 1}, Err: errors.New("no such user")},
+	)
+	policy, run := mt.send(t, "ada@example.org", SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	if _, err := mt.Suppression(t.Context(), "ada@example.org"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("after a policy refusal: %v, want no suppression", err)
+	}
+	if e := mt.get(t, policy); e.State != EmailFailed || e.Failure != EmailRejected {
+		t.Errorf("email = %+v, want rejected", e)
+	}
+	gone, run := mt.send(t, "ada@example.org", SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	s, err := mt.Suppression(t.Context(), "ADA@example.org")
+	if err != nil || s.Reason != SuppressedRejected || s.Email != gone {
+		t.Fatalf("suppression = %+v, %v; want rejected by the email", s, err)
+	}
+	suppressed, run := mt.send(t, "Ada@Example.org", SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	if e := mt.get(t, suppressed); e.State != EmailFailed || e.Failure != EmailSuppressed || len(mt.sender.sends()) != 2 {
+		t.Errorf("email = %+v after %d sends, want suppressed, unsent", e, len(mt.sender.sends()))
+	}
+	if err := mt.Unsuppress(t.Context(), "ada@example.org"); err != nil {
+		t.Fatal(err)
+	}
+	again, run := mt.send(t, "ada@example.org", SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	if e := mt.get(t, again); e.State != EmailAccepted {
+		t.Errorf("after Unsuppress: %+v, want accepted", e)
+	}
+}
+
+func TestPermanentAnswersFailAtOnce(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		res  email.Result
+		want EmailFailure
+	}{
+		{email.Result{Outcome: email.Refused, Step: email.StepMessage, Code: 554, Err: errors.New("content")}, EmailRefused},
+		{email.Result{Outcome: email.Invalid, Err: email.ErrMessage}, EmailInvalid},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		mt.sender.then(tt.res)
+		id, run := mt.send(t, "ada@example.org", SendOptions{})
+		if next := mt.attempt(t, t.Context(), run); next.Kind != Done || next.Err == nil {
+			t.Errorf("%v: next = %+v, want done with why", tt.want, next)
+		}
+		if e := mt.get(t, id); e.State != EmailFailed || e.Failure != tt.want {
+			t.Errorf("email = %+v, want failed as %v", e, tt.want)
+		}
+	}
+}
+
+func TestAnUnknownAnswerIsNeverSentAgain(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	mt.sender.then(email.Result{Outcome: email.Unknown, Step: email.StepMessage, Err: errors.New("connection lost")})
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	mt.clock.Advance(24 * time.Hour)
+	mt.attempt(t, t.Context(), run)
+	if e := mt.get(t, id); e.State != EmailUnknown || len(mt.sender.sends()) != 1 || len(mt.log.unknown) != 1 {
+		t.Errorf("email = %+v after %d sends, %d told; want unknown, sent once, told once", e, len(mt.sender.sends()), len(mt.log.unknown))
+	}
+}
+
+func TestAnEmailHeldPastItsNotAfterExpiresUnsent(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	mt.sender.then(email.Result{Outcome: email.Deferred, Step: email.StepConnect, Err: errors.New("unreachable")})
+	id, run := mt.send(t, "ada@example.org", SendOptions{NotAfter: mt.clock.Now().Add(10 * time.Second)})
+	mt.attempt(t, t.Context(), run)
+	mt.clock.Advance(time.Hour)
+	mt.attempt(t, t.Context(), run)
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailExpired || len(mt.sender.sends()) != 1 {
+		t.Errorf("email = %+v after %d sends, want expired", e, len(mt.sender.sends()))
+	}
+}
+
+// A run whose context has ended, as when its worker is shutting down, sends nothing and
+// waits to run again.
+func TestAShutdownBeforeTheSendSendsNothing(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	next, err := mt.Attempt(ctx, run)
+	if err == nil && (next.Kind != Wait || next.After != 0) {
+		t.Errorf("next = %+v, want a wait", next)
+	}
+	if len(mt.sender.sends()) != 0 {
+		t.Errorf("sent %d times, want none", len(mt.sender.sends()))
+	}
+	if e := mt.get(t, id); e.State != EmailQueued || e.Sending {
+		t.Errorf("email = %+v, want queued, no mark", e)
+	}
+	if r, _ := mt.Relay(t.Context()); r.Holds != 0 {
+		t.Errorf("relay = %+v, want a shutdown to hold nothing", r)
+	}
+	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || mt.get(t, id).State != EmailAccepted {
+		t.Errorf("run again: %+v, want accepted", next)
+	}
+}
+
+// sendTaking is an answer that takes d, unless its context ends first.
+func sendTaking(d time.Duration, started chan<- struct{}) func(context.Context) email.Result {
+	return func(ctx context.Context) email.Result {
+		close(started)
+		select {
+		case <-time.After(d):
+			return email.Result{Outcome: email.Accepted, Code: 250}
+		case <-ctx.Done():
+			return email.Result{Outcome: email.Unknown, Step: email.StepMessage, Err: ctx.Err()}
+		}
+	}
+}
+
+// A shutdown during a send gives it ShutdownGrace to finish, and its answer is recorded
+// though the run's context has ended.
+func TestAShutdownDuringASendLetsItFinish(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{ShutdownGrace: 2 * time.Second})
+	started := make(chan struct{})
+	mt.sender.answers = []func(context.Context) email.Result{sendTaking(200*time.Millisecond, started)}
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		<-started
+		cancel()
+	}()
+	if next, err := mt.Attempt(ctx, run); err != nil || next.Kind != Done {
+		t.Fatalf("Attempt = %+v, %v; want done", next, err)
+	}
+	if e := mt.get(t, id); e.State != EmailAccepted {
+		t.Errorf("email = %+v, want accepted", e)
+	}
+}
+
+func TestAShutdownGraceRunsOutAndTheSendIsUnknown(t *testing.T) {
+	t.Parallel()
+	for name, grace := range map[string]time.Duration{"a short grace": 100 * time.Millisecond, "no grace": -1} {
+		mt := newMailer(t, MailerConfig{ShutdownGrace: grace})
+		started := make(chan struct{})
+		mt.sender.answers = []func(context.Context) email.Result{sendTaking(time.Minute, started)}
+		id, run := mt.send(t, "ada@example.org", SendOptions{})
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			<-started
+			cancel()
+		}()
+		start := time.Now()
+		if _, err := mt.Attempt(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 10*time.Second {
+			t.Errorf("%s: the send took %v after the shutdown", name, took)
+		}
+		if e := mt.get(t, id); e.State != EmailUnknown {
+			t.Errorf("%s: email = %+v, want unknown", name, e)
+		}
+	}
+}
+
+func TestAbandoningSettlesByWhetherItWasSent(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	unsent, run1 := mt.send(t, "ada@example.org", SendOptions{})
+	marked, run2 := mt.send(t, "grace@example.org", SendOptions{})
+	if _, err := pool(t).Exec(t.Context(), "UPDATE "+mt.schema+".email SET sending_at = $1 WHERE id = $2", mt.clock.Now(), marked); err != nil {
+		t.Fatal(err)
+	}
+	if err := mt.Abandon(t.Context(), run1, run2, run1); err != nil {
+		t.Fatal(err)
+	}
+	if e := mt.get(t, unsent); e.State != EmailFailed || e.Failure != EmailAbandoned {
+		t.Errorf("unsent = %+v, want abandoned", e)
+	}
+	if e := mt.get(t, marked); e.State != EmailUnknown {
+		t.Errorf("marked = %+v, want unknown", e)
+	}
+	if len(mt.log.failed) != 1 || len(mt.log.unknown) != 1 {
+		t.Errorf("told of %d failed and %d unknown, want one each", len(mt.log.failed), len(mt.log.unknown))
+	}
+}
+
+func TestPruneKeepsQueuedEmails(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{Retention: time.Hour})
+	sent, run := mt.send(t, "ada@example.org", SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	queued, _ := mt.send(t, "grace@example.org", SendOptions{})
+	mt.clock.Advance(2 * time.Hour)
+	p, err := mt.Prune(t.Context(), 0)
+	if err != nil || p.Emails != 1 {
+		t.Fatalf("Prune = %+v, %v; want one", p, err)
+	}
+	if _, err := mt.GetEmail(t.Context(), "acme", sent); !errors.Is(err, ErrNotFound) {
+		t.Errorf("sent: %v, want pruned", err)
+	}
+	if mt.get(t, queued).State != EmailQueued {
+		t.Error("the queued email was pruned")
+	}
+}
+
+func TestSuppressingByHand(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	if err := mt.Suppress(t.Context(), "Ada <ADA@example.org>", "asked"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := mt.Suppression(t.Context(), "ada@example.org")
+	if err != nil || s.Reason != SuppressedManual || s.Detail != "asked" {
+		t.Errorf("suppression = %+v, %v; want manual", s, err)
+	}
+	if err := mt.Suppress(t.Context(), "nobody", ""); !errors.Is(err, ErrInvalidAddress) {
+		t.Errorf("Suppress(nobody) = %v, want ErrInvalidAddress", err)
+	}
+	if err := mt.Unsuppress(t.Context(), "grace@example.org"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Unsuppress of one not suppressed = %v, want ErrNotFound", err)
+	}
+}
+
+// cancelOnMark is a DB whose transactions call cancel once the send's mark is written: a
+// shutdown that comes between the mark and the send.
+type cancelOnMark struct {
+	DB
+	cancel context.CancelFunc
+}
+
+func (d cancelOnMark) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := d.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return markTx{Tx: tx, cancel: d.cancel}, nil
+}
+
+type markTx struct {
+	pgx.Tx
+	cancel context.CancelFunc
+}
+
+func (t markTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	tag, err := t.Tx.Exec(ctx, sql, args...)
+	if strings.Contains(sql, "SET sending_at = ") {
+		t.cancel()
+	}
+	return tag, err
+}
+
+func (t markTx) Commit(ctx context.Context) error { return t.Tx.Commit(context.WithoutCancel(ctx)) }
+
+func TestAShutdownAfterTheMarkSendsNothing(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	ctx, cancel := context.WithCancel(t.Context())
+	next, err := mt.With(cancelOnMark{DB: pool(t), cancel: cancel}).Attempt(ctx, run)
+	if err != nil || next.Kind != Wait {
+		t.Fatalf("Attempt = %+v, %v; want a wait", next, err)
+	}
+	if len(mt.sender.sends()) != 0 {
+		t.Errorf("sent %d times after the shutdown, want none", len(mt.sender.sends()))
+	}
+	if e := mt.get(t, id); e.State != EmailQueued || e.Sending {
+		t.Errorf("email = %+v, want queued, its mark cleared", e)
+	}
+}
