@@ -229,7 +229,8 @@ func (c *Client) ListEndpoints(ctx context.Context, tenant Tenant, after Endpoin
 // forgotten, and each delivery that failed at the old URL and is still to be retried starts
 // its schedule again, in a new run, five hundred a minute. Those are started after the
 // update commits: if that fails, the update stands, with the error, and the rest keep their
-// schedules.
+// schedules. In a client bound to a transaction by With, all of it is the caller's to
+// commit.
 func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointID, in EndpointInput) (Endpoint, error) {
 	if !tenant.valid() {
 		return Endpoint{}, ErrNotFound

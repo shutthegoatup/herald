@@ -127,8 +127,8 @@ type webhook struct {
 	SuppressSending                   bool
 }
 
-// Parse reads a webhook's body into the event herald acts on: none for a record type such
-// as an open. The event's Payload is the body.
+// Parse reads a webhook's body into the events herald acts on: one, or none for a record
+// type such as an open. The event's Payload is the body.
 func Parse(body []byte) ([]herald.EmailEvent, error) {
 	var w webhook
 	if err := json.Unmarshal(body, &w); err != nil {

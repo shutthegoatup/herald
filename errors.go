@@ -3,7 +3,9 @@ package herald
 import "errors"
 
 var (
-	// ErrNotFound is an endpoint or delivery that doesn't exist, or belongs to another tenant.
+	// ErrNotFound is what was asked for, an endpoint, a message or its delivery, an email,
+	// its events or an address's suppression, that doesn't exist, or belongs to another
+	// tenant.
 	ErrNotFound = errors.New("herald: not found")
 
 	// ErrSchemaVersion reports a database schema newer than this version of herald.

@@ -9,22 +9,23 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// A Queue runs herald's attempts. [github.com/shutthegoatup/herald/heralddrover] runs them
-// on drover and [github.com/shutthegoatup/herald/heraldriver] on River.
+// A Queue runs herald's attempts: a Client's deliveries, a Mailer's sends, or its events.
+// [github.com/shutthegoatup/herald/heralddrover] runs them on drover and
+// [github.com/shutthegoatup/herald/heraldriver] on River.
 //
-// A queue gives each run it was handed to [Client.Attempt], and again whenever the result
-// says. An error is herald's own: the queue runs it again after FaultWait, counting
+// A queue gives each run it was handed to its Deliverer's Attempt, and again whenever the
+// result says. An error is herald's own: the queue runs it again after FaultWait, counting
 // nothing, for as long as it lasts. A run the queue gives up on, as on a worker that keeps
-// dying mid-attempt, goes to [Client.Abandon]: otherwise its delivery would stay queued
-// for ever.
+// dying mid-attempt, goes to the Deliverer's Abandon: otherwise what it runs would stay
+// queued for ever.
 type Queue interface {
 	// Enqueue queues the runs, in tx: herald's transaction on its database, so the
 	// deliveries and their runs commit together.
 	Enqueue(ctx context.Context, tx pgx.Tx, runs []RunID) error
 }
 
-// RunID identifies one run of a delivery in its queue. A delivery sent again gets a new
-// run, and a run left over from before acts on nothing. Its text form is a UUID.
+// RunID identifies one run in its queue: of a delivery, an email or an email event. One
+// sent again gets a new run, and a run left over from before acts on nothing. Its text form is a UUID.
 type RunID uuid.UUID
 
 // ParseRunID parses the text form of a RunID.
@@ -70,7 +71,7 @@ func (id *DeliveryID) UnmarshalText(b []byte) error {
 	return nil
 }
 
-// Next is what a queue does with a run once [Client.Attempt] returns.
+// Next is what a queue does with a run once its Deliverer's Attempt returns.
 type Next struct {
 	Kind NextKind
 	// After is how long a Retry or Wait waits before the delivery runs again.
@@ -109,8 +110,8 @@ func (k NextKind) String() string {
 	}
 }
 
-// FaultWait is how long a queue waits to run a run again after an error from
-// [Client.Attempt]: herald's own, such as its database or Sealer being unavailable, not
-// the endpoint's. It counts nothing, so an outage costs the delivery none of its retries;
-// herald abandons a delivery its faults hold up for Config.FaultLimit.
+// FaultWait is how long a queue waits to run a run again after an error from its
+// Deliverer's Attempt: herald's own, such as its database or Sealer being unavailable, not
+// the receiver's. It counts nothing, so an outage costs none of the retries; herald
+// abandons a delivery its faults hold up for Config.FaultLimit.
 const FaultWait = 30 * time.Second

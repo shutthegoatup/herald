@@ -2,6 +2,7 @@ package herald
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -795,5 +796,17 @@ func TestAWaitEndsByTheEmailsNotAfter(t *testing.T) {
 	_, run := mt.send(t, "grace@example.org", SendOptions{NotAfter: mt.clock.Now().Add(5 * time.Second)})
 	if next := mt.attempt(t, t.Context(), run); next.Kind != Wait || next.After > 5*time.Second {
 		t.Errorf("next = %+v, want a wait to the email's NotAfter", next)
+	}
+}
+
+func TestAKeptAnswerFromAnEarlierVersionReads(t *testing.T) {
+	t.Parallel()
+	r, err := answerFrom([]byte(`{"outcome":5,"status":"4.4.2","step":5,"error":"connection lost"}`))
+	if err != nil || r.Outcome != email.Unknown || r.Step != email.StepMessage || r.Status != (email.Status{Class: 4, Subject: 4, Detail: 2}) || r.Err == nil {
+		t.Errorf("read %+v, %v", r, err)
+	}
+	b, err := json.Marshal(answerOf(r))
+	if err != nil || !strings.Contains(string(b), `"outcome":5`) {
+		t.Errorf("kept %s, %v; want the outcome by number, as before", b, err)
 	}
 }

@@ -69,9 +69,10 @@ type Swept struct {
 	Failed int
 }
 
-// Sweep asks the provider about up to limit emails whose lookup is due, and records what it
-// says as its callbacks would have, so an email whose callback was lost still settles: an
-// unknown one it has as accepted, and each one by its events. An email the provider has no
+// Sweep asks the provider about up to limit emails whose lookup is due (0 is 50;
+// ErrInvalidLimit if negative or over 500), and records what it says as its callbacks would have, so
+// an email whose callback was lost still settles: an unknown one it has as accepted, and
+// each one by its events. An email the provider has no
 // outcome for is asked about again on the MailerConfig.LookupAfter schedule, and then left;
 // an unknown one it never had stays unknown, and isn't sent again. A lookup that fails is
 // tried again sooner, uncounted, until it has failed a few times in a row.
@@ -86,11 +87,15 @@ func (m *Mailer) Sweep(ctx context.Context, limit int) (Swept, error) {
 	if m.lookup == nil {
 		return Swept{}, ErrNoLookup
 	}
+	limit, err := batchSize(limit)
+	if err != nil {
+		return Swept{}, err
+	}
 	var (
 		swept Swept
 		errs  []error
 	)
-	for range max(limit, 1) {
+	for range limit {
 		if ctx.Err() != nil {
 			break
 		}

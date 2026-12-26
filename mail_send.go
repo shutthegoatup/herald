@@ -31,8 +31,9 @@ var errLost = errors.New("herald: the email was sent and its answer was lost")
 var errQueueGaveUpOnEmail = errors.New("herald: the queue gave up on the email")
 
 // Send stores the email for its one recipient, msg.To, and queues it to be sent, in the
-// Mailer's transaction when it is bound to one by With. msg.ID is set to the EmailID.
-// An error wrapping email.ErrMessage is a message that can't be sent as it is.
+// Mailer's transaction when it is bound to one by With. Its Message-ID is the EmailID,
+// whatever msg.ID says. An error wrapping email.ErrMessage is a message that can't be sent
+// as it is, and ErrInvalidTenant a tenant that isn't one.
 func (m *Mailer) Send(ctx context.Context, tenant Tenant, msg email.Message, opts SendOptions) (EmailID, error) {
 	if !tenant.valid() {
 		return EmailID{}, ErrInvalidTenant
@@ -461,18 +462,19 @@ func (m *Mailer) Abandon(ctx context.Context, runs ...RunID) error {
 	return errors.Join(errs...)
 }
 
-// storedAnswer is a send's answer as the email keeps it until it is recorded.
+// storedAnswer is a send's answer as the email keeps it until it is recorded: the outcome
+// and step by number, as every version has stored them.
 type storedAnswer struct {
-	Outcome  email.Outcome `json:"outcome"`
-	Code     int           `json:"code,omitzero"`
-	Status   string        `json:"status,omitzero"`
-	Step     email.Step    `json:"step,omitzero"`
-	Response string        `json:"response,omitzero"`
-	Err      string        `json:"error,omitzero"`
+	Outcome  int    `json:"outcome"`
+	Code     int    `json:"code,omitzero"`
+	Status   string `json:"status,omitzero"`
+	Step     int    `json:"step,omitzero"`
+	Response string `json:"response,omitzero"`
+	Err      string `json:"error,omitzero"`
 }
 
 func answerOf(r email.Result) storedAnswer {
-	a := storedAnswer{Outcome: r.Outcome, Code: r.Code, Step: r.Step, Response: r.Response, Err: errText(r.Err)}
+	a := storedAnswer{Outcome: int(r.Outcome), Code: r.Code, Step: int(r.Step), Response: r.Response, Err: errText(r.Err)}
 	if r.Status != (email.Status{}) {
 		a.Status = r.Status.String()
 	}
@@ -484,7 +486,7 @@ func answerFrom(b []byte) (email.Result, error) {
 	if err := json.Unmarshal(b, &a); err != nil {
 		return email.Result{}, fmt.Errorf("herald: reading a kept answer: %w", err)
 	}
-	r := email.Result{Outcome: a.Outcome, Code: a.Code, Step: a.Step, Response: a.Response}
+	r := email.Result{Outcome: email.Outcome(a.Outcome), Code: a.Code, Step: email.Step(a.Step), Response: a.Response}
 	r.Status, _ = email.ParseStatus(a.Status)
 	if a.Err != "" {
 		r.Err = errors.New(a.Err)

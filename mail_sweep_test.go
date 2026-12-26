@@ -493,3 +493,20 @@ func TestAnUnknownEmailAcceptedLateStartsItsLookupsAgain(t *testing.T) {
 		t.Errorf("looked up %d times, want the schedule started again on acceptance", lookup.times(id))
 	}
 }
+
+func TestSweepsLimitIsBounded(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{Lookup: &fakeLookup{}})
+	for _, limit := range []int{-1, 501} {
+		if _, err := mt.Sweep(t.Context(), limit); !errors.Is(err, ErrInvalidLimit) {
+			t.Errorf("Sweep(%d) = %v, want ErrInvalidLimit", limit, err)
+		}
+	}
+	for range 3 {
+		mt.accepted(t, "ada@example.org")
+	}
+	mt.clock.Advance(time.Hour)
+	if s, err := mt.Sweep(t.Context(), 0); err != nil || s.LookedUp != 3 {
+		t.Errorf("Sweep(0) = %+v, %v; want all three, as 0 is 50", s, err)
+	}
+}

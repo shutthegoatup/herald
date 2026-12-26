@@ -2,7 +2,8 @@
 //
 // herald keeps the retry schedule; drover only catches runs that never reported back, as
 // when a worker dies mid-attempt. A run drover gives up on goes to its queue's dead-letter
-// queue, whose handler fails the delivery as abandoned.
+// queue, whose handler abandons it: a delivery, an email or an email event fails as
+// abandoned, or an email that may have been sent becomes unknown.
 package heralddrover
 
 import (
@@ -163,10 +164,10 @@ func (q *Queue) declare(ctx context.Context, maxAttempts, rateLimit int, ratePer
 	return q.drover.DeclareQueue(ctx, q.name, cfg)
 }
 
-// Register has the worker run d's attempts and fail what drover gives up on. d is a
-// *herald.Client, whose attempts need the worker on herald's database, or herald.Via one in
-// another process, for a worker that has no database, such as one on drover's HTTP
-// transport.
+// Register has the worker run d's attempts and abandon what drover gives up on. d is what
+// the queue was declared for: a *herald.Client, whose attempts need the worker on herald's
+// database, or herald.Via one in another process, for a worker that has no database, such
+// as one on drover's HTTP transport; a *herald.Mailer; or its MailEvents.
 func (q *Queue) Register(w *drover.Worker, d herald.Deliverer, opts ...drover.WorkOption) {
 	r := runner{client: d, logger: q.logger}
 	drover.Work(w, q.name, r.attempt, opts...)

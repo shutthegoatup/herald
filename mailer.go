@@ -37,6 +37,8 @@ type MailerConfig struct {
 	// and its run commit together, and not the Client's: each has its own runs.
 	Queue Queue
 
+	// Sender sends each email to the relay: an *email.Sender, or one wrapping it, as
+	// postmark.Sender does. Required.
 	Sender MailSender
 
 	// Events applies the relay's events that RecordEvent stores, as bounces and
@@ -56,13 +58,15 @@ type MailerConfig struct {
 	LookupAfter []time.Duration
 
 	// Retry is how long to wait after each send the relay defers before sending again.
-	// Nil is DefaultEmailRetry: about three days in all. An email deferred once more fails
-	// as exhausted.
+	// Nil is DefaultEmailRetry: about three days in all; empty, none. An email deferred once
+	// more fails as exhausted. Waits have no jitter, unlike Config.Retry's: a relay's
+	// deferral is no thundering herd, and the relay hold spreads its release.
 	Retry []time.Duration
 
 	// SendLimit bounds one send. A send marked longer ago than SendLimit and
 	// ShutdownGrace, with no outcome recorded, is taken to have been lost: its email
-	// becomes unknown, and is never sent again by herald. Default 2 minutes.
+	// becomes unknown, and is never sent again by herald. Zero or negative is the default, 2
+	// minutes.
 	SendLimit time.Duration
 
 	// ShutdownGrace is how long a send already under way may go on once its run's context
@@ -82,9 +86,11 @@ type MailerConfig struct {
 	// slog.Default().
 	Logger *slog.Logger
 
+	// Hooks are told what becomes of emails, events and the relay.
 	Hooks MailerHooks
 
-	// Now replaces the database's clock, for tests.
+	// Now replaces the database's clock, for tests. Nil uses the database's clock, as
+	// Config.Now.
 	Now func() time.Time
 }
 
@@ -247,6 +253,9 @@ func (m *Mailer) With(db DB) *Mailer {
 	bound.db = db
 	return &bound
 }
+
+// Schema returns the schema the mailer's tables are in.
+func (m *Mailer) Schema() string { return m.schema }
 
 // Migrate creates or upgrades herald's schema, as Client.Migrate.
 func (m *Mailer) Migrate(ctx context.Context) error { return migrate(ctx, m.db, m.schema, m.sql) }
