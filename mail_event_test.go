@@ -531,3 +531,40 @@ func TestSoftBouncesAppliedTogetherCountEachOther(t *testing.T) {
 		t.Errorf("three soft bounces applied together: suppressed %q, want %q", got, SuppressedSoftBounces)
 	}
 }
+
+// A complaint is the person's word: it applies to an email that failed, as one the
+// provider rejected after accepting it, and the application is told.
+func TestAComplaintAppliesAfterAFailure(t *testing.T) {
+	t.Parallel()
+	for name, fail := range map[string]func(mt mailerTest, to string) EmailID{
+		"rejected by the provider": func(mt mailerTest, to string) EmailID {
+			id := mt.accepted(t, to)
+			mt.apply(t, event(id, to, EventRejected, ""))
+			return id
+		},
+		"refused by the relay": func(mt mailerTest, to string) EmailID {
+			mt.sender.then(email.Result{Outcome: email.Refused, Code: 554, Err: errors.New("no")})
+			id, run := mt.send(t, to, SendOptions{})
+			mt.attempt(t, t.Context(), run)
+			return id
+		},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		const to = "ada@example.org"
+		id := fail(mt, to)
+		if e := mt.get(t, id); e.State != EmailFailed {
+			t.Fatalf("%s: email %+v, want failed", name, e)
+		}
+		told := len(mt.log.events)
+		mt.apply(t, event(id, to, EventComplaint, ""))
+		if e := mt.get(t, id); e.State != EmailComplained {
+			t.Errorf("%s: email %s, want complained", name, e.State)
+		}
+		if got := mt.suppressed(t, to); got != SuppressedComplaint {
+			t.Errorf("%s: suppressed %q, want a complaint", name, got)
+		}
+		if len(mt.log.events) != told+1 || mt.log.events[told].Kind != EventComplaint || mt.log.events[told].Suppressed != SuppressedComplaint {
+			t.Errorf("%s: OnEvent told %+v, want the complaint", name, mt.log.events[told:])
+		}
+	}
+}

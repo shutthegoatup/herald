@@ -53,7 +53,8 @@ const (
 	// EventSoftBounce is a bounce the provider took to be temporary. Soft bounces of three
 	// emails to an address within a week, with none delivered since, suppress it.
 	EventSoftBounce EmailEventKind = "soft_bounce"
-	// EventComplaint is the recipient marking the email as spam.
+	// EventComplaint is the recipient marking the email as spam. It applies whatever came
+	// of the email before, a failure included.
 	EventComplaint EmailEventKind = "complaint"
 	// EventRejected is the provider refusing to deliver an email it accepted, as to an
 	// address it suppresses itself: herald suppresses it too.
@@ -294,9 +295,11 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 		}
 		return left(dbsqlc.EmailEventResultUnsent)
 	case dbsqlc.EmailStateFailed:
-		// Never accepted, or rejected by the provider since, which suppressed the address:
-		// nothing more can come of it.
-		return left(dbsqlc.EmailEventResultUnsent)
+		// Never accepted, or rejected by the provider since: only a complaint can still
+		// come of it, and a complaint is the person's word, whatever herald made of the email.
+		if ev.Kind != dbsqlc.EmailEventKindComplaint {
+			return left(dbsqlc.EmailEventResultUnsent)
+		}
 	}
 	if ev.Kind == dbsqlc.EmailEventKindOther {
 		return left(dbsqlc.EmailEventResultIgnored)
