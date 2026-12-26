@@ -226,8 +226,10 @@ func (c *Client) ListEndpoints(ctx context.Context, tenant Tenant, after Endpoin
 
 // UpdateEndpoint replaces what the application set on the endpoint. Its state and
 // secrets are unchanged. A new URL is a new receiver: the endpoint's failures and hold are
-// forgotten, and each delivery that failed at the old URL and is still to be retried is
-// sent now, in a new run, with the schedule from its start.
+// forgotten, and each delivery that failed at the old URL and is still to be retried starts
+// its schedule again, in a new run, five hundred a minute. Those are started after the
+// update commits: if that fails, the update stands, with the error, and the rest keep their
+// schedules.
 func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointID, in EndpointInput) (Endpoint, error) {
 	if !tenant.valid() {
 		return Endpoint{}, ErrNotFound
@@ -236,29 +238,66 @@ func (c *Client) UpdateEndpoint(ctx context.Context, tenant Tenant, id EndpointI
 	if err != nil {
 		return Endpoint{}, err
 	}
-	var out Endpoint
+	var (
+		out   Endpoint
+		moved bool
+	)
 	err = c.inTx(ctx, func(tx pgx.Tx) error {
-		retries, err := c.queries.LockEndpointRetries(ctx, c.on(tx), dbsqlc.LockEndpointRetriesParams{ID: uuid.UUID(id), Tenant: string(tenant), Url: in.URL})
+		was, err := c.queries.EndpointURL(ctx, c.on(tx), dbsqlc.EndpointURLParams{ID: uuid.UUID(id), Tenant: string(tenant)})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
 		if err != nil {
 			return err
 		}
-		if out, err = found(c.queries.UpdateEndpoint(ctx, c.on(tx), dbsqlc.UpdateEndpointParams{
+		moved = was != in.URL
+		out, err = found(c.queries.UpdateEndpoint(ctx, c.on(tx), dbsqlc.UpdateEndpointParams{
 			ID:          uuid.UUID(id),
 			Tenant:      string(tenant),
 			Url:         in.URL,
 			Description: in.Description,
 			EventTypes:  types,
 			Now:         c.clock(),
-		})); err != nil {
-			return err
-		}
-		// A new URL is a new receiver: what failed at the old one starts its schedule again.
-		return c.requeue(ctx, tx, retries)
+		}))
+		return err
 	})
 	if err != nil {
 		return Endpoint{}, err
 	}
+	if moved {
+		if err := c.restartSchedules(ctx, id, out.UpdatedAt); err != nil {
+			return out, fmt.Errorf("herald: the endpoint is updated, but starting its retries' schedules again failed: %w", err)
+		}
+	}
 	return out, nil
+}
+
+// restartBatch is how many deliveries one transaction of restartSchedules starts again: a
+// variable for the tests.
+var restartBatch = 500
+
+// restartSpread is how long each batch is spread over, one after another, to maxHold.
+const restartSpread = time.Minute
+
+// restartSchedules starts the schedule again of each of the endpoint's deliveries that
+// failed at the URL it had until moved and is still to be retried, in batches: a new URL is
+// a new receiver. They are spread out, a batch a minute, so a backlog doesn't all come at
+// once.
+func (c *Client) restartSchedules(ctx context.Context, id EndpointID, moved time.Time) error {
+	for batch := 0; ; batch++ {
+		var n int
+		err := c.inTx(ctx, func(tx pgx.Tx) error {
+			ids, err := c.queries.LockEndpointRetries(ctx, c.on(tx), dbsqlc.LockEndpointRetriesParams{ID: uuid.UUID(id), Moved: moved, Max: int32(restartBatch)}) //nolint:gosec // small
+			if err != nil {
+				return err
+			}
+			n = len(ids)
+			return c.requeueSpread(ctx, tx, ids, min(time.Duration(batch)*restartSpread, maxHold), restartSpread)
+		})
+		if err != nil || n < restartBatch {
+			return err
+		}
+	}
 }
 
 // DisableEndpoint stops sending to an enabled endpoint. One herald disabled already keeps

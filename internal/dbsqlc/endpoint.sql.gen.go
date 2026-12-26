@@ -167,6 +167,22 @@ func (q *Queries) EnableEndpoint(ctx context.Context, db DBTX, arg EnableEndpoin
 	return i, err
 }
 
+const endpointURL = `-- name: EndpointURL :one
+SELECT url FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2 FOR NO KEY UPDATE
+`
+
+type EndpointURLParams struct {
+	ID     uuid.UUID
+	Tenant string
+}
+
+func (q *Queries) EndpointURL(ctx context.Context, db DBTX, arg EndpointURLParams) (string, error) {
+	row := db.QueryRow(ctx, endpointURL, arg.ID, arg.Tenant)
+	var url string
+	err := row.Scan(&url)
+	return url, err
+}
+
 const getEndpoint = `-- name: GetEndpoint :one
 SELECT id, tenant, url, description, event_types, state, state_changed_at, created_at, updated_at, failing_since, last_failed_at, revision, held_until, holds FROM /* TEMPLATE: schema */endpoint WHERE id = $1 AND tenant = $2
 `
@@ -284,22 +300,22 @@ func (q *Queries) LockEndpointDeliveries(ctx context.Context, db DBTX, arg LockE
 
 const lockEndpointRetries = `-- name: LockEndpointRetries :many
 SELECT d.id FROM /* TEMPLATE: schema */delivery AS d
-WHERE d.endpoint_id = $1 AND d.status = 'queued' AND d.attempts > d.round_base
-    AND EXISTS (SELECT FROM /* TEMPLATE: schema */endpoint AS e WHERE e.id = $1 AND e.tenant = $2 AND e.url <> $3)
+WHERE d.endpoint_id = $1 AND d.status = 'queued' AND d.attempts > d.round_base AND d.updated_at <= $2
 ORDER BY d.id
-FOR UPDATE OF d
+LIMIT $3
+FOR UPDATE OF d SKIP LOCKED
 `
 
 type LockEndpointRetriesParams struct {
-	ID     uuid.UUID
-	Tenant string
-	Url    string
+	ID    uuid.UUID
+	Moved time.Time
+	Max   int32
 }
 
-// The endpoint's deliveries part way through their schedule, if the URL is a new one: locked
-// before the endpoint, as an attempt's record takes them.
+// Up to @max of the endpoint's deliveries that failed at the URL it had until @moved and are
+// still to be retried, skipping any an attempt is being recorded for.
 func (q *Queries) LockEndpointRetries(ctx context.Context, db DBTX, arg LockEndpointRetriesParams) ([]uuid.UUID, error) {
-	rows, err := db.Query(ctx, lockEndpointRetries, arg.ID, arg.Tenant, arg.Url)
+	rows, err := db.Query(ctx, lockEndpointRetries, arg.ID, arg.Moved, arg.Max)
 	if err != nil {
 		return nil, err
 	}
