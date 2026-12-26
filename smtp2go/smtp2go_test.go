@@ -79,7 +79,7 @@ func TestAWebhookIsReadAsJSONOrForm(t *testing.T) {
 		want, _ := herald.ParseEmailID(id)
 		if ev.Provider != Provider || ev.Kind != herald.EventHardBounce || ev.Email != want ||
 			ev.Recipient != "Ada@Example.org" || ev.Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) ||
-			!ev.OccurredAt.Equal(time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)) || string(ev.Payload) != body {
+			!ev.OccurredAt.Equal(time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)) || string(ev.Payload) != strings.Trim(body, "[]") {
 			t.Errorf("%s: %+v", name, ev)
 		}
 		if name != "an array" {
@@ -118,15 +118,16 @@ func TestEventTypesMapToHeraldsKinds(t *testing.T) {
 func TestAStatusIsReadOnlyAfterAReplyCodeOfItsClass(t *testing.T) {
 	t.Parallel()
 	for text, want := range map[string]email.Status{
-		"550 5.1.1 user unknown":            {Class: 5, Subject: 1, Detail: 1},
-		`550 "5.7.1 blocked"`:               {Class: 5, Subject: 7, Detail: 1},
-		"host said: 552-5.2.2 mailbox full": {Class: 5, Subject: 2, Detail: 2},
-		"421 4.7.0 try later":               {Class: 4, Subject: 7, Detail: 0},
-		"550 4.1.1 mismatched classes":      {},
-		"user 5.1.1@example.org unknown":    {},
-		"rejected by v2.1.1 filter":         {},
-		"5.1.1 with no code":                {},
-		"":                                  {},
+		"550 5.1.1 user unknown":              {Class: 5, Subject: 1, Detail: 1},
+		"550 4.1.1 then 550 5.1.2 bad domain": {Class: 5, Subject: 1, Detail: 2},
+		`550 "5.7.1 blocked"`:                 {Class: 5, Subject: 7, Detail: 1},
+		"host said: 552-5.2.2 mailbox full":   {Class: 5, Subject: 2, Detail: 2},
+		"421 4.7.0 try later":                 {Class: 4, Subject: 7, Detail: 0},
+		"550 4.1.1 mismatched classes":        {},
+		"user 5.1.1@example.org unknown":      {},
+		"rejected by v2.1.1 filter":           {},
+		"5.1.1 with no code":                  {},
+		"":                                    {},
 	} {
 		if got := replyStatus(text); got != want {
 			t.Errorf("%q: %v, want %v", text, got, want)
@@ -237,5 +238,21 @@ func TestAHandlerNeedsItsSecret(t *testing.T) {
 	}
 	if _, err := Handler(nil, Config{Secret: secret}); err == nil {
 		t.Error("a Handler with no Recorder")
+	}
+}
+
+func TestAnArraysEventsAreKeptEachAsSentAndABadOneDoesntLoseTheRest(t *testing.T) {
+	t.Parallel()
+	good := `{"event":"delivered","rcpt":"a@example.org"}`
+	r := &recorder{}
+	w := post(t, newHandler(t, r), "Bearer "+secret, "application/json", "["+bounceJSON+","+`{"event":"delivered"}`+",42,"+good+"]")
+	if w.Code != http.StatusOK || len(r.events) != 2 {
+		t.Fatalf("%d, %d events; want 200 and the two good ones", w.Code, len(r.events))
+	}
+	if string(r.events[0].Payload) != bounceJSON || string(r.events[1].Payload) != good {
+		t.Errorf("payloads %q, %q: want each event's own", r.events[0].Payload, r.events[1].Payload)
+	}
+	if w := post(t, newHandler(t, &recorder{}), "Bearer "+secret, "application/json", `[{"event":"delivered"}]`); w.Code != http.StatusBadRequest {
+		t.Errorf("an array of nothing readable: %d, want 400", w.Code)
 	}
 }

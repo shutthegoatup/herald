@@ -539,6 +539,7 @@ type EmailEvent struct {
 	ReceivedAt time.Time
 	AppliedAt  *time.Time
 	Result     *EmailEventResult
+	Counts     bool
 }
 
 type EmailRelay struct {

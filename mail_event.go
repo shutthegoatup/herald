@@ -200,7 +200,9 @@ func (e *MailEvents) Attempt(ctx context.Context, run RunID) (Next, error) {
 			next = Next{Kind: Wait, After: applied.wait}
 			return nil
 		}
-		return m.queries.ApplyEmailEvent(ctx, q, dbsqlc.ApplyEmailEventParams{ID: ev.ID, Kind: applied.kind, Now: ev.Now, Result: applied.result})
+		return m.queries.ApplyEmailEvent(ctx, q, dbsqlc.ApplyEmailEventParams{
+			ID: ev.ID, Kind: applied.kind, Counts: applied.counts, Now: ev.Now, Result: applied.result,
+		})
 	})
 	if err != nil {
 		return Next{}, err
@@ -208,7 +210,8 @@ func (e *MailEvents) Attempt(ctx context.Context, run RunID) (Next, error) {
 	return next, nil
 }
 
-// Abandon gives up on the runs' events, as their queue did: they stay stored, unapplied.
+// Abandon gives up on the runs' events, as their queue did: they stay stored, as
+// abandoned, until pruned, and change nothing.
 func (e *MailEvents) Abandon(ctx context.Context, runs ...RunID) error {
 	if len(runs) == 0 {
 		return nil
@@ -261,6 +264,8 @@ func ptr[T any](v T) *T { return &v }
 type applying struct {
 	result dbsqlc.EmailEventResult
 	kind   dbsqlc.EmailEventKind
+	// counts says a soft bounce counts towards suppressing the address.
+	counts bool
 	wait   time.Duration
 }
 
@@ -289,11 +294,17 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 		}
 		return left(dbsqlc.EmailEventResultUnsent)
 	case dbsqlc.EmailStateFailed:
-		// Never accepted, or rejected by the provider since: nothing more can come of it.
+		// Never accepted, or rejected by the provider since, which suppressed the address:
+		// nothing more can come of it.
 		return left(dbsqlc.EmailEventResultUnsent)
 	}
 	if ev.Kind == dbsqlc.EmailEventKindOther {
 		return left(dbsqlc.EmailEventResultIgnored)
+	}
+	// Events of the address's other emails count its soft bounces and suppress it: one at a
+	// time, or concurrent bounces would each count without the others.
+	if err := m.queries.LockEmailAddress(ctx, q, row.Recipient); err != nil {
+		return applying{}, err
 	}
 	var status email.Status
 	if ev.Status != nil {
@@ -327,11 +338,8 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 			reason = dbsqlc.EmailSuppressionReasonRejected
 		}
 	}
-	// An unknown email was accepted, or the relay would have nothing to say of it.
-	if to.rank() > was.rank() || (row.State == dbsqlc.EmailStateUnknown && kind != dbsqlc.EmailEventKindUnsubscribed) {
-		if to.rank() <= was.rank() {
-			to = outcome{state: dbsqlc.EmailStateAccepted}
-		}
+	// An unknown email ranks lowest, so any event that settles anything settles it.
+	if to.rank() > was.rank() {
 		if err := m.queries.SettleEmailByEvent(ctx, q, dbsqlc.SettleEmailByEventParams{
 			ID: row.ID, State: to.state, Bounce: to.bounce, Failure: to.failure, Now: ev.Now,
 		}); err != nil {
@@ -341,7 +349,8 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 		to = was
 	}
 
-	if kind == dbsqlc.EmailEventKindSoftBounce && cause != email.CausePolicy {
+	counts := kind == dbsqlc.EmailEventKindSoftBounce && cause != email.CausePolicy
+	if counts {
 		// The query counts the other emails' applied bounces; this email counts once.
 		others, err := m.queries.SoftBouncedEmails(ctx, q, dbsqlc.SoftBouncedEmailsParams{
 			Recipient: row.Recipient, EmailID: &row.ID, Since: ev.Now.Add(-softBounceWindow),
@@ -379,5 +388,5 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 			return applying{}, err
 		}
 	}
-	return applying{result: dbsqlc.EmailEventResultApplied, kind: kind}, nil
+	return applying{result: dbsqlc.EmailEventResultApplied, kind: kind, counts: counts}, nil
 }

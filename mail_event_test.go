@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -140,6 +141,7 @@ func TestEventsSuppressByWhatTheyMeanForTheAddress(t *testing.T) {
 		"a hard bounce with no status": {EventHardBounce, "", SuppressedHardBounce, BounceHard},
 		"a complaint":                  {EventComplaint, "", SuppressedComplaint, ""},
 		"a provider's rejection":       {EventRejected, "", SuppressedRejected, ""},
+		"a provider's policy refusal":  {EventRejected, "5.7.1", "", ""},
 		"a policy block":               {EventHardBounce, "5.7.1", "", BounceHard},
 		"a full mailbox, called hard":  {EventHardBounce, "5.2.2", "", BounceSoft},
 		"one soft bounce":              {EventSoftBounce, "4.4.1", "", BounceSoft},
@@ -284,8 +286,8 @@ func TestAnEventSettlesAnUnknownEmail(t *testing.T) {
 			t.Fatalf("%s: email %+v, want unknown", name, e)
 		}
 		mt.apply(t, event(id, "ada@example.org", tc.kind, "4.4.1"))
-		if e := mt.get(t, id); e.State != tc.want {
-			t.Errorf("%s: email %s, want %s", name, e.State, tc.want)
+		if e := mt.get(t, id); e.State != tc.want || (tc.want != EmailUnknown && e.AcceptedAt.IsZero()) {
+			t.Errorf("%s: email %+v, want %s and accepted", name, e, tc.want)
 		}
 		// The send's late answer finds the email settled, and leaves it.
 		close(release)
@@ -460,5 +462,72 @@ func TestPruneKeepsEventsNotYetApplied(t *testing.T) {
 	var left int
 	if err := mt.db.QueryRow(t.Context(), "SELECT count(*) FROM "+mt.schema+".email_event WHERE applied_at IS NULL").Scan(&left); err != nil || left != 1 {
 		t.Errorf("unapplied events left: %d, %v; want 1", left, err)
+	}
+}
+
+func TestPolicySoftBouncesDontCount(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.7.1"))
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.7.0"))
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
+	if got := mt.suppressed(t, to); got != "" {
+		t.Errorf("policy blocks counted as soft bounces: %q", got)
+	}
+}
+
+func TestADeliveryClearsOnlyASoftBounceSuppression(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	delivered, bounced := mt.accepted(t, to), mt.accepted(t, to)
+	mt.apply(t, event(bounced, to, EventHardBounce, "5.1.1"))
+	mt.apply(t, event(delivered, to, EventDelivered, ""))
+	if got := mt.suppressed(t, to); got != SuppressedHardBounce {
+		t.Errorf("a delivery cleared a hard bounce's suppression: %q", got)
+	}
+}
+
+// Soft bounces of an address's emails applied at once count each other.
+func TestSoftBouncesAppliedTogetherCountEachOther(t *testing.T) {
+	t.Parallel()
+	const to = "ada@example.org"
+	// Each apply waits in its hook, up to a while, for the others to reach theirs: without
+	// the address's lock, all three hold their transactions open together.
+	var arrived sync.WaitGroup
+	arrived.Add(3)
+	log := &mailerLog{}
+	hooks := log.hooks()
+	onEvent := hooks.OnEvent
+	hooks.OnEvent = func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error {
+		arrived.Done()
+		together := make(chan struct{})
+		go func() { arrived.Wait(); close(together) }()
+		select {
+		case <-together:
+		case <-time.After(300 * time.Millisecond):
+		}
+		return onEvent(ctx, tx, e)
+	}
+	mt := newMailer(t, MailerConfig{Hooks: hooks})
+	var runs []RunID
+	for range 3 {
+		if _, err := mt.RecordEvent(t.Context(), event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1")); err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, mt.events.queued()[len(mt.events.queued())-1])
+	}
+	var wg sync.WaitGroup
+	for _, run := range runs {
+		wg.Go(func() {
+			if _, err := mt.Events().Attempt(t.Context(), run); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if got := mt.suppressed(t, to); got != SuppressedSoftBounces {
+		t.Errorf("three soft bounces applied together: suppressed %q, want %q", got, SuppressedSoftBounces)
 	}
 }

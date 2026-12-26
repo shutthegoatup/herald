@@ -102,8 +102,10 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	events, err := Parse(body)
 	if err != nil {
 		h.logger.WarnContext(r.Context(), "smtp2go: a webhook couldn't be read", "error", err)
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		if len(events) == 0 {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 	for _, ev := range events {
 		if _, err := h.recorder.RecordEvent(r.Context(), ev); err != nil {
@@ -146,28 +148,34 @@ func (h handler) authorized(r *http.Request) bool {
 var ErrPayload = errors.New("smtp2go: unreadable webhook")
 
 // Parse reads a webhook's body, JSON or form-encoded, into the events herald acts on: none
-// for an event such as an open. A JSON body may hold one event or an array of them.
+// for an event such as an open. A JSON body may hold one event or an array of them; the
+// events of an array that can be read are returned with an error naming those that can't,
+// and each event's Payload is its own.
 func Parse(body []byte) ([]herald.EmailEvent, error) {
-	var payloads []fields
+	var payloads []payload
 	switch trimmed := strings.TrimSpace(string(body)); {
 	case strings.HasPrefix(trimmed, "{"):
 		f, err := jsonFields([]byte(trimmed))
 		if err != nil {
 			return nil, err
 		}
-		payloads = []fields{f}
+		payloads = []payload{{f, body}}
 	case strings.HasPrefix(trimmed, "["):
 		var raws []jsontext.Value
 		if err := json.Unmarshal([]byte(trimmed), &raws); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrPayload, err)
 		}
-		for _, raw := range raws {
+		var errs []error
+		for i, raw := range raws {
 			f, err := jsonFields(raw)
 			if err != nil {
-				return nil, err
+				errs = append(errs, fmt.Errorf("event %d: %w", i, err))
+				continue
 			}
-			payloads = append(payloads, f)
+			payloads = append(payloads, payload{f, raw})
 		}
+		events, err := read(payloads)
+		return events, errors.Join(append(errs, err)...)
 	default:
 		v, err := url.ParseQuery(trimmed)
 		if err != nil {
@@ -177,20 +185,36 @@ func Parse(body []byte) ([]herald.EmailEvent, error) {
 		for k := range v {
 			f[k] = v.Get(k)
 		}
-		payloads = []fields{f}
+		payloads = []payload{{f, body}}
 	}
-	var events []herald.EmailEvent
-	for _, f := range payloads {
-		ev, ok, err := f.event()
+	return read(payloads)
+}
+
+// read reads each payload into the event herald acts on, if it is one, joining the errors
+// of those that can't be read.
+func read(payloads []payload) ([]herald.EmailEvent, error) {
+	var (
+		events []herald.EmailEvent
+		errs   []error
+	)
+	for _, p := range payloads {
+		ev, ok, err := p.fields.event()
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		if ok {
-			ev.Payload = body
+			ev.Payload = p.raw
 			events = append(events, ev)
 		}
 	}
-	return events, nil
+	return events, errors.Join(errs...)
+}
+
+// payload is one event's fields and its text as smtp2go sent it.
+type payload struct {
+	fields fields
+	raw    []byte
 }
 
 // fields are a webhook's fields as text.
@@ -273,12 +297,13 @@ func emailID(messageID string) herald.EmailID {
 var statusAfterCode = regexp.MustCompile(`(?:^|[^\d.])([245])\d\d[ -]"?([245]\.\d{1,3}\.\d{1,3})(?:[^\d.]|$)`)
 
 func replyStatus(text string) email.Status {
-	m := statusAfterCode.FindStringSubmatch(text)
-	if m == nil || m[1] != m[2][:1] {
-		return email.Status{}
+	for _, m := range statusAfterCode.FindAllStringSubmatch(text, -1) {
+		if m[1] == m[2][:1] {
+			st, _ := email.ParseStatus(m[2])
+			return st
+		}
 	}
-	st, _ := email.ParseStatus(m[2])
-	return st
+	return email.Status{}
 }
 
 // parseTime reads the event's time, in whichever of the forms smtp2go may send it; zero if

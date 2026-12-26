@@ -67,12 +67,13 @@ func (q *Queries) AbandonEmailEvent(ctx context.Context, db DBTX, arg AbandonEma
 
 const applyEmailEvent = `-- name: ApplyEmailEvent :exec
 UPDATE /* TEMPLATE: schema */email_event
-SET kind = $1, applied_at = $2::timestamptz, result = $3::/* TEMPLATE: schema */email_event_result
-WHERE id = $4
+SET kind = $1, counts = $2, applied_at = $3::timestamptz, result = $4::/* TEMPLATE: schema */email_event_result
+WHERE id = $5
 `
 
 type ApplyEmailEventParams struct {
 	Kind   EmailEventKind
+	Counts bool
 	Now    time.Time
 	Result EmailEventResult
 	ID     uuid.UUID
@@ -83,6 +84,7 @@ type ApplyEmailEventParams struct {
 func (q *Queries) ApplyEmailEvent(ctx context.Context, db DBTX, arg ApplyEmailEventParams) error {
 	_, err := db.Exec(ctx, applyEmailEvent,
 		arg.Kind,
+		arg.Counts,
 		arg.Now,
 		arg.Result,
 		arg.ID,
@@ -426,6 +428,17 @@ func (q *Queries) InsertEmailEvent(ctx context.Context, db DBTX, arg InsertEmail
 	var stored bool
 	err := row.Scan(&stored)
 	return stored, err
+}
+
+const lockEmailAddress = `-- name: LockEmailAddress :exec
+SELECT pg_advisory_xact_lock(hashtextextended('herald.email_address:' || $1::text, 0))
+`
+
+// Holds the address for the transaction, so the events of its emails count and suppress
+// it one at a time.
+func (q *Queries) LockEmailAddress(ctx context.Context, db DBTX, address string) error {
+	_, err := db.Exec(ctx, lockEmailAddress, address)
+	return err
 }
 
 const lockEmailEvent = `-- name: LockEmailEvent :one
@@ -807,6 +820,8 @@ UPDATE /* TEMPLATE: schema */email SET
     failure = $3,
     sending_at = NULL,
     answer = NULL,
+    -- An unknown email the relay has news of was accepted.
+    accepted_at = coalesce(accepted_at, $4),
     updated_at = $4
 WHERE id = $5
 `
@@ -833,7 +848,7 @@ func (q *Queries) SettleEmailByEvent(ctx context.Context, db DBTX, arg SettleEma
 const softBouncedEmails = `-- name: SoftBouncedEmails :one
 SELECT count(DISTINCT e.email_id)::integer
 FROM /* TEMPLATE: schema */email_event AS e
-WHERE e.recipient = $1 AND e.kind = 'soft_bounce' AND e.result = 'applied' AND e.email_id <> $2
+WHERE e.recipient = $1 AND e.kind = 'soft_bounce' AND e.counts AND e.email_id <> $2
     AND e.received_at > $3
     AND e.received_at > coalesce((
         SELECT max(l.received_at) FROM /* TEMPLATE: schema */email_event AS l

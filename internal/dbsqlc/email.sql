@@ -204,6 +204,8 @@ UPDATE /* TEMPLATE: schema */email SET
     failure = sqlc.narg('failure'),
     sending_at = NULL,
     answer = NULL,
+    -- An unknown email the relay has news of was accepted.
+    accepted_at = coalesce(accepted_at, @now),
     updated_at = @now
 WHERE id = @id;
 
@@ -211,7 +213,7 @@ WHERE id = @id;
 -- Records what applying the event did, and its kind as applied: a hard bounce of a full
 -- mailbox is applied, and counted, as soft.
 UPDATE /* TEMPLATE: schema */email_event
-SET kind = @kind, applied_at = @now::timestamptz, result = @result::/* TEMPLATE: schema */email_event_result
+SET kind = @kind, counts = @counts, applied_at = @now::timestamptz, result = @result::/* TEMPLATE: schema */email_event_result
 WHERE id = @id;
 
 -- name: SoftBouncedEmails :one
@@ -219,7 +221,7 @@ WHERE id = @id;
 -- it last had one delivered.
 SELECT count(DISTINCT e.email_id)::integer
 FROM /* TEMPLATE: schema */email_event AS e
-WHERE e.recipient = @recipient AND e.kind = 'soft_bounce' AND e.result = 'applied' AND e.email_id <> @email_id
+WHERE e.recipient = @recipient AND e.kind = 'soft_bounce' AND e.counts AND e.email_id <> @email_id
     AND e.received_at > @since
     AND e.received_at > coalesce((
         SELECT max(l.received_at) FROM /* TEMPLATE: schema */email_event AS l
@@ -250,3 +252,8 @@ WHERE d.id IN (
     ORDER BY o.received_at
     LIMIT @max
 );
+
+-- name: LockEmailAddress :exec
+-- Holds the address for the transaction, so the events of its emails count and suppress
+-- it one at a time.
+SELECT pg_advisory_xact_lock(hashtextextended('herald.email_address:' || @address::text, 0));
