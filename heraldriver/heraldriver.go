@@ -91,6 +91,11 @@ func New(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	return &Queue{river: client, queue: cfg.Queue, timeout: cfg.Timeout, sweep: cfg.SweepInterval, logger: cfg.Logger, now: time.Now}
 }
 
+// RescueAfter is the least RescueStuckJobsAfter for a River client that works the queue:
+// see Config.RescueAfter. For a client that works a Client's queue and a Mailer's, set the
+// larger.
+func (q *Queue) RescueAfter() time.Duration { return Config{Timeout: q.timeout}.RescueAfter() }
+
 // defaultEmailTimeout outlasts a Mailer's default SendLimit and ShutdownGrace, and its
 // record.
 const defaultEmailTimeout = 3 * time.Minute

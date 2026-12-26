@@ -38,6 +38,9 @@ func Example() {
 		Workers: workers,
 		// Without it, a worker that dies mid-attempt leaves its delivery for an hour.
 		RescueStuckJobsAfter: cfg.RescueAfter(),
+		// When ctx ends, running attempts have this long to finish before River cancels
+		// them; herald records each either way.
+		SoftStopTimeout: 30 * time.Second,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -54,19 +57,11 @@ func Example() {
 		log.Fatal(err)
 	}
 	rc.PeriodicJobs().Add(queue.SweepJob())
-	// River stops at once, cancelling running jobs, when Start's context ends: start it on
-	// one that doesn't, and Stop it on SIGINT or SIGTERM, letting running attempts finish.
-	if err := rc.Start(context.WithoutCancel(ctx)); err != nil {
+	// River stops when ctx ends, on SIGINT or SIGTERM: wait for it before exiting.
+	if err := rc.Start(ctx); err != nil {
 		log.Fatal(err)
 	}
-	defer func() {
-		<-ctx.Done()
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := rc.Stop(stopCtx); err != nil {
-			log.Fatal(err)
-		}
-	}()
+	defer func() { <-rc.Stopped() }()
 
 	// Publish in the transaction that makes the change.
 	tx, err := pool.Begin(ctx)

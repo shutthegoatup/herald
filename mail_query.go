@@ -35,8 +35,8 @@ type Email struct {
 	Status   email.Status
 	Step     email.Step
 	Response string
-	// Err is the last send's error, if it failed.
-	Err        string
+	// Error is the last send's error, if it failed.
+	Error      string
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 	AcceptedAt time.Time
@@ -78,7 +78,7 @@ func (m *Mailer) GetEmail(ctx context.Context, tenant Tenant, id EmailID) (Email
 		e.Response = *row.Response
 	}
 	if row.Error != nil {
-		e.Err = *row.Error
+		e.Error = *row.Error
 	}
 	return e, nil
 }
@@ -189,7 +189,7 @@ func (m *Mailer) Relay(ctx context.Context) (Relay, error) {
 	return r, nil
 }
 
-// PrunedEmails is what a batch of PruneEmails deleted.
+// PrunedEmails is what a batch of Mailer.Prune deleted.
 type PrunedEmails struct {
 	Emails int
 	// More says the batch was full: call again for the next.

@@ -19,7 +19,7 @@ import (
 
 // A Mailer's sends run on a drover queue of their own. The workers stop on SIGINT or
 // SIGTERM: drover lets running sends finish for its ShutdownTimeout, and herald records
-// each, so no email is lost or sent twice.
+// each. An email is never sent twice; one cut short by a process that exits is unknown.
 func Example_mailer() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -40,7 +40,7 @@ func Example_mailer() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	queue := heralddrover.New(d, heralddrover.Config{Queue: "herald_email"})
+	queue := heralddrover.NewEmail(d, heralddrover.Config{})
 	m, err := herald.NewMailer(pool, herald.MailerConfig{Queue: queue, Sender: sender})
 	if err != nil {
 		log.Fatal(err)
@@ -51,7 +51,9 @@ func Example_mailer() {
 	if err := queue.DeclareEmail(ctx, m, 10, time.Second); err != nil {
 		log.Fatal(err)
 	}
-	worker := drover.NewWorker(d, drover.WorkerConfig{})
+	// A send runs up to the Mailer's SendLimit, 2 minutes: let one under way finish on
+	// shutdown, and then give the Mailer's ShutdownGrace and record room before exiting.
+	worker := drover.NewWorker(d, drover.WorkerConfig{ShutdownTimeout: 2 * time.Minute, StuckTimeout: 30 * time.Second})
 	queue.Register(worker, m)
 	done := make(chan error, 1)
 	go func() { done <- worker.Run(ctx) }()

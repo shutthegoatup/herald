@@ -376,6 +376,7 @@ type Email struct {
 	Attempts      int32
 	NextAttemptAt time.Time
 	SendingAt     *time.Time
+	Answer        []byte
 	NotAfter      *time.Time
 	Code          *int32
 	Status        *string

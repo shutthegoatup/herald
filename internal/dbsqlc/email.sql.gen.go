@@ -52,6 +52,7 @@ func (q *Queries) AbandonEmail(ctx context.Context, db DBTX, arg AbandonEmailPar
 const clearEmailSending = `-- name: ClearEmailSending :exec
 UPDATE /* TEMPLATE: schema */email SET
     sending_at = NULL,
+    answer = NULL,
     next_attempt_at = greatest(next_attempt_at, $1),
     code = $2,
     status = $3,
@@ -188,14 +189,19 @@ func (q *Queries) GetEmail(ctx context.Context, db DBTX, arg GetEmailParams) (Ge
 }
 
 const holdRelay = `-- name: HoldRelay :one
-UPDATE /* TEMPLATE: schema */email_relay SET
-    held_until = greatest(held_until, $1::timestamptz +
-        least($2::interval * power(2, least(holds, 30)), $3::interval)),
-    holds = holds + 1,
-    held_since = coalesce(held_since, $1::timestamptz),
+WITH old AS (
+    SELECT held_until, held_since FROM /* TEMPLATE: schema */email_relay WHERE id FOR UPDATE
+)
+UPDATE /* TEMPLATE: schema */email_relay AS r SET
+    held_until = CASE WHEN old.held_until IS NULL OR old.held_until <= $1::timestamptz
+        THEN $1::timestamptz + least($2::interval * power(2, least(r.holds, 30)), $3::interval)
+        ELSE old.held_until END,
+    holds = r.holds + (old.held_until IS NULL OR old.held_until <= $1::timestamptz)::integer,
+    held_since = coalesce(old.held_since, $1::timestamptz),
     last_error = $4
-WHERE id
-RETURNING held_until::timestamptz AS held_until, (holds = 1 OR held_since = $1::timestamptz)::boolean AS began
+FROM old
+WHERE r.id
+RETURNING r.held_until::timestamptz AS held_until, (old.held_since IS NULL)::boolean AS began
 `
 
 type HoldRelayParams struct {
@@ -210,9 +216,9 @@ type HoldRelayRow struct {
 	Began     bool
 }
 
-// Holds the relay for base, doubled for each hold since it last accepted an email, to at
-// most most; or longer, if it is held so already. Returns when it is held until, and
-// whether this hold begins a spell.
+// Holds the relay, unless it is held already: for base, doubled for each hold since it last
+// accepted an email, to at most most. Failures while it is held, as of sends made together,
+// don't lengthen it. Returns when it is held until, and whether this hold began a spell.
 func (q *Queries) HoldRelay(ctx context.Context, db DBTX, arg HoldRelayParams) (HoldRelayRow, error) {
 	row := db.QueryRow(ctx, holdRelay,
 		arg.Now,
@@ -327,7 +333,7 @@ WITH clock AS (
 SELECT
     m.id, m.tenant, m.recipient, m.from_address, m.to_address, m.reply_to, m.subject,
     m.text_body, m.html_body, m.headers, m.unsubscribe, m.attempts, m.next_attempt_at,
-    m.sending_at, m.not_after,
+    m.sending_at, m.answer, m.not_after,
     r.held_until,
     EXISTS (
         SELECT 1 FROM /* TEMPLATE: schema */email_suppression AS s WHERE s.address = m.recipient
@@ -360,6 +366,7 @@ type LockEmailToSendRow struct {
 	Attempts      int32
 	NextAttemptAt time.Time
 	SendingAt     *time.Time
+	Answer        []byte
 	NotAfter      *time.Time
 	HeldUntil     *time.Time
 	Suppressed    bool
@@ -387,6 +394,7 @@ func (q *Queries) LockEmailToSend(ctx context.Context, db DBTX, arg LockEmailToS
 		&i.Attempts,
 		&i.NextAttemptAt,
 		&i.SendingAt,
+		&i.Answer,
 		&i.NotAfter,
 		&i.HeldUntil,
 		&i.Suppressed,
@@ -459,23 +467,20 @@ func (q *Queries) QueuedEmailRuns(ctx context.Context, db DBTX, runIds []uuid.UU
 	return items, nil
 }
 
-const relayAccepted = `-- name: RelayAccepted :one
-WITH old AS (
-    SELECT held_since FROM /* TEMPLATE: schema */email_relay WHERE id FOR UPDATE
-)
-UPDATE /* TEMPLATE: schema */email_relay AS r SET holds = 0, held_since = NULL, last_error = ''
-FROM old
-WHERE r.id
-RETURNING (old.held_since IS NOT NULL)::boolean AS ended
+const relayAccepted = `-- name: RelayAccepted :execrows
+UPDATE /* TEMPLATE: schema */email_relay SET holds = 0, held_until = NULL, held_since = NULL, last_error = ''
+WHERE id AND held_since IS NOT NULL
 `
 
-// The relay accepted an email: its holds start again from the shortest, and a spell ends.
-// Returns whether one did.
-func (q *Queries) RelayAccepted(ctx context.Context, db DBTX) (bool, error) {
-	row := db.QueryRow(ctx, relayAccepted)
-	var ended bool
-	err := row.Scan(&ended)
-	return ended, err
+// The relay accepted an email: a spell, if there was one, ends, and its holds start again
+// from the shortest. A relay that isn't held isn't written, so accepted emails don't queue
+// on its row.
+func (q *Queries) RelayAccepted(ctx context.Context, db DBTX) (int64, error) {
+	result, err := db.Exec(ctx, relayAccepted)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const settleEmail = `-- name: SettleEmail :exec
@@ -485,6 +490,7 @@ UPDATE /* TEMPLATE: schema */email SET
     attempts = $3,
     next_attempt_at = $4,
     sending_at = CASE WHEN $1::/* TEMPLATE: schema */email_state = 'unknown' THEN sending_at END,
+    answer = NULL,
     code = $5,
     status = $6,
     step = $7,
@@ -525,6 +531,21 @@ func (q *Queries) SettleEmail(ctx context.Context, db DBTX, arg SettleEmailParam
 		arg.Now,
 		arg.ID,
 	)
+	return err
+}
+
+const storeEmailAnswer = `-- name: StoreEmailAnswer :exec
+UPDATE /* TEMPLATE: schema */email SET answer = $1 WHERE id = $2 AND sending_at = $3
+`
+
+type StoreEmailAnswerParams struct {
+	Answer    []byte
+	ID        uuid.UUID
+	SendingAt *time.Time
+}
+
+func (q *Queries) StoreEmailAnswer(ctx context.Context, db DBTX, arg StoreEmailAnswerParams) error {
+	_, err := db.Exec(ctx, storeEmailAnswer, arg.Answer, arg.ID, arg.SendingAt)
 	return err
 }
 

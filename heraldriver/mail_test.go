@@ -62,7 +62,9 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 		FetchCooldown:        time.Millisecond,
 		FetchPollInterval:    2 * time.Millisecond,
 		JobTimeout:           q.timeout,
-		RescueStuckJobsAfter: Config{Timeout: q.timeout}.RescueAfter(),
+		RescueStuckJobsAfter: q.RescueAfter(),
+		// Shorter than a send, so a shutdown cancels it, and the Mailer's grace carries it.
+		SoftStopTimeout: 50 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)

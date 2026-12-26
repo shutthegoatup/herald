@@ -43,10 +43,11 @@ type MailerConfig struct {
 
 	// ShutdownGrace is how long a send already under way may go on once its run's context
 	// ends, as when the worker shuts down, so a message part-written isn't left unknown.
-	// A send that hasn't begun doesn't begin. Keep it, and the 15 seconds a record may take,
-	// within how long the worker waits for a cancelled handler (drover's StuckTimeout,
-	// default 10 seconds): a worker that stops waiting leaves the send unknown. Default 5
-	// seconds. Negative: none, the send stops at once.
+	// A send that hasn't begun doesn't begin. A worker's own shutdown time comes first:
+	// drover's ShutdownTimeout, River's SoftStopTimeout. Keep ShutdownGrace, with a few
+	// seconds to record the send, within how long the worker then waits for a cancelled
+	// handler (drover's StuckTimeout, default 10 seconds): a process that exits mid-send
+	// leaves the email unknown. Default 5 seconds. Negative: none, the send stops at once.
 	ShutdownGrace time.Duration
 
 	// Retention is how long Prune keeps an email. Default 90 days. Negative keeps them for
@@ -64,16 +65,17 @@ type MailerConfig struct {
 }
 
 // MailerHooks let the application act on what came of its emails, each in the transaction
-// that records it. An error rolls that transaction back, and the run is made again: keep
-// them to writes in the same database.
+// that records it. An error rolls that transaction back, and the record is made again,
+// from the send's answer, which is kept: an email isn't sent again for a hook's error.
+// Keep them to writes in the same database.
 type MailerHooks struct {
 	// OnFailed is told of each email that fails for good.
-	OnFailed func(ctx context.Context, tx pgx.Tx, e EmailOutcome) error
+	OnFailed func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
 
 	// OnUnknown is told of each email sent whose answer was lost: the relay may have
 	// accepted it, so herald won't send it again. The relay's events, or its records,
 	// settle it.
-	OnUnknown func(ctx context.Context, tx pgx.Tx, e EmailOutcome) error
+	OnUnknown func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
 
 	// OnRelayHeld is told when the relay is first held after accepting an email: it
 	// couldn't be reached, secured or logged in to. Every email waits, uncounted, until it
@@ -85,8 +87,8 @@ type MailerHooks struct {
 	OnRelayRecovered func(ctx context.Context, tx pgx.Tx) error
 }
 
-// EmailOutcome is an email a hook is told of.
-type EmailOutcome struct {
+// SettledEmail is an email a hook is told of, as it is settled.
+type SettledEmail struct {
 	ID        EmailID
 	Tenant    Tenant
 	Recipient string

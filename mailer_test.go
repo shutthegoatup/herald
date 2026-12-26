@@ -53,20 +53,20 @@ func (s *scriptedSender) sends() []email.Message {
 
 type mailerLog struct {
 	mu              sync.Mutex
-	failed, unknown []EmailOutcome
+	failed, unknown []SettledEmail
 	held            []Relay
 	recovered       int
 }
 
 func (l *mailerLog) hooks() MailerHooks {
 	return MailerHooks{
-		OnFailed: func(_ context.Context, _ pgx.Tx, e EmailOutcome) error {
+		OnFailed: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.failed = append(l.failed, e)
 			return nil
 		},
-		OnUnknown: func(_ context.Context, _ pgx.Tx, e EmailOutcome) error {
+		OnUnknown: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.unknown = append(l.unknown, e)
@@ -599,8 +599,6 @@ func (t markTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.Comma
 	return tag, err
 }
 
-func (t markTx) Commit(ctx context.Context) error { return t.Tx.Commit(context.WithoutCancel(ctx)) }
-
 func TestAShutdownAfterTheMarkSendsNothing(t *testing.T) {
 	t.Parallel()
 	mt := newMailer(t, MailerConfig{})
@@ -615,5 +613,175 @@ func TestAShutdownAfterTheMarkSendsNothing(t *testing.T) {
 	}
 	if e := mt.get(t, id); e.State != EmailQueued || e.Sending {
 		t.Errorf("email = %+v, want queued, its mark cleared", e)
+	}
+}
+
+// failingFirst fails its first n calls.
+type failingFirst struct {
+	mu sync.Mutex
+	n  int
+}
+
+var errHook = errors.New("the hook failed")
+
+func (f *failingFirst) fail() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.n == 0 {
+		return nil
+	}
+	f.n--
+	return errHook
+}
+
+// A hook's error after a send costs neither the send nor its answer: the record is tried
+// again, and when it keeps failing the answer is kept for the next run to record.
+func TestAHookErrorAfterASendIsRecordedByTheNextRun(t *testing.T) {
+	t.Parallel()
+	for name, res := range map[string]email.Result{
+		"a relay fault": {Outcome: email.Deferred, Step: email.StepConnect, Err: errors.New("unreachable")},
+		"a rejection":   {Outcome: email.Rejected, Step: email.StepEnvelope, Code: 550, Status: email.Status{Class: 5, Subject: 1, Detail: 1}, Err: errors.New("no such user")},
+	} {
+		log, once := &mailerLog{}, &failingFirst{n: recordTries}
+		hooks := log.hooks()
+		onFailed, onHeld := hooks.OnFailed, hooks.OnRelayHeld
+		hooks.OnFailed = func(ctx context.Context, tx pgx.Tx, e SettledEmail) error {
+			if err := once.fail(); err != nil {
+				return err
+			}
+			return onFailed(ctx, tx, e)
+		}
+		hooks.OnRelayHeld = func(ctx context.Context, tx pgx.Tx, r Relay) error {
+			if err := once.fail(); err != nil {
+				return err
+			}
+			return onHeld(ctx, tx, r)
+		}
+		mt := newMailer(t, MailerConfig{Hooks: hooks})
+		mt.sender.then(res)
+		id, run := mt.send(t, "ada@example.org", SendOptions{})
+		if _, err := mt.Attempt(t.Context(), run); !errors.Is(err, errHook) {
+			t.Fatalf("%s: Attempt = %v, want the hook's error", name, err)
+		}
+		mt.attempt(t, t.Context(), run)
+		e := mt.get(t, id)
+		if e.State == EmailUnknown || len(mt.sender.sends()) != 1 || len(log.unknown) != 0 {
+			t.Errorf("%s: email = %+v after %d sends; want it recorded, sent once", name, e, len(mt.sender.sends()))
+		}
+		switch res.Outcome {
+		case email.Rejected:
+			if e.Failure != EmailRejected || len(log.failed) != 1 {
+				t.Errorf("%s: email = %+v, told %d; want rejected, told once", name, e, len(log.failed))
+			}
+			if _, err := mt.Suppression(t.Context(), "ada@example.org"); err != nil {
+				t.Errorf("%s: suppression: %v, want one", name, err)
+			}
+		default:
+			if e.State != EmailQueued || e.Sending || len(log.held) != 1 {
+				t.Errorf("%s: email = %+v, held told %d; want queued for after the hold, told once", name, e, len(log.held))
+			}
+		}
+	}
+}
+
+// Sends that fail together hold the relay once, not once each.
+func TestFaultsTogetherHoldTheRelayOnce(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	login := email.Result{Outcome: email.Refused, Step: email.StepLogin, Code: 535, Err: errors.New("authentication failed")}
+	var runs []RunID
+	for i := range 8 {
+		mt.sender.then(login)
+		_, run := mt.send(t, fmt.Sprintf("user%d@example.org", i), SendOptions{})
+		runs = append(runs, run)
+	}
+	var wg sync.WaitGroup
+	for _, run := range runs {
+		wg.Go(func() { _, _ = mt.Attempt(t.Context(), run) })
+	}
+	wg.Wait()
+	r, err := mt.Relay(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Holds != 1 || r.HeldUntil.Sub(mt.clock.Now()) != relayHold || len(mt.log.held) != 1 {
+		t.Errorf("relay = %+v, told %d; want one hold of %v, told once", r, len(mt.log.held), relayHold)
+	}
+}
+
+// An email accepted while the relay is held, as one sent just before the hold, ends it.
+func TestAnAcceptanceDuringAHoldEndsIt(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	sending, release := make(chan struct{}), make(chan struct{})
+	mt.sender.answers = []func(context.Context) email.Result{
+		func(context.Context) email.Result {
+			close(sending)
+			<-release
+			return email.Result{Outcome: email.Accepted, Code: 250}
+		},
+		func(context.Context) email.Result {
+			return email.Result{Outcome: email.Deferred, Step: email.StepConnect, Err: errors.New("unreachable")}
+		},
+	}
+	_, first := mt.send(t, "ada@example.org", SendOptions{})
+	_, second := mt.send(t, "grace@example.org", SendOptions{})
+	third, run := mt.send(t, "linus@example.org", SendOptions{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = mt.Attempt(t.Context(), first)
+	}()
+	<-sending
+	mt.attempt(t, t.Context(), second)
+	close(release)
+	<-done
+	if r, _ := mt.Relay(t.Context()); !r.HeldUntil.IsZero() || r.Holds != 0 || mt.log.recovered != 1 {
+		t.Errorf("relay = %+v, recovered %d; want no hold, told once", r, mt.log.recovered)
+	}
+	if next := mt.attempt(t, t.Context(), run); next.Kind != Done || mt.get(t, third).State != EmailAccepted {
+		t.Errorf("an email after: %+v, want sent at once", next)
+	}
+}
+
+// A refusal that comes after a run took the send for lost settles the email, and suppresses
+// a gone address.
+func TestALateRejectionReplacesAnInferredUnknown(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	sending, release := make(chan struct{}), make(chan struct{})
+	mt.sender.answers = []func(context.Context) email.Result{func(context.Context) email.Result {
+		close(sending)
+		<-release
+		return email.Result{Outcome: email.Rejected, Step: email.StepEnvelope, Code: 550, Status: email.Status{Class: 5, Subject: 1, Detail: 1}, Err: errors.New("no such user")}
+	}}
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = mt.Attempt(t.Context(), run)
+	}()
+	<-sending
+	mt.clock.Advance(mt.sendLimit + mt.grace + sendSlack)
+	mt.attempt(t, t.Context(), run)
+	close(release)
+	<-done
+	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailRejected {
+		t.Errorf("email = %+v, want rejected", e)
+	}
+	if _, err := mt.Suppression(t.Context(), "ada@example.org"); err != nil {
+		t.Errorf("suppression: %v, want one", err)
+	}
+}
+
+func TestAWaitEndsByTheEmailsNotAfter(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	mt.sender.then(email.Result{Outcome: email.Deferred, Step: email.StepConnect, Err: errors.New("unreachable")})
+	_, first := mt.send(t, "ada@example.org", SendOptions{})
+	mt.attempt(t, t.Context(), first)
+	_, run := mt.send(t, "grace@example.org", SendOptions{NotAfter: mt.clock.Now().Add(5 * time.Second)})
+	if next := mt.attempt(t, t.Context(), run); next.Kind != Wait || next.After > 5*time.Second {
+		t.Errorf("next = %+v, want a wait to the email's NotAfter", next)
 	}
 }

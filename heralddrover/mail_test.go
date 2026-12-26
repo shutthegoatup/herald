@@ -29,7 +29,7 @@ func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQu
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return mailQueue{New(d, Config{Queue: "herald_email", Logger: heraldtest.Quiet})}
+	return mailQueue{NewEmail(d, Config{Logger: heraldtest.Quiet})}
 }
 
 func (q mailQueue) Prepare(t testing.TB, m *herald.Mailer) {
@@ -46,6 +46,8 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 		PollIntervalMax: 5 * time.Millisecond,
 		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
 		Logger:          heraldtest.Quiet,
+		// Shorter than a send, so a shutdown cancels it, and the Mailer's grace carries it.
+		ShutdownTimeout: 50 * time.Millisecond,
 	})
 	q.Register(w, m, drover.Concurrency(concurrency))
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -62,4 +64,17 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 	}
 	t.Cleanup(stop)
 	return stop
+}
+
+func TestAQueueRefusesTheOtherKindsDeclare(t *testing.T) {
+	t.Parallel()
+	if err := NewEmail(nil, Config{}).Declare(t.Context(), nil); err == nil {
+		t.Error("an email queue declared for a Client")
+	}
+	if err := New(nil, Config{}).DeclareEmail(t.Context(), nil, 0, 0); err == nil {
+		t.Error("a Client's queue declared for a Mailer")
+	}
+	if q := NewEmail(nil, Config{}); q.name != "herald_email" {
+		t.Errorf("an email queue is named %q, want herald_email", q.name)
+	}
 }

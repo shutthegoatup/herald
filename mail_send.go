@@ -84,21 +84,29 @@ func address(a string) string { return strings.ToLower(a) }
 //
 // When ctx ends during a send, the send has MailerConfig.ShutdownGrace to finish; a send
 // that hasn't begun doesn't, and the run waits to be made again. The outcome is recorded
-// whether or not ctx has ended.
+// whether or not ctx has ended. Call it on a Mailer on herald's pool, not one bound to a
+// transaction by With: the mark must commit before the send.
 func (m *Mailer) Attempt(ctx context.Context, run RunID) (Next, error) {
+	if ctx.Err() != nil {
+		return Next{Kind: Wait}, nil
+	}
 	var (
 		next = Next{Kind: Done}
 		send *dbsqlc.LockEmailToSendRow
 	)
-	err := m.inTx(ctx, func(tx pgx.Tx) error {
-		row, err := m.queries.LockEmailToSend(ctx, m.on(tx), dbsqlc.LockEmailToSendParams{RunID: uuid.UUID(run), Now: m.clock()})
+	// The mark commits whether or not ctx ends meanwhile: a mark cancelled half-way could be
+	// left committed with no send behind it, and taken for a send that was lost.
+	markCtx, cancelMark := outlive(ctx)
+	defer cancelMark()
+	err := m.inTx(markCtx, func(tx pgx.Tx) error {
+		row, err := m.queries.LockEmailToSend(markCtx, m.on(tx), dbsqlc.LockEmailToSendParams{RunID: uuid.UUID(run), Now: m.clock()})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		next, send, err = m.prepare(ctx, tx, row)
+		next, send, err = m.prepare(markCtx, tx, row)
 		return err
 	})
 	if err != nil || send == nil {
@@ -114,8 +122,18 @@ func (m *Mailer) Attempt(ctx context.Context, run RunID) (Next, error) {
 func (m *Mailer) prepare(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailToSendRow) (Next, *dbsqlc.LockEmailToSendRow, error) {
 	now := row.Now
 	q := m.on(tx)
-	outcome := EmailOutcome{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient}
+	outcome := SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient}
 	switch {
+	case row.SendingAt != nil && row.Answer != nil:
+		res, err := answerFrom(row.Answer)
+		if err != nil {
+			return Next{}, nil, err
+		}
+		next, err := m.record(ctx, tx, dbsqlc.LockEmailSentRow{
+			ID: row.ID, Tenant: row.Tenant, Recipient: row.Recipient, Attempts: row.Attempts,
+			State: dbsqlc.EmailStateQueued, Now: now,
+		}, res)
+		return next, nil, err
 	case row.SendingAt != nil:
 		lostAfter := m.sendLimit + max(m.grace, 0) + sendSlack
 		if since := now.Sub(*row.SendingAt); since < lostAfter {
@@ -127,17 +145,25 @@ func (m *Mailer) prepare(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailToS
 	case row.Suppressed:
 		return m.fail(ctx, tx, row.ID, row.Attempts, now, outcome, EmailSuppressed, nil)
 	case now.Before(row.NextAttemptAt):
-		return Next{Kind: Wait, After: row.NextAttemptAt.Sub(now)}, nil, nil
+		return Next{Kind: Wait, After: until(row.NextAttemptAt.Sub(now), now, row.NotAfter)}, nil, nil
 	case row.HeldUntil != nil && now.Before(*row.HeldUntil):
 		held := row.HeldUntil.Sub(now)
 		// Spread over as long again, so a backlog doesn't come back at once.
-		return Next{Kind: Wait, After: held + rand.N(held)}, nil, nil
+		return Next{Kind: Wait, After: until(held+rand.N(held), now, row.NotAfter)}, nil, nil
 	}
 	if err := m.queries.MarkEmailSending(ctx, q, dbsqlc.MarkEmailSendingParams{ID: row.ID, Now: &now}); err != nil {
 		return Next{}, nil, err
 	}
 	row.SendingAt = &now
 	return Next{}, &row, nil
+}
+
+// until is wait, or less if the email expires sooner, so it fails as expired on time.
+func until(wait time.Duration, now time.Time, notAfter *time.Time) time.Duration {
+	if notAfter == nil {
+		return wait
+	}
+	return min(wait, notAfter.Sub(now))
 }
 
 // sendOnce sends the email. Its context ends ShutdownGrace after ctx does, or at SendLimit.
@@ -170,8 +196,32 @@ func (m *Mailer) sendOnce(ctx context.Context, row dbsqlc.LockEmailToSendRow) em
 }
 
 // settle records what came of the send marked at send.SendingAt, and says what the run does
-// next.
+// next. A record that fails, as on a hook's error, is tried again; one that keeps failing
+// leaves the answer with the mark, for the next run to record, and is herald's fault.
 func (m *Mailer) settle(ctx context.Context, send dbsqlc.LockEmailToSendRow, res email.Result) (Next, error) {
+	for try := 1; ; try++ {
+		next, err := m.settleOnce(ctx, send, res)
+		if err == nil {
+			return next, nil
+		}
+		if try == recordTries || ctx.Err() != nil {
+			answer, jerr := json.Marshal(answerOf(res))
+			if jerr == nil {
+				jerr = m.queries.StoreEmailAnswer(ctx, m.conn(), dbsqlc.StoreEmailAnswerParams{ID: send.ID, SendingAt: send.SendingAt, Answer: answer})
+			}
+			if jerr != nil {
+				m.logger.ErrorContext(ctx, "herald: an email's answer couldn't be kept, and the send will be taken for lost", "email", EmailID(send.ID), "error", jerr)
+			}
+			return Next{}, err
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Duration(try) * time.Second):
+		}
+	}
+}
+
+func (m *Mailer) settleOnce(ctx context.Context, send dbsqlc.LockEmailToSendRow, res email.Result) (Next, error) {
 	next := Next{Kind: Done}
 	err := m.inTx(ctx, func(tx pgx.Tx) error {
 		row, err := m.queries.LockEmailSent(ctx, m.on(tx), dbsqlc.LockEmailSentParams{ID: send.ID, SendingAt: send.SendingAt, Now: m.clock()})
@@ -193,9 +243,18 @@ func (m *Mailer) settle(ctx context.Context, send dbsqlc.LockEmailToSendRow, res
 func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSentRow, res email.Result) (Next, error) {
 	now := row.Now
 	q := m.on(tx)
-	outcome := EmailOutcome{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: res.Err}
-	if row.State == dbsqlc.EmailStateUnknown && res.Outcome != email.Accepted {
-		return Next{Kind: Done}, nil
+	outcome := SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: res.Err}
+	if row.State == dbsqlc.EmailStateUnknown {
+		// A late answer that settles the email replaces the guess; one that would send it
+		// again can't, as it was given up on.
+		switch res.Outcome {
+		case email.Accepted, email.Refused, email.Rejected, email.Invalid:
+		default:
+			return Next{Kind: Done}, nil
+		}
+		if res.Step.Relay() {
+			return Next{Kind: Done}, nil
+		}
 	}
 	answered := row.Attempts + 1
 	switch {
@@ -207,7 +266,7 @@ func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSent
 		if err != nil {
 			return Next{}, err
 		}
-		if ended && m.hooks.OnRelayRecovered != nil {
+		if ended > 0 && m.hooks.OnRelayRecovered != nil {
 			if err := m.hooks.OnRelayRecovered(ctx, tx); err != nil {
 				return Next{}, err
 			}
@@ -283,12 +342,12 @@ func (m *Mailer) clear(ctx context.Context, q templated, id uuid.UUID, now, next
 	})
 }
 
-func (m *Mailer) fail(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome EmailOutcome, f EmailFailure, res *email.Result) (Next, *dbsqlc.LockEmailToSendRow, error) {
+func (m *Mailer) fail(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, f EmailFailure, res *email.Result) (Next, *dbsqlc.LockEmailToSendRow, error) {
 	next, err := m.failNext(ctx, tx, id, attempts, now, outcome, f, res)
 	return next, nil, err
 }
 
-func (m *Mailer) failNext(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome EmailOutcome, f EmailFailure, res *email.Result) (Next, error) {
+func (m *Mailer) failNext(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, f EmailFailure, res *email.Result) (Next, error) {
 	var r email.Result
 	if res != nil {
 		r = *res
@@ -306,7 +365,7 @@ func (m *Mailer) failNext(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts
 	return Next{Kind: Done, Err: fmt.Errorf("herald: the email failed as %s: %w", f, cmpErr(r.Err, errors.New(string(f))))}, nil
 }
 
-func (m *Mailer) unknown(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome EmailOutcome, cause error) error {
+func (m *Mailer) unknown(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, cause error) error {
 	if err := m.queries.SettleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateUnknown, nil, attempts, now, email.Result{Err: cause})); err != nil {
 		return err
 	}
@@ -381,7 +440,7 @@ func (m *Mailer) Abandon(ctx context.Context, runs ...RunID) error {
 			if err != nil {
 				return err
 			}
-			outcome := EmailOutcome{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: errQueueGaveUpOnEmail}
+			outcome := SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: errQueueGaveUpOnEmail}
 			if row.State == dbsqlc.EmailStateUnknown {
 				outcome.State = EmailUnknown
 				if m.hooks.OnUnknown != nil {
@@ -400,4 +459,35 @@ func (m *Mailer) Abandon(ctx context.Context, runs ...RunID) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// storedAnswer is a send's answer as the email keeps it until it is recorded.
+type storedAnswer struct {
+	Outcome  email.Outcome `json:"outcome"`
+	Code     int           `json:"code,omitzero"`
+	Status   string        `json:"status,omitzero"`
+	Step     email.Step    `json:"step,omitzero"`
+	Response string        `json:"response,omitzero"`
+	Err      string        `json:"error,omitzero"`
+}
+
+func answerOf(r email.Result) storedAnswer {
+	a := storedAnswer{Outcome: r.Outcome, Code: r.Code, Step: r.Step, Response: r.Response, Err: errText(r.Err)}
+	if r.Status != (email.Status{}) {
+		a.Status = r.Status.String()
+	}
+	return a
+}
+
+func answerFrom(b []byte) (email.Result, error) {
+	var a storedAnswer
+	if err := json.Unmarshal(b, &a); err != nil {
+		return email.Result{}, fmt.Errorf("herald: reading a kept answer: %w", err)
+	}
+	r := email.Result{Outcome: a.Outcome, Code: a.Code, Step: a.Step, Response: a.Response}
+	r.Status, _ = email.ParseStatus(a.Status)
+	if a.Err != "" {
+		r.Err = errors.New(a.Err)
+	}
+	return r, nil
 }

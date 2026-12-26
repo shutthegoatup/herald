@@ -30,6 +30,9 @@ CREATE TABLE /* TEMPLATE: schema */email (
     -- Set, and committed, before each send, and cleared when its outcome is recorded: a run
     -- that finds it set with no outcome knows a send may have been accepted.
     sending_at timestamptz,
+    -- The marked send's answer, kept when recording it failed, as on a hook's error: the
+    -- next run records it again rather than taking the send for lost.
+    answer jsonb,
     not_after timestamptz,
     code integer,
     status text,
@@ -42,8 +45,6 @@ CREATE TABLE /* TEMPLATE: schema */email (
 );
 
 CREATE INDEX email_run ON /* TEMPLATE: schema */email (run_id) WHERE state = 'queued';
-CREATE INDEX email_tenant_id ON /* TEMPLATE: schema */email (tenant, id);
-CREATE INDEX email_recipient ON /* TEMPLATE: schema */email (recipient, created_at);
 CREATE INDEX email_created ON /* TEMPLATE: schema */email (created_at);
 
 CREATE TYPE /* TEMPLATE: schema */email_suppression_reason AS ENUM (

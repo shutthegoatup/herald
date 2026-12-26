@@ -21,7 +21,7 @@ WITH clock AS (
 SELECT
     m.id, m.tenant, m.recipient, m.from_address, m.to_address, m.reply_to, m.subject,
     m.text_body, m.html_body, m.headers, m.unsubscribe, m.attempts, m.next_attempt_at,
-    m.sending_at, m.not_after,
+    m.sending_at, m.answer, m.not_after,
     r.held_until,
     EXISTS (
         SELECT 1 FROM /* TEMPLATE: schema */email_suppression AS s WHERE s.address = m.recipient
@@ -35,6 +35,9 @@ FOR UPDATE OF m;
 
 -- name: MarkEmailSending :exec
 UPDATE /* TEMPLATE: schema */email SET sending_at = @now, updated_at = @now WHERE id = @id;
+
+-- name: StoreEmailAnswer :exec
+UPDATE /* TEMPLATE: schema */email SET answer = @answer WHERE id = @id AND sending_at = @sending_at;
 
 -- name: LockEmailSent :one
 -- The email whose send was marked at sending_at, if no other run has settled it since but
@@ -57,6 +60,7 @@ UPDATE /* TEMPLATE: schema */email SET
     attempts = @attempts,
     next_attempt_at = @next_attempt_at,
     sending_at = CASE WHEN @state::/* TEMPLATE: schema */email_state = 'unknown' THEN sending_at END,
+    answer = NULL,
     code = sqlc.narg('code'),
     status = sqlc.narg('status'),
     step = sqlc.narg('step'),
@@ -71,6 +75,7 @@ WHERE id = @id;
 -- sent again.
 UPDATE /* TEMPLATE: schema */email SET
     sending_at = NULL,
+    answer = NULL,
     next_attempt_at = greatest(next_attempt_at, @next_attempt_at),
     code = sqlc.narg('code'),
     status = sqlc.narg('status'),
@@ -93,28 +98,29 @@ FROM /* TEMPLATE: schema */email_suppression
 WHERE address = @address;
 
 -- name: HoldRelay :one
--- Holds the relay for base, doubled for each hold since it last accepted an email, to at
--- most most; or longer, if it is held so already. Returns when it is held until, and
--- whether this hold begins a spell.
-UPDATE /* TEMPLATE: schema */email_relay SET
-    held_until = greatest(held_until, sqlc.arg('now')::timestamptz +
-        least(sqlc.arg('base')::interval * power(2, least(holds, 30)), sqlc.arg('most')::interval)),
-    holds = holds + 1,
-    held_since = coalesce(held_since, sqlc.arg('now')::timestamptz),
-    last_error = @last_error
-WHERE id
-RETURNING held_until::timestamptz AS held_until, (holds = 1 OR held_since = sqlc.arg('now')::timestamptz)::boolean AS began;
-
--- name: RelayAccepted :one
--- The relay accepted an email: its holds start again from the shortest, and a spell ends.
--- Returns whether one did.
+-- Holds the relay, unless it is held already: for base, doubled for each hold since it last
+-- accepted an email, to at most most. Failures while it is held, as of sends made together,
+-- don't lengthen it. Returns when it is held until, and whether this hold began a spell.
 WITH old AS (
-    SELECT held_since FROM /* TEMPLATE: schema */email_relay WHERE id FOR UPDATE
+    SELECT held_until, held_since FROM /* TEMPLATE: schema */email_relay WHERE id FOR UPDATE
 )
-UPDATE /* TEMPLATE: schema */email_relay AS r SET holds = 0, held_since = NULL, last_error = ''
+UPDATE /* TEMPLATE: schema */email_relay AS r SET
+    held_until = CASE WHEN old.held_until IS NULL OR old.held_until <= sqlc.arg('now')::timestamptz
+        THEN sqlc.arg('now')::timestamptz + least(sqlc.arg('base')::interval * power(2, least(r.holds, 30)), sqlc.arg('most')::interval)
+        ELSE old.held_until END,
+    holds = r.holds + (old.held_until IS NULL OR old.held_until <= sqlc.arg('now')::timestamptz)::integer,
+    held_since = coalesce(old.held_since, sqlc.arg('now')::timestamptz),
+    last_error = @last_error
 FROM old
 WHERE r.id
-RETURNING (old.held_since IS NOT NULL)::boolean AS ended;
+RETURNING r.held_until::timestamptz AS held_until, (old.held_since IS NULL)::boolean AS began;
+
+-- name: RelayAccepted :execrows
+-- The relay accepted an email: a spell, if there was one, ends, and its holds start again
+-- from the shortest. A relay that isn't held isn't written, so accepted emails don't queue
+-- on its row.
+UPDATE /* TEMPLATE: schema */email_relay SET holds = 0, held_until = NULL, held_since = NULL, last_error = ''
+WHERE id AND held_since IS NOT NULL;
 
 -- name: EmailRelay :one
 SELECT held_until, holds, held_since, last_error FROM /* TEMPLATE: schema */email_relay WHERE id;
