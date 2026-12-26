@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+From v0.2.0, every merge to main is released and the changes are in each
+[release's notes](https://github.com/shutthegoatup/herald/releases), which open with any
+breaking changes and say when the schema changed.
 
 ## v0.2.0 (2026-12-26)
 

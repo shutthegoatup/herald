@@ -1,0 +1,73 @@
+name: PR
+
+# The title becomes the merge commit's and decides the version the merge releases, so both
+# checks run again when it is edited.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  GORELEASE_VERSION: v0.0.0-20261206190424-7640f1e0f9bf
+
+jobs:
+  title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: the title is a Conventional Commits header
+        shell: bash
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|perf|refactor|docs|test|build|ci|chore|revert)(\([a-z0-9/._-]+\))?!?: .+'
+          if [[ ! $TITLE =~ $pattern && ! $TITLE =~ ^Revert\ \".+\"$ ]]; then
+            echo "::error::The title is not <type>[(scope)][!]: <summary>. feat releases a minor version, ! a breaking one, anything else a patch."
+            exit 1
+          fi
+
+  # Reports how the exported API differs from the latest release, and fails an incompatible
+  # change whose title is not marked breaking, so that its release calls it out.
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # The newest patch release, with its security fixes, not a cached older one.
+          check-latest: true
+      - name: API changes since each module's latest release
+        shell: bash
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          # gorelease compares with releases fetched straight from GitHub: the proxy and checksum
+          # database can take a while to learn of a release made moments ago.
+          GOPRIVATE: github.com/${{ github.repository }}
+        run: |
+          for module in ""; do
+            prefix=${module:+$module/}
+            base=$(git tag --merged HEAD | grep -E "^${prefix}v[0-9]+\.[0-9]+\.[0-9]+$" | sort -V | tail -n 1 || true)
+            if [ -z "$base" ]; then
+              echo "No release of ${module:-the root module} to compare with yet."
+              continue
+            fi
+            echo "# ${module:-root module}" >> "$GITHUB_STEP_SUMMARY"
+            go -C "${module:-.}" run golang.org/x/exp/cmd/gorelease@"$GORELEASE_VERSION" -base="${base#"$prefix"}" > "$RUNNER_TEMP/api.txt"
+            tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/api.txt"
+            # gorelease also reports unexported names, such as a type that stops being
+            # comparable, which no user can see; any other incompatible line breaks users.
+            breaking=$(awk '
+              /^# / || /^## / { on = ($0 == "## incompatible changes"); next }
+              on && NF && !/^\(?\*?[a-z_][A-Za-z0-9_]*[).:]/
+            ' "$RUNNER_TEMP/api.txt")
+            if [ -n "$breaking" ] && [[ ! $TITLE =~ ^[a-z]+(\([^\)]*\))?!: ]]; then
+              echo "::error::The exported API of ${module:-the root module} changed incompatibly since $base. Mark the title breaking (feat!: …) and start a paragraph of the description with 'BREAKING CHANGE:' saying what users must change."
+              exit 1
+            fi
+          done
