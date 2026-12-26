@@ -465,6 +465,27 @@ func (q *Queries) HoldEndpoint(ctx context.Context, db DBTX, arg HoldEndpointPar
 	return err
 }
 
+const holdFaultClock = `-- name: HoldFaultClock :exec
+UPDATE /* TEMPLATE: schema */delivery SET
+    faulting_since = greatest(coalesce(faulting_since, posted_at), $1::timestamptz)
+WHERE run_id = $2 AND status = 'queued' AND attempts = $3
+    AND coalesce(faulting_since, posted_at) IS NOT NULL
+`
+
+type HoldFaultClockParams struct {
+	Released time.Time
+	RunID    uuid.UUID
+	Attempts int32
+}
+
+// Starts the delivery's fault clock again when it is released from its endpoint's hold,
+// which is no fault of herald's, if it is running: as for an attempt sent and never
+// recorded.
+func (q *Queries) HoldFaultClock(ctx context.Context, db DBTX, arg HoldFaultClockParams) error {
+	_, err := db.Exec(ctx, holdFaultClock, arg.Released, arg.RunID, arg.Attempts)
+	return err
+}
+
 const insertAttempt = `-- name: InsertAttempt :exec
 INSERT INTO /* TEMPLATE: schema */attempt (delivery_id, n, started_at, duration, outcome, http_status, error, body)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -853,25 +874,36 @@ func (q *Queries) QueuedRuns(ctx context.Context, db DBTX, runIds []uuid.UUID) (
 
 const requeueDeliveries = `-- name: RequeueDeliveries :exec
 WITH clock AS (
-    SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
+    SELECT coalesce($5::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET
     status = 'queued', failure = NULL, delivered_at = NULL,
     run_id = r.run_id, round_base = d.attempts,
-    next_attempt_at = c.now, updated_at = c.now
-FROM (SELECT unnest($1::uuid[]) AS id, unnest($2::uuid[]) AS run_id) AS r, clock AS c
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL,
+    next_attempt_at = c.now + ($1::interval + random() * $2::interval), updated_at = c.now
+FROM (SELECT unnest($3::uuid[]) AS id, unnest($4::uuid[]) AS run_id) AS r, clock AS c
 WHERE d.id = r.id
 `
 
 type RequeueDeliveriesParams struct {
+	After  time.Duration
+	Spread time.Duration
 	Ids    []uuid.UUID
 	RunIds []uuid.UUID
 	Now    *time.Time
 }
 
-// Starts a new run of each delivery: due now, with a fresh schedule.
+// Starts a new run of each delivery, with a fresh schedule: due after @after, and up to
+// @spread later, so a backlog doesn't all come at once. What the old run had sent and never
+// recorded, and its faults, are its own.
 func (q *Queries) RequeueDeliveries(ctx context.Context, db DBTX, arg RequeueDeliveriesParams) error {
-	_, err := db.Exec(ctx, requeueDeliveries, arg.Ids, arg.RunIds, arg.Now)
+	_, err := db.Exec(ctx, requeueDeliveries,
+		arg.After,
+		arg.Spread,
+		arg.Ids,
+		arg.RunIds,
+		arg.Now,
+	)
 	return err
 }
 

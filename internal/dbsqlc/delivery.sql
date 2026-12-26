@@ -181,14 +181,17 @@ WHERE e.id = @id AND e.tenant = @tenant
 FOR KEY SHARE OF e;
 
 -- name: RequeueDeliveries :exec
--- Starts a new run of each delivery: due now, with a fresh schedule.
+-- Starts a new run of each delivery, with a fresh schedule: due after @after, and up to
+-- @spread later, so a backlog doesn't all come at once. What the old run had sent and never
+-- recorded, and its faults, are its own.
 WITH clock AS (
     SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
 )
 UPDATE /* TEMPLATE: schema */delivery AS d SET
     status = 'queued', failure = NULL, delivered_at = NULL,
     run_id = r.run_id, round_base = d.attempts,
-    next_attempt_at = c.now, updated_at = c.now
+    posted_at = NULL, unrecorded = 0, faulting_since = NULL,
+    next_attempt_at = c.now + (sqlc.arg('after')::interval + random() * sqlc.arg('spread')::interval), updated_at = c.now
 FROM (SELECT unnest(@ids::uuid[]) AS id, unnest(@run_ids::uuid[]) AS run_id) AS r, clock AS c
 WHERE d.id = r.id;
 
@@ -230,6 +233,15 @@ SELECT key FROM /* TEMPLATE: schema */ticket_key;
 -- and never recorded, if there is one.
 UPDATE /* TEMPLATE: schema */delivery SET faulting_since = coalesce(faulting_since, posted_at, @now)
 WHERE run_id = @run_id AND status = 'queued' AND attempts = @attempts;
+
+-- name: HoldFaultClock :exec
+-- Starts the delivery's fault clock again when it is released from its endpoint's hold,
+-- which is no fault of herald's, if it is running: as for an attempt sent and never
+-- recorded.
+UPDATE /* TEMPLATE: schema */delivery SET
+    faulting_since = greatest(coalesce(faulting_since, posted_at), @released::timestamptz)
+WHERE run_id = @run_id AND status = 'queued' AND attempts = @attempts
+    AND coalesce(faulting_since, posted_at) IS NOT NULL;
 
 -- name: MarkPosting :execrows
 -- Marks the delivery as sent before it is: if the attempt is never recorded, the next run

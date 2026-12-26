@@ -76,6 +76,18 @@ WHERE d.endpoint_id = @id
 ORDER BY d.id
 FOR UPDATE OF d;
 
+-- name: LockEndpointRetries :many
+-- Up to @max of the endpoint's deliveries that failed at the URL it had until @moved and are
+-- still to be retried, skipping any an attempt is being recorded for.
+SELECT d.id FROM /* TEMPLATE: schema */delivery AS d
+WHERE d.endpoint_id = @id AND d.status = 'queued' AND d.attempts > d.round_base AND d.updated_at <= @moved
+ORDER BY d.id
+LIMIT @max
+FOR UPDATE OF d SKIP LOCKED;
+
+-- name: EndpointURL :one
+SELECT url FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant FOR NO KEY UPDATE;
+
 -- name: DeleteEndpoint :execrows
 DELETE FROM /* TEMPLATE: schema */endpoint WHERE id = @id AND tenant = @tenant;
 

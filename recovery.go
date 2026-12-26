@@ -203,6 +203,11 @@ func batchSize(limit int) (int, error) {
 
 // requeue starts a new run of each delivery, which the caller holds.
 func (c *Client) requeue(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) error {
+	return c.requeueSpread(ctx, tx, ids, 0, 0)
+}
+
+// requeueSpread is requeue, with the deliveries due after after and over spread.
+func (c *Client) requeueSpread(ctx context.Context, tx pgx.Tx, ids []uuid.UUID, after, spread time.Duration) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -210,7 +215,7 @@ func (c *Client) requeue(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) error 
 	for i := range ids {
 		runs[i] = uuid.NewV7()
 	}
-	if err := c.queries.RequeueDeliveries(ctx, c.on(tx), dbsqlc.RequeueDeliveriesParams{Ids: ids, RunIds: runs, Now: c.clock()}); err != nil {
+	if err := c.queries.RequeueDeliveries(ctx, c.on(tx), dbsqlc.RequeueDeliveriesParams{Ids: ids, RunIds: runs, Now: c.clock(), After: after, Spread: spread}); err != nil {
 		return err
 	}
 	return c.queue.Enqueue(ctx, tx, runIDs(runs))
