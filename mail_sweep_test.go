@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/shutthegoatup/herald/email"
 )
@@ -327,7 +328,7 @@ func TestAnAbandonedEmailThatMayHaveBeenSentIsLookedUp(t *testing.T) {
 	}
 }
 
-func TestALookupCtxEndedGivesTheEmailBackUncounted(t *testing.T) {
+func TestALookupCtxEndedIsAFailure(t *testing.T) {
 	t.Parallel()
 	lookup := &fakeLookup{}
 	mt := newMailer(t, MailerConfig{Lookup: lookup})
@@ -337,21 +338,67 @@ func TestALookupCtxEndedGivesTheEmailBackUncounted(t *testing.T) {
 		lookup.during = nil
 		cancel()
 	}
-	lookup.err = context.Canceled
+	lookup.errs = []error{context.Canceled}
 	mt.clock.Advance(time.Hour)
-	if s, _ := mt.Sweep(ctx, 10); s.Failed != 0 {
-		t.Errorf("a cancelled sweep counted %+v as failed", s)
+	if s, err := mt.Sweep(ctx, 10); err != nil || s != (Swept{LookedUp: 1, Failed: 1}) {
+		t.Errorf("a cancelled sweep: %+v, %v; want its lookup failed", s, err)
 	}
-	lookup.mu.Lock()
-	lookup.err = nil
-	lookup.mu.Unlock()
-	if s := mt.sweep(t); s.LookedUp != 1 {
-		t.Errorf("after the cancelled sweep: %+v, want it due again at once", s)
+	if s := mt.sweep(t); s.LookedUp != 0 {
+		t.Errorf("right after: %+v, want it left until its retry", s)
 	}
-	// Neither counted against the schedule: the next is six hours on.
+	mt.clock.Advance(lookupRetry)
+	if s := mt.sweep(t); s != (Swept{LookedUp: 1}) {
+		t.Errorf("at its retry: %+v, want it looked up", s)
+	}
+	// The failure didn't count against the schedule: the next is six hours on.
 	mt.clock.Advance(6 * time.Hour)
 	if mt.sweep(t); lookup.times(id) != 3 {
 		t.Errorf("looked up %d times, want 3", lookup.times(id))
+	}
+}
+
+func TestAnAnswerThatCantBeStoredIsNotAFailure(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	id := mt.accepted(t, "ada@example.org")
+	lookup.set(id, LookedUp{Found: true, Events: []EmailEvent{{Provider: "test", Key: "k", Kind: EventDelivered, Recipient: "ada@example.org", Payload: []byte(`{}`)}}})
+	rename := func(from, to string) {
+		if _, err := pool(t).Exec(t.Context(), "ALTER TABLE "+mt.schema+"."+from+" RENAME TO "+to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup.during = func() { rename("email_event", "gone") }
+	mt.clock.Advance(time.Hour)
+	if s, err := mt.Sweep(t.Context(), 10); err == nil || s.Failed != 0 {
+		t.Fatalf("Sweep = %+v, %v; want the store's error, no failure", s, err)
+	}
+	lookup.during = nil
+	rename("gone", "email_event")
+	var failures int
+	if err := pool(t).QueryRow(t.Context(), "SELECT lookup_failures FROM "+mt.schema+".email WHERE id = $1", uuid.UUID(id)).Scan(&failures); err != nil || failures != 0 {
+		t.Errorf("lookup_failures = %d, %v; want the store's error not counted", failures, err)
+	}
+	mt.clock.Advance(lookupRetry)
+	if s := mt.sweep(t); s != (Swept{LookedUp: 1, Events: 1}) {
+		t.Errorf("once the store is back: swept %+v, want the event stored", s)
+	}
+}
+
+func TestALookupGivingInvalidEventsEnds(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	id := mt.accepted(t, "ada@example.org")
+	lookup.set(id, LookedUp{Found: true, Events: []EmailEvent{{Kind: EventDelivered, Recipient: "ada@example.org"}}})
+	for range 7 * 24 * 6 {
+		mt.clock.Advance(10 * time.Minute)
+		if _, err := mt.Sweep(t.Context(), 10); err != nil && !errors.Is(err, ErrInvalidEvent) {
+			t.Fatal(err)
+		}
+	}
+	if n, want := lookup.times(id), maxLookupFailures*len(DefaultLookupAfter()); n != want {
+		t.Errorf("looked up %d times over a week, want %d", n, want)
 	}
 }
 

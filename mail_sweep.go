@@ -64,7 +64,8 @@ type Swept struct {
 	Accepted int
 	// Events is how many new events were stored.
 	Events int
-	// Failed is how many lookups failed, to be tried again shortly.
+	// Failed is how many lookups failed, by the provider's error or ctx's, to be tried
+	// again sooner.
 	Failed int
 }
 
@@ -80,7 +81,7 @@ type Swept struct {
 // needs one. Emails settled before v0.11.0 aren't looked up.
 //
 // It stops when ctx ends, and returns the errors storing what was found, having gone on
-// with the rest; a provider's error is counted in Failed and logged.
+// with the rest; a lookup that failed, the provider's error or ctx's, is counted in Failed.
 func (m *Mailer) Sweep(ctx context.Context, limit int) (Swept, error) {
 	if m.lookup == nil {
 		return Swept{}, ErrNoLookup
@@ -111,20 +112,23 @@ func (m *Mailer) Sweep(ctx context.Context, limit int) (Swept, error) {
 
 func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupRow, swept *Swept) error {
 	end := dbsqlc.EndEmailLookupParams{ID: row.ID, Lookups: row.Lookups, LeasedUntil: row.LeasedUntil}
-	// release gives the claim back, if ctx has ended too: as it was if ctx ended the
-	// lookup, else to be tried again sooner, uncounted unless it has failed too often.
-	release := func(cause error) error {
-		switch {
-		case ctx.Err() != nil:
-			end.Failures, end.LookupAt = row.LookupFailures, &row.Now
-		case row.LookupFailures+1 >= maxLookupFailures:
-			swept.Failed++
+	// failed ends a lookup the provider failed, or ctx ended: it is tried again sooner,
+	// uncounted, unless it has failed too often in a row.
+	failed := func() error {
+		swept.Failed++
+		if row.LookupFailures+1 >= maxLookupFailures {
 			end.Counted, end.LookupAt = true, m.lookupAt(row.Now, int(row.Lookups)+1)
-		default:
-			swept.Failed++
+		} else {
 			t := row.Now.Add(lookupRetry << row.LookupFailures)
 			end.Failures, end.LookupAt = row.LookupFailures+1, &t
 		}
+		return m.queries.EndEmailLookup(context.WithoutCancel(ctx), m.conn(), end)
+	}
+	// giveBack ends a lookup whose answer couldn't be stored: it is tried again shortly,
+	// as it was.
+	giveBack := func(cause error) error {
+		t := row.Now.Add(lookupRetry)
+		end.Failures, end.LookupAt = row.LookupFailures, &t
 		return errors.Join(cause, m.queries.EndEmailLookup(context.WithoutCancel(ctx), m.conn(), end))
 	}
 	got, err := m.lookup.LookupEmail(ctx, SentEmail{ID: EmailID(row.ID), Recipient: row.Recipient, SentAt: row.SentAt})
@@ -132,15 +136,19 @@ func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupRow, s
 		if ctx.Err() == nil {
 			m.logger.WarnContext(ctx, "herald: looking an email up failed, and is tried again", "email", row.ID, "failures", row.LookupFailures+1, "error", err)
 		}
-		return release(nil)
+		return failed()
 	}
 	for _, ev := range got.Events {
 		if ev.Email == (EmailID{}) {
 			ev.Email = EmailID(row.ID)
 		}
 		stored, err := m.RecordEvent(ctx, ev)
+		if errors.Is(err, ErrInvalidEvent) {
+			m.logger.ErrorContext(ctx, "herald: the provider's lookup gave an invalid event", "email", row.ID, "error", err)
+			return errors.Join(err, failed())
+		}
 		if err != nil {
-			return release(fmt.Errorf("herald: recording what the provider has of email %s: %w", row.ID, err))
+			return giveBack(fmt.Errorf("herald: recording what the provider has of email %s: %w", row.ID, err))
 		}
 		if stored {
 			swept.Events++
@@ -149,13 +157,14 @@ func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupRow, s
 	if got.Found && row.State == dbsqlc.EmailStateUnknown {
 		n, err := m.queries.AcceptUnknownEmail(ctx, m.conn(), dbsqlc.AcceptUnknownEmailParams{ID: row.ID, Now: row.Now})
 		if err != nil {
-			return release(err)
+			return giveBack(err)
 		}
 		swept.Accepted += int(n)
 	}
 	end.Counted, end.LookupAt = true, m.lookupAt(row.Now, int(row.Lookups)+1)
 	if err := m.queries.EndEmailLookup(ctx, m.conn(), end); err != nil {
-		return release(err)
+		end.Counted = false
+		return giveBack(err)
 	}
 	return nil
 }
