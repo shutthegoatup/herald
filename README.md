@@ -24,7 +24,14 @@ Status: v0.x. The API may change in a minor release until v1.
   describes: signed with the official library's symmetric (v1) scheme, posted only to public
   addresses, with the spec's status handling and retry schedule.
 
-Email and in-app notifications are planned, and not here yet.
+- `email` sends one email at a time to an SMTP relay, such as smtp2go or Postmark, with
+  [go-mail](https://github.com/wneessen/go-mail), and says what the relay's answer means:
+  accepted, deferred, refused, the recipient rejected, or unknown when the connection was
+  lost after the message was sent, so a caller doesn't send a duplicate. It reads RFC 3463
+  status codes and what they say about the address. Storing sends and handling bounces and
+  complaints is coming to `herald`.
+
+In-app notifications are planned, and not here yet.
 
 ## Install
 
