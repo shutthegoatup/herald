@@ -567,7 +567,22 @@ func faultsPastFaultLimitAbandon(t *testing.T, h Harness) {
 	if !s.endpoint(e.ID).FailingSince.IsZero() {
 		t.Errorf("endpoint %+v: herald's faults counted against it", s.endpoint(e.ID))
 	}
-	Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
+	// The run that abandoned it can meet an error after, as a timeout on a loaded machine,
+	// and wait FaultWait on the suite's clock, which stands still unless moved: move it to
+	// when the run is due, and the run finds the delivery settled.
+	var last Status
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("its run was last %+v; the suite's clock is at %v", last, s.clock.Now())
+		}
+	})
+	Eventually(t, "its run to finish", func() bool {
+		last = s.run(id)
+		if now := s.clock.Now(); last.State == Waiting && last.At.After(now) {
+			s.clock.Advance(last.At.Sub(now))
+		}
+		return last.State == Finished
+	})
 }
 
 // The application is told when the endpoint begins failing, and when it recovers, once
