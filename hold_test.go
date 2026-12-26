@@ -494,11 +494,18 @@ func TestANewURLSpreadsTheBacklog(t *testing.T) { //nolint:paralleltest // sets 
 	if _, err := c.UpdateEndpoint(ctx, "t", e.ID, EndpointInput{URL: old.URL + "/new", EventTypes: e.EventTypes}); err != nil {
 		t.Fatal(err)
 	}
+	queuedAt := map[RunID]time.Time{}
+	for _, r := range c.queue.(*fakeQueue).queuedRuns() {
+		queuedAt[r.ID] = r.At
+	}
 	var due []time.Duration
 	for _, id := range ids {
 		d := deliveryOf(t, c, id)
 		if d.RunID == before[id] {
 			t.Errorf("delivery %s kept its run", id)
+		}
+		if at := queuedAt[RunID(d.RunID)]; !at.Equal(d.NextAttemptAt) {
+			t.Errorf("delivery %s queued at %v, want when it is due, %v", id, at, d.NextAttemptAt)
 		}
 		due = append(due, d.NextAttemptAt.Sub(clock.Now()))
 	}

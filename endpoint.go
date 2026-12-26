@@ -198,21 +198,25 @@ func (c *Client) GetEndpoint(ctx context.Context, tenant Tenant, id EndpointID) 
 	}))
 }
 
-// ListEndpoints returns up to limit of the tenant's endpoints after the one given, oldest
-// first. Pass the zero EndpointID for the first page, then the last one returned. A limit
-// of 0 is 50.
-func (c *Client) ListEndpoints(ctx context.Context, tenant Tenant, after EndpointID, limit int) ([]Endpoint, error) {
+// EndpointQuery selects a page of a tenant's endpoints, oldest first.
+type EndpointQuery struct {
+	// After is the last endpoint of the previous page; zero for the first.
+	After EndpointID
+	// Limit is the most returned; 0 is 50.
+	Limit int
+}
+
+// ListEndpoints returns the page of the tenant's endpoints q selects, oldest first.
+func (c *Client) ListEndpoints(ctx context.Context, tenant Tenant, q EndpointQuery) ([]Endpoint, error) {
 	if !tenant.valid() {
 		return nil, ErrInvalidTenant
 	}
-	if limit < 0 || limit > maxListLimit {
-		return nil, ErrInvalidLimit
-	}
-	if limit == 0 {
-		limit = defaultListLimit
+	limit, err := batchSize(q.Limit)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := c.queries.ListEndpoints(ctx, c.conn(), dbsqlc.ListEndpointsParams{
-		Tenant: string(tenant), After: uuid.UUID(after), Max: int32(limit),
+		Tenant: string(tenant), After: uuid.UUID(q.After), Max: int32(limit), //nolint:gosec // at most maxListLimit
 	})
 	if err != nil {
 		return nil, err

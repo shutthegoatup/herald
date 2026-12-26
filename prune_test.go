@@ -144,7 +144,7 @@ func TestPruneKeepsWhatIsBeingReplayed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if got, err := c.With(tx).ReplayMissing(ctx, "t", late.ID, time.Time{}, "", 0); err != nil || got.Queued != 1 {
+	if got, err := c.With(tx).ReplayMissing(ctx, "t", late.ID, RecoverQuery{}); err != nil || got.Queued != 1 {
 		t.Fatalf("ReplayMissing = %+v, %v", got, err)
 	}
 	if got, err := c.Prune(ctx, 0); err != nil || got.Messages != 0 {

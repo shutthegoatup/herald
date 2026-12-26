@@ -48,6 +48,7 @@ func Run(t *testing.T, h Harness) {
 		{"FailureClockRestartsAfterAQuietSpell", failureClockRestartsAfterAQuietSpell},
 		{"SlowRetriesDontRestartTheFailureClock", slowRetriesDontRestartTheFailureClock},
 		{"OutcomesForAnOldURLDontCount", outcomesForAnOldURLDontCount},
+		{"ARestartedRunWaitsUntilItIsDue", aRestartedRunWaitsUntilItIsDue},
 		{"ResendRunsAgain", resendRunsAgain},
 		{"SendTestRunsOnce", sendTestRunsOnce},
 		{"RecoverFailedRunsTheFailedAgain", recoverFailedRunsTheFailedAgain},
@@ -88,7 +89,7 @@ func publishCommitsWithTheCaller(t *testing.T, h Harness) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.c.With(tx).Publish(ctx, "t", "a", func() (any, error) { return nil, nil }); err != nil {
+	if _, err := s.c.With(tx).Publish(ctx, "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Rollback(ctx); err != nil {
@@ -695,6 +696,34 @@ func outcomesForAnOldURLDontCount(t *testing.T, h Harness) {
 	}
 }
 
+// A new URL starts a retrying delivery's schedule again, in a run spread over the next
+// minute: the queue holds the run until then, rather than starting it to wait.
+func aRestartedRunWaitsUntilItIsDue(t *testing.T, h Harness) {
+	s := newSuite(t, h, herald.Config{})
+	old := newReceiver(t, always(http.StatusInternalServerError))
+	fresh := newReceiver(t, always(http.StatusOK))
+	e, _ := s.create(old.URL, herald.AllEvents)
+	s.work()
+	id := s.publish("a", nil)
+	Eventually(t, "the first attempt", func() bool { return s.delivery(id).Attempts == 1 })
+	s.waiting(id)
+	if _, err := s.c.UpdateEndpoint(t.Context(), "t", e.ID, herald.EndpointInput{URL: fresh.URL, EventTypes: e.EventTypes}); err != nil {
+		t.Fatal(err)
+	}
+	d := s.delivery(id)
+	if !d.NextAttemptAt.After(s.clock.Now()) {
+		t.Skipf("restarted due now, %v: nothing to wait for", d.NextAttemptAt)
+	}
+	if run := s.waiting(id); !run.At.Equal(d.NextAttemptAt) || run.Started {
+		t.Fatalf("the restarted run waits until %v, started %t; want held until it is due, %v", run.At, run.Started, d.NextAttemptAt)
+	}
+	s.clock.Advance(d.NextAttemptAt.Sub(s.clock.Now()))
+	Eventually(t, "delivery to the new URL", func() bool { return s.delivery(id).Status == "delivered" })
+	if fresh.count() != 1 {
+		t.Errorf("the new URL got %d requests", fresh.count())
+	}
+}
+
 func resendRunsAgain(t *testing.T, h Harness) {
 	s := newSuite(t, h, herald.Config{Retry: &webhooks.Retry{Schedule: []time.Duration{}}})
 	var failing atomic.Bool
@@ -758,7 +787,7 @@ func recoverFailedRunsTheFailedAgain(t *testing.T, h Harness) {
 		Eventually(t, "its run to finish", func() bool { return s.run(id).State == Finished })
 	}
 	failing.Store(false)
-	got, err := s.c.RecoverFailed(t.Context(), "t", e.ID, time.Time{}, "", 0)
+	got, err := s.c.RecoverFailed(t.Context(), "t", e.ID, herald.RecoverQuery{})
 	if err != nil || got.Queued != 2 {
 		t.Fatalf("RecoverFailed = %+v, %v", got, err)
 	}
@@ -779,7 +808,7 @@ func replayMissingDeliversWhatWasMissed(t *testing.T, h Harness) {
 	Eventually(t, "the first endpoint's delivery", func() bool { return s.delivery(id).Status == "delivered" })
 	late := newReceiver(t, always(http.StatusOK))
 	e, _ := s.create(late.URL, herald.AllEvents)
-	got, err := s.c.ReplayMissing(t.Context(), "t", e.ID, time.Time{}, "", 0)
+	got, err := s.c.ReplayMissing(t.Context(), "t", e.ID, herald.RecoverQuery{})
 	if err != nil || got.Queued != 1 {
 		t.Fatalf("ReplayMissing = %+v, %v", got, err)
 	}

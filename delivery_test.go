@@ -127,7 +127,7 @@ func deliveryOf(t testing.TB, c *Client, m MessageID) deliveryRow {
 
 func publish(t testing.TB, c *Client, tenant Tenant, eventType EventType, data any) MessageID {
 	t.Helper()
-	id, err := c.Publish(t.Context(), tenant, eventType, func() (any, error) { return data, nil })
+	id, err := c.Publish(t.Context(), tenant, eventType, func() (any, error) { return data, nil }, PublishOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestPublishWithoutSubscribersStoresNothing(t *testing.T) {
 	c, _ := newDeliveryClient(t, Config{})
 	createAt(t, c, "t", "https://example.com/a", "other")
 	built := false
-	id, err := c.Publish(ctx, "t", "invoice.paid", func() (any, error) { built = true; return nil, nil })
+	id, err := c.Publish(ctx, "t", "invoice.paid", func() (any, error) { built = true; return nil, nil }, PublishOptions{})
 	if err != nil || id != "" || built {
 		t.Errorf("Publish = %q, %v; built %v; want nothing", id, err, built)
 	}
@@ -236,15 +236,15 @@ func TestPublishRejectsInput(t *testing.T) {
 		{"t", AllEvents, ErrInvalidEventType},
 		{"t", "a b", ErrInvalidEventType},
 	} {
-		if _, err := c.Publish(t.Context(), tt.tenant, tt.eventType, build); !errors.Is(err, tt.want) {
+		if _, err := c.Publish(t.Context(), tt.tenant, tt.eventType, build, PublishOptions{}); !errors.Is(err, tt.want) {
 			t.Errorf("Publish(%q, %q): err = %v, want %v", tt.tenant, tt.eventType, err, tt.want)
 		}
 	}
 	broken := errors.New("can't build")
-	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, broken }); !errors.Is(err, broken) {
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, broken }, PublishOptions{}); !errors.Is(err, broken) {
 		t.Errorf("a failing build: err = %v", err)
 	}
-	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return make(chan int), nil }); err == nil {
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return make(chan int), nil }, PublishOptions{}); err == nil {
 		t.Error("a payload that isn't JSON was published")
 	}
 }
@@ -381,7 +381,8 @@ func TestPublishHoldsOffADelete(t *testing.T) {
 		go func() { deleted <- c.DeleteEndpoint(context.WithoutCancel(ctx), "t", e.ID) }()
 		awaitLockWait(t, c)
 		return nil, nil
-	})
+	}, PublishOptions{})
+
 	if err != nil {
 		t.Fatalf("Publish while the endpoint was being deleted: %v", err)
 	}

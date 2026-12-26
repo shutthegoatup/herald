@@ -872,7 +872,7 @@ func (q *Queries) QueuedRuns(ctx context.Context, db DBTX, runIds []uuid.UUID) (
 	return items, nil
 }
 
-const requeueDeliveries = `-- name: RequeueDeliveries :exec
+const requeueDeliveries = `-- name: RequeueDeliveries :many
 WITH clock AS (
     SELECT coalesce($5::timestamptz, statement_timestamp()) AS now
 )
@@ -883,6 +883,7 @@ UPDATE /* TEMPLATE: schema */delivery AS d SET
     next_attempt_at = c.now + ($1::interval + random() * $2::interval), updated_at = c.now
 FROM (SELECT unnest($3::uuid[]) AS id, unnest($4::uuid[]) AS run_id) AS r, clock AS c
 WHERE d.id = r.id
+RETURNING d.run_id, d.next_attempt_at
 `
 
 type RequeueDeliveriesParams struct {
@@ -893,18 +894,38 @@ type RequeueDeliveriesParams struct {
 	Now    *time.Time
 }
 
+type RequeueDeliveriesRow struct {
+	RunID         uuid.UUID
+	NextAttemptAt time.Time
+}
+
 // Starts a new run of each delivery, with a fresh schedule: due after @after, and up to
 // @spread later, so a backlog doesn't all come at once. What the old run had sent and never
 // recorded, and its faults, are its own.
-func (q *Queries) RequeueDeliveries(ctx context.Context, db DBTX, arg RequeueDeliveriesParams) error {
-	_, err := db.Exec(ctx, requeueDeliveries,
+func (q *Queries) RequeueDeliveries(ctx context.Context, db DBTX, arg RequeueDeliveriesParams) ([]RequeueDeliveriesRow, error) {
+	rows, err := db.Query(ctx, requeueDeliveries,
 		arg.After,
 		arg.Spread,
 		arg.Ids,
 		arg.RunIds,
 		arg.Now,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RequeueDeliveriesRow
+	for rows.Next() {
+		var i RequeueDeliveriesRow
+		if err := rows.Scan(&i.RunID, &i.NextAttemptAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const subscribedEndpoints = `-- name: SubscribedEndpoints :many

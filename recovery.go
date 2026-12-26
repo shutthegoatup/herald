@@ -85,26 +85,35 @@ func (c *Client) Resend(ctx context.Context, tenant Tenant, endpoint EndpointID,
 type Recovered struct {
 	// Queued counts the deliveries queued.
 	Queued int
-	// Next is the message to pass as after for the next batch, or empty after the last.
+	// Next is the message to pass as RecoverQuery.After for the next batch, or empty
+	// after the last.
 	Next MessageID
 }
 
-// RecoverFailed sends the endpoint's failed deliveries of messages published since the
-// time given again, as Resend does, in batches: up to limit of them (0 is 50) after the
-// message given, in the order the messages were published. Pass an empty after for the
-// first batch, then each batch's Next. The endpoint must be enabled.
-func (c *Client) RecoverFailed(ctx context.Context, tenant Tenant, endpoint EndpointID, since time.Time, after MessageID, limit int) (Recovered, error) {
+// RecoverQuery selects a batch of RecoverFailed or ReplayMissing: messages published since
+// Since, after the message After, in the order they were published.
+type RecoverQuery struct {
+	Since time.Time
+	// After is the previous batch's Next; "" for the first.
+	After MessageID
+	// Limit is the most queued; 0 is 50.
+	Limit int
+}
+
+// RecoverFailed sends the endpoint's failed deliveries of the messages q selects again, as
+// Resend does, in batches. The endpoint must be enabled.
+func (c *Client) RecoverFailed(ctx context.Context, tenant Tenant, endpoint EndpointID, q RecoverQuery) (Recovered, error) {
 	if !tenant.valid() {
 		return Recovered{}, ErrNotFound
 	}
-	limit, err := batchSize(limit)
+	limit, err := batchSize(q.Limit)
 	if err != nil {
 		return Recovered{}, err
 	}
 	var out Recovered
 	err = c.inTx(ctx, func(tx pgx.Tx) error {
 		failed, err := c.queries.LockFailedDeliveries(ctx, c.on(tx), dbsqlc.LockFailedDeliveriesParams{
-			EndpointID: uuid.UUID(endpoint), Tenant: string(tenant), Since: since, After: string(after),
+			EndpointID: uuid.UUID(endpoint), Tenant: string(tenant), Since: q.Since, After: string(q.After),
 			Max: int32(limit + 1), //nolint:gosec // at most maxListLimit+1
 		})
 		if err != nil {
@@ -130,21 +139,19 @@ func (c *Client) RecoverFailed(ctx context.Context, tenant Tenant, endpoint Endp
 	return out, nil
 }
 
-// ReplayMissing sends the endpoint the tenant's messages published since the time given
-// that it subscribes to and was never sent, such as those published while it was
-// disabled, in batches: up to limit of them (0 is 50) after the message given, in the
-// order they were published. Pass an empty after for the first batch, then each batch's
-// Next. The endpoint must be enabled.
+// ReplayMissing sends the endpoint the messages q selects that it subscribes to and was
+// never sent, such as those published while it was disabled, in batches. The endpoint must
+// be enabled.
 //
 // It sees only committed messages. A publish in flight as the endpoint was enabled, which
 // read it as disabled, commits a message it misses: run it again a little later from the
 // same time to find those. Enabling doesn't wait for them, so that it can't be held up
 // by a busy tenant's publishes.
-func (c *Client) ReplayMissing(ctx context.Context, tenant Tenant, endpoint EndpointID, since time.Time, after MessageID, limit int) (Recovered, error) {
+func (c *Client) ReplayMissing(ctx context.Context, tenant Tenant, endpoint EndpointID, q RecoverQuery) (Recovered, error) {
 	if !tenant.valid() {
 		return Recovered{}, ErrNotFound
 	}
-	limit, err := batchSize(limit)
+	limit, err := batchSize(q.Limit)
 	if err != nil {
 		return Recovered{}, err
 	}
@@ -154,7 +161,7 @@ func (c *Client) ReplayMissing(ctx context.Context, tenant Tenant, endpoint Endp
 			return err
 		}
 		missing, err := c.queries.MissingMessages(ctx, c.on(tx), dbsqlc.MissingMessagesParams{
-			EndpointID: uuid.UUID(endpoint), Tenant: string(tenant), Since: since, After: string(after),
+			EndpointID: uuid.UUID(endpoint), Tenant: string(tenant), Since: q.Since, After: string(q.After),
 			Max: int32(limit + 1), //nolint:gosec // at most maxListLimit+1
 		})
 		if err != nil {
@@ -183,7 +190,7 @@ func (c *Client) ReplayMissing(ctx context.Context, tenant Tenant, endpoint Endp
 		if len(inserted) == 0 {
 			return nil
 		}
-		return c.queue.Enqueue(ctx, tx, runIDs(inserted))
+		return c.queue.Enqueue(ctx, tx, runsNow(inserted))
 	})
 	if err != nil {
 		return Recovered{}, err
@@ -215,10 +222,15 @@ func (c *Client) requeueSpread(ctx context.Context, tx pgx.Tx, ids []uuid.UUID, 
 	for i := range ids {
 		runs[i] = uuid.NewV7()
 	}
-	if err := c.queries.RequeueDeliveries(ctx, c.on(tx), dbsqlc.RequeueDeliveriesParams{Ids: ids, RunIds: runs, Now: c.clock(), After: after, Spread: spread}); err != nil {
+	due, err := c.queries.RequeueDeliveries(ctx, c.on(tx), dbsqlc.RequeueDeliveriesParams{Ids: ids, RunIds: runs, Now: c.clock(), After: after, Spread: spread})
+	if err != nil {
 		return err
 	}
-	return c.queue.Enqueue(ctx, tx, runIDs(runs))
+	queued := make([]Run, len(due))
+	for i, d := range due {
+		queued[i] = Run{ID: RunID(d.RunID), At: d.NextAttemptAt}
+	}
+	return c.queue.Enqueue(ctx, tx, queued)
 }
 
 // endpointHeld returns the tenant's endpoint's state and the time, holding the endpoint

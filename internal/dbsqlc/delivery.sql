@@ -180,7 +180,7 @@ FROM /* TEMPLATE: schema */endpoint AS e, clock AS c
 WHERE e.id = @id AND e.tenant = @tenant
 FOR KEY SHARE OF e;
 
--- name: RequeueDeliveries :exec
+-- name: RequeueDeliveries :many
 -- Starts a new run of each delivery, with a fresh schedule: due after @after, and up to
 -- @spread later, so a backlog doesn't all come at once. What the old run had sent and never
 -- recorded, and its faults, are its own.
@@ -193,7 +193,8 @@ UPDATE /* TEMPLATE: schema */delivery AS d SET
     posted_at = NULL, unrecorded = 0, faulting_since = NULL,
     next_attempt_at = c.now + (sqlc.arg('after')::interval + random() * sqlc.arg('spread')::interval), updated_at = c.now
 FROM (SELECT unnest(@ids::uuid[]) AS id, unnest(@run_ids::uuid[]) AS run_id) AS r, clock AS c
-WHERE d.id = r.id;
+WHERE d.id = r.id
+RETURNING d.run_id, d.next_attempt_at;
 
 -- name: MissingMessages :many
 -- Up to max of the tenant's messages published since the time given, after the message

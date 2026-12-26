@@ -222,12 +222,12 @@ func (q *Queue) sweepArgs() river.JobArgs {
 }
 
 // Enqueue inserts a job for each run, in tx.
-func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) error {
+func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error {
 	jobs := make([]river.InsertManyParams, len(runs))
 	for i, r := range runs {
 		jobs[i] = river.InsertManyParams{
-			Args:       q.args(r),
-			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: crashAllowance},
+			Args:       q.args(r.ID),
+			InsertOpts: &river.InsertOpts{Queue: q.queue, MaxAttempts: crashAllowance, ScheduledAt: r.At},
 		}
 	}
 	_, err := q.river.InsertManyFastTx(ctx, tx, jobs)

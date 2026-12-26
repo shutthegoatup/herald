@@ -146,7 +146,7 @@ func TestSealerFailure(t *testing.T) {
 	if got := live(t, works, e); !slices.Equal(got, []string{first}) {
 		t.Errorf("live = %v after a failed rotation, want the secret unchanged", got)
 	}
-	if got, err := c.ListEndpoints(t.Context(), "t", EndpointID{}, 0); err != nil || len(got) != 0 {
+	if got, err := c.ListEndpoints(t.Context(), "t", EndpointQuery{}); err != nil || len(got) != 0 {
 		t.Errorf("endpoints = %v, %v; want none created", got, err)
 	}
 }
@@ -164,7 +164,7 @@ func TestTenantsAreApart(t *testing.T) {
 		if _, err := c.RotateSecret(ctx, tenant, theirs.ID); !errors.Is(err, ErrNotFound) {
 			t.Errorf("RotateSecret as %q: err = %v, want ErrNotFound", tenant, err)
 		}
-		if _, err := c.ListEndpoints(ctx, tenant, EndpointID{}, 0); !errors.Is(err, ErrInvalidTenant) {
+		if _, err := c.ListEndpoints(ctx, tenant, EndpointQuery{}); !errors.Is(err, ErrInvalidTenant) {
 			t.Errorf("ListEndpoints as %q: err = %v, want ErrInvalidTenant", tenant, err)
 		}
 	}
@@ -188,7 +188,7 @@ func TestTenantsAreApart(t *testing.T) {
 			t.Errorf("DeleteEndpoint: err = %v", err)
 		}
 	}
-	if got, err := c.ListEndpoints(ctx, "mine", EndpointID{}, 0); err != nil || len(got) != 0 {
+	if got, err := c.ListEndpoints(ctx, "mine", EndpointQuery{}); err != nil || len(got) != 0 {
 		t.Errorf("ListEndpoints = %v, %v; want none", got, err)
 	}
 	got, err := c.GetEndpoint(ctx, "theirs", theirs.ID)
@@ -210,7 +210,7 @@ func TestListEndpoints(t *testing.T) {
 	var got []EndpointID
 	var after EndpointID
 	for {
-		page, err := c.ListEndpoints(ctx, "t", after, 2)
+		page, err := c.ListEndpoints(ctx, "t", EndpointQuery{After: after, Limit: 2})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -226,7 +226,7 @@ func TestListEndpoints(t *testing.T) {
 		t.Errorf("listed %v, want %v", got, want)
 	}
 	for _, limit := range []int{-1, 501} {
-		if _, err := c.ListEndpoints(ctx, "t", EndpointID{}, limit); !errors.Is(err, ErrInvalidLimit) {
+		if _, err := c.ListEndpoints(ctx, "t", EndpointQuery{Limit: limit}); !errors.Is(err, ErrInvalidLimit) {
 			t.Errorf("limit %d: err = %v", limit, err)
 		}
 	}

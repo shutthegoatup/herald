@@ -79,7 +79,7 @@ func Example() {
 	// ... the application's own writes ...
 	if _, err := c.With(tx).Publish(ctx, "acme", "invoice.paid", func() (any, error) {
 		return map[string]string{"invoice": "in_1"}, nil
-	}); err != nil {
+	}, herald.PublishOptions{}); err != nil {
 		log.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

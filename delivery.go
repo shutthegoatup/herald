@@ -25,6 +25,10 @@ import (
 // with, on every attempt, so consumers can drop duplicates.
 type MessageID string
 
+// PublishOptions are a Publish's choices. There are none yet: it is there so one can be
+// added without changing Publish.
+type PublishOptions struct{}
+
 // envelope is the payload the spec recommends.
 type envelope struct {
 	Type      string    `json:"type"`
@@ -38,7 +42,7 @@ type envelope struct {
 // one of the tenant's endpoints subscribes, enabled or not. If none does, nothing is
 // stored and the id is empty: an endpoint that subscribes later can't be sent it. The
 // message is kept for subscribers that are disabled, so it can be sent to them later.
-func (c *Client) Publish(ctx context.Context, tenant Tenant, eventType EventType, data func() (any, error)) (MessageID, error) {
+func (c *Client) Publish(ctx context.Context, tenant Tenant, eventType EventType, data func() (any, error), _ PublishOptions) (MessageID, error) {
 	if !tenant.valid() {
 		return "", ErrInvalidTenant
 	}
@@ -104,13 +108,14 @@ func (c *Client) queueDeliveries(ctx context.Context, tx pgx.Tx, message Message
 	}); err != nil {
 		return err
 	}
-	return c.queue.Enqueue(ctx, tx, runIDs(runs))
+	return c.queue.Enqueue(ctx, tx, runsNow(runs))
 }
 
-func runIDs(ids []uuid.UUID) []RunID {
-	out := make([]RunID, len(ids))
+// runsNow is a run due now for each id.
+func runsNow(ids []uuid.UUID) []Run {
+	out := make([]Run, len(ids))
 	for i, id := range ids {
-		out[i] = RunID(id)
+		out[i] = Run{ID: RunID(id)}
 	}
 	return out
 }

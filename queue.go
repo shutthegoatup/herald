@@ -21,7 +21,15 @@ import (
 type Queue interface {
 	// Enqueue queues the runs, in tx: herald's transaction on its database, so the
 	// deliveries and their runs commit together.
-	Enqueue(ctx context.Context, tx pgx.Tx, runs []RunID) error
+	Enqueue(ctx context.Context, tx pgx.Tx, runs []Run) error
+}
+
+// Run is a run for a queue to start.
+type Run struct {
+	ID RunID
+	// At is when the run is due, by herald's clock; zero is now. A queue that starts it
+	// sooner costs an attempt that waits, counting nothing.
+	At time.Time
 }
 
 // RunID identifies one run in its queue: of a delivery, an email or an email event. One
