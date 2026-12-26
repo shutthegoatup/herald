@@ -68,10 +68,19 @@ type Queue struct {
 	sweep   time.Duration
 	logger  *slog.Logger
 	// now is the clock River's executor reads, which a test stubs.
-	now func() time.Time
-	// email says the queue runs a herald.Mailer's sends, as jobs of their own kinds.
-	email bool
+	now  func() time.Time
+	kind kind
 }
+
+// kind is what a Queue runs, as River jobs of its own kinds: each has its own runs, which
+// the others find nothing of.
+type kind int
+
+const (
+	attempts    kind = iota // a Client's attempts
+	emails                  // a Mailer's sends
+	emailEvents             // a Mailer's events
+)
 
 // New returns a Queue on the River client, which must be on herald's database and have a
 // pool, for the sweep. It may be insert-only.
@@ -113,7 +122,19 @@ func NewEmail(client *river.Client[pgx.Tx], cfg Config) *Queue {
 		cfg.Timeout = defaultEmailTimeout
 	}
 	q := New(client, cfg)
-	q.email = true
+	q.kind = emails
+	return q
+}
+
+// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.Events,
+// whose workers are registered with Mailer.Events. Its jobs are herald.email.event and
+// herald.email.event.sweep, and its queue defaults to "herald_email_events".
+func NewEmailEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
+	if cfg.Queue == "" {
+		cfg.Queue = "herald_email_events"
+	}
+	q := New(client, cfg)
+	q.kind = emailEvents
 	return q
 }
 
@@ -150,18 +171,39 @@ type emailSweepArgs struct{}
 
 func (emailSweepArgs) Kind() string { return "herald.email.sweep" }
 
+// emailEventArgs is a Mailer's event's run's payload.
+type emailEventArgs struct {
+	Run herald.RunID `json:"run"`
+}
+
+func (emailEventArgs) Kind() string { return "herald.email.event" }
+
+func (a emailEventArgs) run() herald.RunID { return a.Run }
+
+type emailEventSweepArgs struct{}
+
+func (emailEventSweepArgs) Kind() string { return "herald.email.event.sweep" }
+
 func (q *Queue) args(r herald.RunID) river.JobArgs {
-	if q.email {
+	switch q.kind {
+	case emails:
 		return emailArgs{Run: r}
+	case emailEvents:
+		return emailEventArgs{Run: r}
+	default:
+		return attemptArgs{Run: r}
 	}
-	return attemptArgs{Run: r}
 }
 
 func (q *Queue) sweepArgs() river.JobArgs {
-	if q.email {
+	switch q.kind {
+	case emails:
 		return emailSweepArgs{}
+	case emailEvents:
+		return emailEventSweepArgs{}
+	default:
+		return sweepArgs{}
 	}
-	return sweepArgs{}
 }
 
 // Enqueue inserts a job for each run, in tx.
@@ -183,10 +225,14 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.RunID) err
 // periodic jobs: River's rescuer and periodic jobs run on whichever client is elected
 // leader, and its rescuer discards a stuck job whose kind the leader can't work.
 func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
-	if q.email {
+	switch q.kind {
+	case emails:
 		return register[emailArgs, emailSweepArgs](q, workers, d)
+	case emailEvents:
+		return register[emailEventArgs, emailEventSweepArgs](q, workers, d)
+	default:
+		return register[attemptArgs, sweepArgs](q, workers, d)
 	}
-	return register[attemptArgs, sweepArgs](q, workers, d)
 }
 
 func register[A runArgs, S river.JobArgs](q *Queue, workers *river.Workers, d herald.Deliverer) error {

@@ -49,6 +49,49 @@ func (q *Queries) AbandonEmail(ctx context.Context, db DBTX, arg AbandonEmailPar
 	return i, err
 }
 
+const abandonEmailEvent = `-- name: AbandonEmailEvent :exec
+UPDATE /* TEMPLATE: schema */email_event
+SET applied_at = coalesce($1::timestamptz, statement_timestamp()), result = 'abandoned'
+WHERE run_id = $2 AND applied_at IS NULL
+`
+
+type AbandonEmailEventParams struct {
+	Now   *time.Time
+	RunID uuid.UUID
+}
+
+func (q *Queries) AbandonEmailEvent(ctx context.Context, db DBTX, arg AbandonEmailEventParams) error {
+	_, err := db.Exec(ctx, abandonEmailEvent, arg.Now, arg.RunID)
+	return err
+}
+
+const applyEmailEvent = `-- name: ApplyEmailEvent :exec
+UPDATE /* TEMPLATE: schema */email_event
+SET kind = $1, counts = $2, applied_at = $3::timestamptz, result = $4::/* TEMPLATE: schema */email_event_result
+WHERE id = $5
+`
+
+type ApplyEmailEventParams struct {
+	Kind   EmailEventKind
+	Counts bool
+	Now    time.Time
+	Result EmailEventResult
+	ID     uuid.UUID
+}
+
+// Records what applying the event did, and its kind as applied: a hard bounce of a full
+// mailbox is applied, and counted, as soft.
+func (q *Queries) ApplyEmailEvent(ctx context.Context, db DBTX, arg ApplyEmailEventParams) error {
+	_, err := db.Exec(ctx, applyEmailEvent,
+		arg.Kind,
+		arg.Counts,
+		arg.Now,
+		arg.Result,
+		arg.ID,
+	)
+	return err
+}
+
 const clearEmailSending = `-- name: ClearEmailSending :exec
 UPDATE /* TEMPLATE: schema */email SET
     sending_at = NULL,
@@ -84,6 +127,15 @@ func (q *Queries) ClearEmailSending(ctx context.Context, db DBTX, arg ClearEmail
 		arg.Now,
 		arg.ID,
 	)
+	return err
+}
+
+const clearSoftBounceSuppression = `-- name: ClearSoftBounceSuppression :exec
+DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = $1 AND reason = 'soft_bounces'
+`
+
+func (q *Queries) ClearSoftBounceSuppression(ctx context.Context, db DBTX, address string) error {
+	_, err := db.Exec(ctx, clearSoftBounceSuppression, address)
 	return err
 }
 
@@ -130,7 +182,7 @@ func (q *Queries) EmailSuppression(ctx context.Context, db DBTX, address string)
 }
 
 const getEmail = `-- name: GetEmail :one
-SELECT id, tenant, recipient, subject, state, failure, attempts, next_attempt_at, sending_at,
+SELECT id, tenant, recipient, subject, state, failure, bounce, attempts, next_attempt_at, sending_at,
     not_after, code, status, step, response, error, created_at, updated_at, accepted_at
 FROM /* TEMPLATE: schema */email
 WHERE tenant = $1 AND id = $2
@@ -148,6 +200,7 @@ type GetEmailRow struct {
 	Subject       string
 	State         EmailState
 	Failure       *EmailFailure
+	Bounce        *EmailBounce
 	Attempts      int32
 	NextAttemptAt time.Time
 	SendingAt     *time.Time
@@ -172,6 +225,7 @@ func (q *Queries) GetEmail(ctx context.Context, db DBTX, arg GetEmailParams) (Ge
 		&i.Subject,
 		&i.State,
 		&i.Failure,
+		&i.Bounce,
 		&i.Attempts,
 		&i.NextAttemptAt,
 		&i.SendingAt,
@@ -184,6 +238,50 @@ func (q *Queries) GetEmail(ctx context.Context, db DBTX, arg GetEmailParams) (Ge
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AcceptedAt,
+	)
+	return i, err
+}
+
+const getEmailEvent = `-- name: GetEmailEvent :one
+SELECT id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload,
+    received_at, applied_at, result
+FROM /* TEMPLATE: schema */email_event
+WHERE id = $1
+`
+
+type GetEmailEventRow struct {
+	ID         uuid.UUID
+	Provider   string
+	Key        string
+	Kind       EmailEventKind
+	EmailID    *uuid.UUID
+	Recipient  string
+	Status     *string
+	Detail     string
+	OccurredAt *time.Time
+	Payload    []byte
+	ReceivedAt time.Time
+	AppliedAt  *time.Time
+	Result     *EmailEventResult
+}
+
+func (q *Queries) GetEmailEvent(ctx context.Context, db DBTX, id uuid.UUID) (GetEmailEventRow, error) {
+	row := db.QueryRow(ctx, getEmailEvent, id)
+	var i GetEmailEventRow
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.Key,
+		&i.Kind,
+		&i.EmailID,
+		&i.Recipient,
+		&i.Status,
+		&i.Detail,
+		&i.OccurredAt,
+		&i.Payload,
+		&i.ReceivedAt,
+		&i.AppliedAt,
+		&i.Result,
 	)
 	return i, err
 }
@@ -282,6 +380,137 @@ func (q *Queries) InsertEmail(ctx context.Context, db DBTX, arg InsertEmailParam
 	var created_at time.Time
 	err := row.Scan(&created_at)
 	return created_at, err
+}
+
+const insertEmailEvent = `-- name: InsertEmailEvent :one
+WITH i AS (
+    INSERT INTO /* TEMPLATE: schema */email_event
+        (id, provider, key, kind, email_id, recipient, status, detail, occurred_at, payload, run_id, received_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11, coalesce($12::timestamptz, statement_timestamp()))
+    ON CONFLICT (provider, key) DO NOTHING
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM i)::boolean AS stored
+`
+
+type InsertEmailEventParams struct {
+	ID         uuid.UUID
+	Provider   string
+	Key        string
+	Kind       EmailEventKind
+	EmailID    *uuid.UUID
+	Recipient  string
+	Status     *string
+	Detail     string
+	OccurredAt *time.Time
+	Payload    []byte
+	RunID      uuid.UUID
+	Now        *time.Time
+}
+
+// Stores the event, unless the provider sent it before. Returns whether it is new.
+func (q *Queries) InsertEmailEvent(ctx context.Context, db DBTX, arg InsertEmailEventParams) (bool, error) {
+	row := db.QueryRow(ctx, insertEmailEvent,
+		arg.ID,
+		arg.Provider,
+		arg.Key,
+		arg.Kind,
+		arg.EmailID,
+		arg.Recipient,
+		arg.Status,
+		arg.Detail,
+		arg.OccurredAt,
+		arg.Payload,
+		arg.RunID,
+		arg.Now,
+	)
+	var stored bool
+	err := row.Scan(&stored)
+	return stored, err
+}
+
+const lockEmailAddress = `-- name: LockEmailAddress :exec
+SELECT pg_advisory_xact_lock(hashtextextended('herald.email_address:' || $1::text, 0))
+`
+
+// Holds the address for the transaction, so the events of its emails count and suppress
+// it one at a time.
+func (q *Queries) LockEmailAddress(ctx context.Context, db DBTX, address string) error {
+	_, err := db.Exec(ctx, lockEmailAddress, address)
+	return err
+}
+
+const lockEmailEvent = `-- name: LockEmailEvent :one
+SELECT id, provider, kind, email_id, recipient, status, detail, received_at,
+    coalesce($1::timestamptz, statement_timestamp())::timestamptz AS now
+FROM /* TEMPLATE: schema */email_event
+WHERE run_id = $2 AND applied_at IS NULL
+FOR UPDATE
+`
+
+type LockEmailEventParams struct {
+	Now   *time.Time
+	RunID uuid.UUID
+}
+
+type LockEmailEventRow struct {
+	ID         uuid.UUID
+	Provider   string
+	Kind       EmailEventKind
+	EmailID    *uuid.UUID
+	Recipient  string
+	Status     *string
+	Detail     string
+	ReceivedAt time.Time
+	Now        time.Time
+}
+
+func (q *Queries) LockEmailEvent(ctx context.Context, db DBTX, arg LockEmailEventParams) (LockEmailEventRow, error) {
+	row := db.QueryRow(ctx, lockEmailEvent, arg.Now, arg.RunID)
+	var i LockEmailEventRow
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.Kind,
+		&i.EmailID,
+		&i.Recipient,
+		&i.Status,
+		&i.Detail,
+		&i.ReceivedAt,
+		&i.Now,
+	)
+	return i, err
+}
+
+const lockEmailForEvent = `-- name: LockEmailForEvent :one
+SELECT id, tenant, recipient, state, bounce, sending_at
+FROM /* TEMPLATE: schema */email
+WHERE id = $1
+FOR UPDATE
+`
+
+type LockEmailForEventRow struct {
+	ID        uuid.UUID
+	Tenant    string
+	Recipient string
+	State     EmailState
+	Bounce    *EmailBounce
+	SendingAt *time.Time
+}
+
+func (q *Queries) LockEmailForEvent(ctx context.Context, db DBTX, id uuid.UUID) (LockEmailForEventRow, error) {
+	row := db.QueryRow(ctx, lockEmailForEvent, id)
+	var i LockEmailForEventRow
+	err := row.Scan(
+		&i.ID,
+		&i.Tenant,
+		&i.Recipient,
+		&i.State,
+		&i.Bounce,
+		&i.SendingAt,
+	)
+	return i, err
 }
 
 const lockEmailSent = `-- name: LockEmailSent :one
@@ -417,6 +646,31 @@ func (q *Queries) MarkEmailSending(ctx context.Context, db DBTX, arg MarkEmailSe
 	return err
 }
 
+const pruneEmailEvents = `-- name: PruneEmailEvents :execrows
+DELETE FROM /* TEMPLATE: schema */email_event AS d
+WHERE d.id IN (
+    SELECT o.id FROM /* TEMPLATE: schema */email_event AS o
+    WHERE o.received_at < coalesce($1::timestamptz, statement_timestamp()) - $2::interval
+        AND o.applied_at IS NOT NULL
+    ORDER BY o.received_at
+    LIMIT $3
+)
+`
+
+type PruneEmailEventsParams struct {
+	Now       *time.Time
+	Retention time.Duration
+	Max       int32
+}
+
+func (q *Queries) PruneEmailEvents(ctx context.Context, db DBTX, arg PruneEmailEventsParams) (int64, error) {
+	result, err := db.Exec(ctx, pruneEmailEvents, arg.Now, arg.Retention, arg.Max)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const pruneEmails = `-- name: PruneEmails :execrows
 DELETE FROM /* TEMPLATE: schema */email AS d
 WHERE d.id IN (
@@ -440,6 +694,31 @@ func (q *Queries) PruneEmails(ctx context.Context, db DBTX, arg PruneEmailsParam
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const queuedEmailEventRuns = `-- name: QueuedEmailEventRuns :many
+SELECT run_id FROM /* TEMPLATE: schema */email_event
+WHERE run_id = ANY($1::uuid[]) AND applied_at IS NULL
+`
+
+func (q *Queries) QueuedEmailEventRuns(ctx context.Context, db DBTX, runs []uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, queuedEmailEventRuns, runs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var run_id uuid.UUID
+		if err := rows.Scan(&run_id); err != nil {
+			return nil, err
+		}
+		items = append(items, run_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const queuedEmailRuns = `-- name: QueuedEmailRuns :many
@@ -534,6 +813,64 @@ func (q *Queries) SettleEmail(ctx context.Context, db DBTX, arg SettleEmailParam
 	return err
 }
 
+const settleEmailByEvent = `-- name: SettleEmailByEvent :exec
+UPDATE /* TEMPLATE: schema */email SET
+    state = $1::/* TEMPLATE: schema */email_state,
+    bounce = $2,
+    failure = $3,
+    sending_at = NULL,
+    answer = NULL,
+    -- An unknown email the relay has news of was accepted.
+    accepted_at = coalesce(accepted_at, $4),
+    updated_at = $4
+WHERE id = $5
+`
+
+type SettleEmailByEventParams struct {
+	State   EmailState
+	Bounce  *EmailBounce
+	Failure *EmailFailure
+	Now     time.Time
+	ID      uuid.UUID
+}
+
+func (q *Queries) SettleEmailByEvent(ctx context.Context, db DBTX, arg SettleEmailByEventParams) error {
+	_, err := db.Exec(ctx, settleEmailByEvent,
+		arg.State,
+		arg.Bounce,
+		arg.Failure,
+		arg.Now,
+		arg.ID,
+	)
+	return err
+}
+
+const softBouncedEmails = `-- name: SoftBouncedEmails :one
+SELECT count(DISTINCT e.email_id)::integer
+FROM /* TEMPLATE: schema */email_event AS e
+WHERE e.recipient = $1 AND e.kind = 'soft_bounce' AND e.counts AND e.email_id <> $2
+    AND e.received_at > $3
+    AND e.received_at > coalesce((
+        SELECT max(l.received_at) FROM /* TEMPLATE: schema */email_event AS l
+        WHERE l.recipient = $1 AND l.kind = 'delivered' AND l.result = 'applied'
+    ), '-infinity')
+`
+
+type SoftBouncedEmailsParams struct {
+	Recipient string
+	EmailID   *uuid.UUID
+	Since     time.Time
+}
+
+// How many emails to the address, other than this one, soft-bounced in the window, since
+// it last had one delivered.
+func (q *Queries) SoftBouncedEmails(ctx context.Context, db DBTX, arg SoftBouncedEmailsParams) (int32, error) {
+	row := db.QueryRow(ctx, softBouncedEmails, arg.Recipient, arg.EmailID, arg.Since)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const storeEmailAnswer = `-- name: StoreEmailAnswer :exec
 UPDATE /* TEMPLATE: schema */email SET answer = $1 WHERE id = $2 AND sending_at = $3
 `
@@ -550,9 +887,11 @@ func (q *Queries) StoreEmailAnswer(ctx context.Context, db DBTX, arg StoreEmailA
 }
 
 const suppressEmailAddress = `-- name: SuppressEmailAddress :execrows
-INSERT INTO /* TEMPLATE: schema */email_suppression (address, reason, email_id, detail, created_at)
+INSERT INTO /* TEMPLATE: schema */email_suppression AS s (address, reason, email_id, detail, created_at)
 VALUES ($1, $2, $3, $4, coalesce($5::timestamptz, statement_timestamp()))
-ON CONFLICT (address) DO NOTHING
+ON CONFLICT (address) DO UPDATE SET
+    reason = excluded.reason, email_id = excluded.email_id, detail = excluded.detail, created_at = excluded.created_at
+WHERE excluded.reason = 'complaint' AND s.reason <> 'complaint'
 `
 
 type SuppressEmailAddressParams struct {
@@ -563,6 +902,8 @@ type SuppressEmailAddressParams struct {
 	Now     *time.Time
 }
 
+// Suppresses the address, unless it is already: a complaint replaces any other reason, as
+// it is the one the person gave, and is never replaced.
 func (q *Queries) SuppressEmailAddress(ctx context.Context, db DBTX, arg SuppressEmailAddressParams) (int64, error) {
 	result, err := db.Exec(ctx, suppressEmailAddress,
 		arg.Address,
@@ -577,14 +918,32 @@ func (q *Queries) SuppressEmailAddress(ctx context.Context, db DBTX, arg Suppres
 	return result.RowsAffected(), nil
 }
 
-const unsuppressEmailAddress = `-- name: UnsuppressEmailAddress :execrows
-DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = $1
+const unsuppressEmailAddress = `-- name: UnsuppressEmailAddress :one
+WITH s AS (
+    SELECT o.address, o.reason FROM /* TEMPLATE: schema */email_suppression AS o WHERE o.address = $1 FOR UPDATE
+), d AS (
+    DELETE FROM /* TEMPLATE: schema */email_suppression AS x
+    USING s WHERE x.address = s.address AND (s.reason <> 'complaint' OR $2::boolean)
+    RETURNING x.address
+)
+SELECT s.reason, EXISTS (SELECT 1 FROM d) AS cleared FROM s
 `
 
-func (q *Queries) UnsuppressEmailAddress(ctx context.Context, db DBTX, address string) (int64, error) {
-	result, err := db.Exec(ctx, unsuppressEmailAddress, address)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type UnsuppressEmailAddressParams struct {
+	Address    string
+	Complaints bool
+}
+
+type UnsuppressEmailAddressRow struct {
+	Reason  EmailSuppressionReason
+	Cleared bool
+}
+
+// Clears the address's suppression, a complaint only when complaints is true. Returns the
+// reason it was suppressed for, cleared or not.
+func (q *Queries) UnsuppressEmailAddress(ctx context.Context, db DBTX, arg UnsuppressEmailAddressParams) (UnsuppressEmailAddressRow, error) {
+	row := db.QueryRow(ctx, unsuppressEmailAddress, arg.Address, arg.Complaints)
+	var i UnsuppressEmailAddressRow
+	err := row.Scan(&i.Reason, &i.Cleared)
+	return i, err
 }

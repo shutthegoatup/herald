@@ -21,9 +21,12 @@ type mailHarness struct{}
 
 type mailQueue struct {
 	*Queue
+	events *Queue
 	pool   *pgxpool.Pool
 	schema string
 }
+
+func (q mailQueue) Events() herald.Queue { return q.events }
 
 func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQueue {
 	t.Helper()
@@ -42,7 +45,11 @@ func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQu
 	if err != nil {
 		t.Fatal(err)
 	}
-	return mailQueue{Queue: NewEmail(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond}), pool: pool, schema: schema}
+	return mailQueue{
+		Queue:  NewEmail(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond}),
+		events: NewEmailEvents(rc, Config{Logger: heraldtest.Quiet, SweepInterval: 50 * time.Millisecond}),
+		pool:   pool, schema: schema,
+	}
 }
 
 func (mailQueue) Prepare(testing.TB, *herald.Mailer) {}
@@ -53,12 +60,15 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 	if err := q.Register(workers, m); err != nil {
 		t.Fatal(err)
 	}
+	if err := q.events.Register(workers, m.Events()); err != nil {
+		t.Fatal(err)
+	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{
 		Schema:               q.schema,
 		Logger:               heraldtest.Quiet,
-		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}},
+		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}, q.events.queue: {MaxWorkers: concurrency}},
 		Workers:              workers,
-		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob()},
+		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob(), q.events.SweepJob()},
 		FetchCooldown:        time.Millisecond,
 		FetchPollInterval:    2 * time.Millisecond,
 		JobTimeout:           q.timeout,
@@ -96,6 +106,9 @@ func TestAClientAndAMailerRegisterTogether(t *testing.T) {
 	}
 	if err := NewEmail(nil, Config{}).Register(workers, nil); err != nil {
 		t.Errorf("registering a Mailer's workers beside a Client's: %v", err)
+	}
+	if err := NewEmailEvents(nil, Config{}).Register(workers, nil); err != nil {
+		t.Errorf("registering a Mailer's events' workers beside its sends': %v", err)
 	}
 	if New(nil, Config{}).SweepJob() == nil || NewEmail(nil, Config{}).queue != "herald_email" {
 		t.Error("the email queue isn't apart")

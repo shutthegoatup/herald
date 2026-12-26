@@ -33,8 +33,14 @@ Status: v0.x. The API may change in a minor release until v1.
   once each: a send is marked before the relay is asked, so one whose answer was lost is
   unknown, not sent again. Addresses the relay refuses for good are suppressed; a relay
   that can't be reached or logged in to holds every email, uncounted, and the application
-  hears once. A worker shutting down lets a send under way finish and records it. Bounce
-  and complaint events from the relay are coming.
+  hears once. A worker shutting down lets a send under way finish and records it.
+- The relay's events settle each email, on a queue of their own: delivered, bounced or
+  complained of, the worst outcome standing. A hard bounce or a complaint suppresses the
+  address, as do soft bounces of three emails in a week with none delivered since; a block
+  for the sender's reputation suppresses nothing. A complaint is cleared only on purpose.
+  `herald/smtp2go` reads smtp2go's webhooks into those events. It follows smtp2go's
+  documentation, which gives no example webhook, and is not yet proven against smtp2go's
+  own; each event is kept as it came. Postmark is next.
 
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.

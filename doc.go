@@ -34,6 +34,12 @@
 // told to stop lets a send under way finish, for MailerConfig.ShutdownGrace, and records
 // it; a send not yet begun waits for the next worker.
 //
+// What the relay says after accepting an email comes as an [EmailEvent], read from its
+// callback by a provider's package such as [github.com/shutthegoatup/herald/smtp2go].
+// [Mailer.RecordEvent] stores each once, and the workers of MailerConfig.Events apply it,
+// through [Mailer.Events]: the email moves only towards its worst outcome, the address is
+// suppressed as the event says, and MailerHooks.OnEvent is told.
+//
 // herald handles no signals itself: the application ends its workers' context on one, as
 // with [os/signal.NotifyContext], and every call honours its context. Records of what was
 // already sent outlive it.

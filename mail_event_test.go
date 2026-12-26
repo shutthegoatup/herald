@@ -1,0 +1,533 @@
+package herald
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/herald/email"
+)
+
+var eventKeys atomic.Int64
+
+// accepted sends an email to the address and has the relay accept it.
+func (mt mailerTest) accepted(t testing.TB, to string) EmailID {
+	t.Helper()
+	mt.sender.then(email.Result{Outcome: email.Accepted, Code: 250})
+	id, run := mt.send(t, to, SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	if e := mt.get(t, id); e.State != EmailAccepted {
+		t.Fatalf("email = %+v, want accepted", e)
+	}
+	return id
+}
+
+func event(id EmailID, to string, kind EmailEventKind, status string) EmailEvent {
+	ev := EmailEvent{Provider: "test", Key: fmt.Sprint(eventKeys.Add(1)), Kind: kind, Email: id, Recipient: to, Detail: status, Payload: []byte(`{}`)}
+	ev.Status, _ = email.ParseStatus(status)
+	return ev
+}
+
+// apply records the event and applies it, returning what applying it said. Each is
+// received a second after the last, as the events of a real clock are.
+func (mt mailerTest) apply(t testing.TB, ev EmailEvent) Next {
+	t.Helper()
+	mt.clock.Advance(time.Second)
+	before := len(mt.events.queued())
+	stored, err := mt.RecordEvent(t.Context(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := mt.events.queued()
+	if !stored {
+		if len(runs) != before {
+			t.Fatal("an event stored before was queued again")
+		}
+		return Next{Kind: Done}
+	}
+	next, err := mt.Events().Attempt(t.Context(), runs[len(runs)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func (mt mailerTest) suppressed(t testing.TB, addr string) SuppressionReason {
+	t.Helper()
+	s, err := mt.Suppression(t.Context(), addr)
+	if errors.Is(err, ErrNotFound) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s.Reason
+}
+
+func (mt mailerTest) eventResult(t testing.TB) string {
+	t.Helper()
+	var result *string
+	if err := mt.db.QueryRow(t.Context(), "SELECT result::text FROM "+mt.schema+".email_event ORDER BY received_at DESC, id DESC LIMIT 1").Scan(&result); err != nil {
+		t.Fatal(err)
+	}
+	if result == nil {
+		return ""
+	}
+	return *result
+}
+
+func TestEventsSettleAnEmailTowardsTheWorstOutcome(t *testing.T) {
+	t.Parallel()
+	type step struct {
+		kind   EmailEventKind
+		status string
+		state  EmailState
+		bounce EmailBounce
+	}
+	for name, steps := range map[string][]step{
+		"delivered": {{EventDelivered, "", EmailDelivered, ""}},
+		"a hard bounce after a delivery wins": {
+			{EventDelivered, "", EmailDelivered, ""}, {EventHardBounce, "5.1.1", EmailBounced, BounceHard},
+		},
+		"a delivery after a hard bounce doesn't": {
+			{EventHardBounce, "5.1.1", EmailBounced, BounceHard}, {EventDelivered, "", EmailBounced, BounceHard},
+		},
+		"a delivery after a soft bounce wins": {
+			{EventSoftBounce, "4.4.1", EmailBounced, BounceSoft}, {EventDelivered, "", EmailDelivered, ""},
+		},
+		"a soft bounce after a delivery doesn't": {
+			{EventDelivered, "", EmailDelivered, ""}, {EventSoftBounce, "4.4.1", EmailDelivered, ""},
+		},
+		"a complaint after a bounce wins": {
+			{EventHardBounce, "5.1.1", EmailBounced, BounceHard}, {EventComplaint, "", EmailComplained, ""},
+		},
+		"a bounce after a complaint doesn't": {
+			{EventComplaint, "", EmailComplained, ""}, {EventHardBounce, "5.1.1", EmailComplained, ""},
+		},
+		"an unsubscribe leaves it": {{EventUnsubscribed, "", EmailAccepted, ""}},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		id := mt.accepted(t, "ada@example.org")
+		for i, s := range steps {
+			if next := mt.apply(t, event(id, "ada@example.org", s.kind, s.status)); next.Kind != Done {
+				t.Fatalf("%s, step %d: %+v, want done", name, i, next)
+			}
+			if e := mt.get(t, id); e.State != s.state || e.Bounce != s.bounce {
+				t.Errorf("%s, step %d (%s): email %s/%q, want %s/%q", name, i, s.kind, e.State, e.Bounce, s.state, s.bounce)
+			}
+		}
+		if got := len(mt.log.events); got != len(steps) {
+			t.Errorf("%s: OnEvent told %d times, want %d", name, got, len(steps))
+		}
+	}
+}
+
+func TestEventsSuppressByWhatTheyMeanForTheAddress(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		kind   EmailEventKind
+		status string
+		want   SuppressionReason
+		bounce EmailBounce
+	}{
+		"a hard bounce":                {EventHardBounce, "5.1.1", SuppressedHardBounce, BounceHard},
+		"a hard bounce with no status": {EventHardBounce, "", SuppressedHardBounce, BounceHard},
+		"a complaint":                  {EventComplaint, "", SuppressedComplaint, ""},
+		"a provider's rejection":       {EventRejected, "", SuppressedRejected, ""},
+		"a provider's policy refusal":  {EventRejected, "5.7.1", "", ""},
+		"a policy block":               {EventHardBounce, "5.7.1", "", BounceHard},
+		"a full mailbox, called hard":  {EventHardBounce, "5.2.2", "", BounceSoft},
+		"one soft bounce":              {EventSoftBounce, "4.4.1", "", BounceSoft},
+		"a delivery":                   {EventDelivered, "", "", ""},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		id := mt.accepted(t, "ada@example.org")
+		mt.apply(t, event(id, "ada@example.org", tc.kind, tc.status))
+		if got := mt.suppressed(t, "ada@example.org"); got != tc.want {
+			t.Errorf("%s: suppressed %q, want %q", name, got, tc.want)
+		}
+		if e := mt.get(t, id); e.Bounce != tc.bounce {
+			t.Errorf("%s: bounce %q, want %q", name, e.Bounce, tc.bounce)
+		}
+		if got := mt.log.events[0].Suppressed; got != tc.want {
+			t.Errorf("%s: OnEvent told suppressed %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestSoftBouncesSuppressAfterThreeEmailsWithNoDeliverySince(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	first := mt.accepted(t, to)
+	for range 3 {
+		mt.apply(t, event(first, to, EventSoftBounce, "4.2.2"))
+	}
+	if got := mt.suppressed(t, to); got != "" {
+		t.Fatalf("three bounces of one email suppressed it: %q", got)
+	}
+	second := mt.accepted(t, to)
+	mt.apply(t, event(second, to, EventSoftBounce, "4.4.1"))
+	mt.apply(t, event(mt.accepted(t, to), to, EventDelivered, ""))
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
+	if got := mt.suppressed(t, to); got != "" {
+		t.Fatalf("bounces before a delivery counted: %q", got)
+	}
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "5.2.2"))
+	if got := mt.suppressed(t, to); got != SuppressedSoftBounces {
+		t.Fatalf("three emails soft-bounced: suppressed %q, want %q", got, SuppressedSoftBounces)
+	}
+	mt.apply(t, event(second, to, EventDelivered, ""))
+	if got := mt.suppressed(t, to); got != "" {
+		t.Errorf("a delivery left a soft-bounce suppression: %q", got)
+	}
+}
+
+func TestSoftBouncesOutsideTheWindowDontCount(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	for range 2 {
+		mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
+	}
+	mt.clock.Advance(softBounceWindow + time.Minute)
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
+	if got := mt.suppressed(t, to); got != "" {
+		t.Errorf("bounces a week old counted: %q", got)
+	}
+}
+
+func TestAComplaintIsClearedOnlyOnPurpose(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	bounced, complained := mt.accepted(t, to), mt.accepted(t, to)
+	mt.apply(t, event(bounced, to, EventHardBounce, "5.1.1"))
+	mt.apply(t, event(complained, to, EventComplaint, ""))
+	if got := mt.suppressed(t, to); got != SuppressedComplaint {
+		t.Fatalf("a complaint after a bounce: suppressed %q, want a complaint", got)
+	}
+	if err := mt.Suppress(t.Context(), to, "by hand"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mt.suppressed(t, to); got != SuppressedComplaint {
+		t.Errorf("suppressing by hand replaced a complaint: %q", got)
+	}
+	if err := mt.Unsuppress(t.Context(), to); !errors.Is(err, ErrComplaint) {
+		t.Errorf("Unsuppress of a complaint = %v, want ErrComplaint", err)
+	}
+	if got := mt.suppressed(t, to); got != SuppressedComplaint {
+		t.Errorf("Unsuppress cleared a complaint")
+	}
+	if err := mt.ClearComplaint(t.Context(), to); err != nil {
+		t.Fatal(err)
+	}
+	if got := mt.suppressed(t, to); got != "" {
+		t.Errorf("ClearComplaint left %q", got)
+	}
+	if err := mt.ClearComplaint(t.Context(), to); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ClearComplaint of nothing = %v, want ErrNotFound", err)
+	}
+}
+
+func TestAnEventSentAgainIsStoredOnce(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	ev := event(mt.accepted(t, "ada@example.org"), "ada@example.org", EventDelivered, "")
+	for i, want := range []bool{true, false} {
+		stored, err := mt.RecordEvent(t.Context(), ev)
+		if err != nil || stored != want {
+			t.Errorf("record %d: %v, %v; want %v", i, stored, err, want)
+		}
+	}
+	if got := len(mt.events.queued()); got != 1 {
+		t.Errorf("queued %d runs, want 1", got)
+	}
+}
+
+func TestAnEventSettlesAnUnknownEmail(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		kind EmailEventKind
+		// want is the email after the event, and late after the send's late answer, which
+		// replaces only a guess.
+		want, late EmailState
+	}{
+		"delivered":     {EventDelivered, EmailDelivered, EmailDelivered},
+		"a soft bounce": {EventSoftBounce, EmailBounced, EmailBounced},
+		"unsubscribed":  {EventUnsubscribed, EmailUnknown, EmailAccepted},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		release := make(chan struct{})
+		mt.sender.answers = []func(context.Context) email.Result{func(context.Context) email.Result {
+			<-release
+			return email.Result{Outcome: email.Accepted, Code: 250}
+		}}
+		id, run := mt.send(t, "ada@example.org", SendOptions{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = mt.Attempt(context.WithoutCancel(t.Context()), run)
+		}()
+		for !mt.get(t, id).Sending {
+			time.Sleep(time.Millisecond)
+		}
+		mt.clock.Advance(mt.sendLimit + mt.grace + sendSlack)
+		mt.attempt(t, t.Context(), run)
+		if e := mt.get(t, id); e.State != EmailUnknown {
+			t.Fatalf("%s: email %+v, want unknown", name, e)
+		}
+		mt.apply(t, event(id, "ada@example.org", tc.kind, "4.4.1"))
+		if e := mt.get(t, id); e.State != tc.want || (tc.want != EmailUnknown && e.AcceptedAt.IsZero()) {
+			t.Errorf("%s: email %+v, want %s and accepted", name, e, tc.want)
+		}
+		// The send's late answer finds the email settled, and leaves it.
+		close(release)
+		<-done
+		if e := mt.get(t, id); e.State != tc.late {
+			t.Errorf("%s: after the late answer, email %s, want %s", name, e.State, tc.late)
+		}
+	}
+}
+
+func TestAnEventOfASendBeingRecordedWaitsForTheRecord(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	release := make(chan struct{})
+	mt.sender.answers = []func(context.Context) email.Result{func(context.Context) email.Result {
+		<-release
+		return email.Result{Outcome: email.Accepted, Code: 250}
+	}}
+	id, run := mt.send(t, "ada@example.org", SendOptions{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = mt.Attempt(context.WithoutCancel(t.Context()), run)
+	}()
+	for !mt.get(t, id).Sending {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := mt.RecordEvent(t.Context(), event(id, "ada@example.org", EventHardBounce, "5.1.1")); err != nil {
+		t.Fatal(err)
+	}
+	runs := mt.events.queued()
+	if next, err := mt.Events().Attempt(t.Context(), runs[0]); err != nil || next.Kind != Wait || next.After != eventSendWait {
+		t.Fatalf("an event mid-send: %+v, %v; want a wait", next, err)
+	}
+	close(release)
+	<-done
+	if next, err := mt.Events().Attempt(t.Context(), runs[0]); err != nil || next.Kind != Done {
+		t.Fatalf("after the record: %+v, %v; want done", next, err)
+	}
+	if e := mt.get(t, id); e.State != EmailBounced || mt.suppressed(t, "ada@example.org") != SuppressedHardBounce {
+		t.Errorf("email %+v, want bounced and suppressed", e)
+	}
+}
+
+func TestEventsHeraldCantMatchSuppressNothing(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	sent := mt.accepted(t, "ada@example.org")
+	mt.sender.then(email.Result{Outcome: email.Refused, Code: 554, Err: errors.New("no")})
+	failed, run := mt.send(t, "grace@example.org", SendOptions{})
+	mt.attempt(t, t.Context(), run)
+	queued, _ := mt.send(t, "linus@example.org", SendOptions{})
+	for name, tc := range map[string]struct {
+		ev   EmailEvent
+		want string
+	}{
+		"no email named":            {event(EmailID{}, "ada@example.org", EventHardBounce, "5.1.1"), "unmatched"},
+		"another environment's":     {event(EmailID(uuid.NewV7()), "ada@example.org", EventHardBounce, "5.1.1"), "unmatched"},
+		"another address":           {event(sent, "eve@example.org", EventComplaint, ""), "mismatched"},
+		"an email that failed":      {event(failed, "grace@example.org", EventHardBounce, "5.1.1"), "unsent"},
+		"an email not yet sent":     {event(queued, "linus@example.org", EventHardBounce, "5.1.1"), "unsent"},
+		"an event herald can't use": {event(sent, "ada@example.org", EventOther, ""), "ignored"},
+	} {
+		mt.apply(t, tc.ev)
+		if got := mt.eventResult(t); got != tc.want {
+			t.Errorf("%s: result %q, want %q", name, got, tc.want)
+		}
+		if got := mt.suppressed(t, tc.ev.Recipient); got != "" {
+			t.Errorf("%s: suppressed %q", name, got)
+		}
+	}
+	if e := mt.get(t, sent); e.State != EmailAccepted {
+		t.Errorf("email %+v moved by others' events", e)
+	}
+	if len(mt.log.events) != 0 {
+		t.Errorf("OnEvent told %+v", mt.log.events)
+	}
+}
+
+func TestAHookErrorLeavesTheEventToApplyAgain(t *testing.T) {
+	t.Parallel()
+	fail := &failingFirst{n: 1}
+	log := &mailerLog{}
+	hooks := log.hooks()
+	onEvent := hooks.OnEvent
+	hooks.OnEvent = func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error {
+		if err := fail.fail(); err != nil {
+			return err
+		}
+		return onEvent(ctx, tx, e)
+	}
+	mt := newMailer(t, MailerConfig{Hooks: hooks})
+	id := mt.accepted(t, "ada@example.org")
+	if _, err := mt.RecordEvent(t.Context(), event(id, "ada@example.org", EventComplaint, "")); err != nil {
+		t.Fatal(err)
+	}
+	run := mt.events.queued()[0]
+	if _, err := mt.Events().Attempt(t.Context(), run); !errors.Is(err, errHook) {
+		t.Fatalf("Attempt = %v, want the hook's error", err)
+	}
+	if e := mt.get(t, id); e.State != EmailAccepted || mt.suppressed(t, "ada@example.org") != "" {
+		t.Fatalf("a failed hook's apply was kept: %+v", e)
+	}
+	if next, err := mt.Events().Attempt(t.Context(), run); err != nil || next.Kind != Done {
+		t.Fatalf("again: %+v, %v", next, err)
+	}
+	if e := mt.get(t, id); e.State != EmailComplained || len(log.events) != 1 {
+		t.Errorf("email %+v, told %d; want complained, told once", e, len(log.events))
+	}
+	if next, _ := mt.Events().Attempt(t.Context(), run); next.Kind != Done || len(log.events) != 1 {
+		t.Errorf("an applied event applied again")
+	}
+}
+
+func TestAbandoningAnEventLeavesItStoredUnapplied(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	id := mt.accepted(t, "ada@example.org")
+	if _, err := mt.RecordEvent(t.Context(), event(id, "ada@example.org", EventHardBounce, "5.1.1")); err != nil {
+		t.Fatal(err)
+	}
+	run := mt.events.queued()[0]
+	if err := mt.Events().Abandon(t.Context(), run); err != nil {
+		t.Fatal(err)
+	}
+	if got := mt.eventResult(t); got != "abandoned" {
+		t.Errorf("result %q, want abandoned", got)
+	}
+	mt.Events().Attempt(t.Context(), run)
+	if e := mt.get(t, id); e.State != EmailAccepted {
+		t.Errorf("an abandoned event was applied: %+v", e)
+	}
+}
+
+func TestRecordingEventsNeedsTheirQueue(t *testing.T) {
+	t.Parallel()
+	m, err := NewMailer(fakeDB{}, MailerConfig{Queue: &fakeQueue{}, Sender: &scriptedSender{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.RecordEvent(t.Context(), event(EmailID{}, "a@example.org", EventDelivered, "")); !errors.Is(err, ErrNoEventQueue) {
+		t.Errorf("RecordEvent = %v, want ErrNoEventQueue", err)
+	}
+	mt := newMailer(t, MailerConfig{})
+	for name, ev := range map[string]EmailEvent{
+		"no provider": {Key: "k", Kind: EventDelivered},
+		"no key":      {Provider: "p", Kind: EventDelivered},
+		"no kind":     {Provider: "p", Key: "k", Kind: "opened"},
+	} {
+		if _, err := mt.RecordEvent(t.Context(), ev); !errors.Is(err, ErrInvalidEvent) {
+			t.Errorf("%s: %v, want ErrInvalidEvent", name, err)
+		}
+	}
+}
+
+func TestPruneKeepsEventsNotYetApplied(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{Retention: time.Hour})
+	id := mt.accepted(t, "ada@example.org")
+	mt.apply(t, event(id, "ada@example.org", EventDelivered, ""))
+	if _, err := mt.RecordEvent(t.Context(), event(id, "ada@example.org", EventHardBounce, "5.1.1")); err != nil {
+		t.Fatal(err)
+	}
+	mt.clock.Advance(2 * time.Hour)
+	p, err := mt.Prune(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Events != 1 || p.Emails != 1 {
+		t.Errorf("pruned %+v, want the email and its applied event", p)
+	}
+	var left int
+	if err := mt.db.QueryRow(t.Context(), "SELECT count(*) FROM "+mt.schema+".email_event WHERE applied_at IS NULL").Scan(&left); err != nil || left != 1 {
+		t.Errorf("unapplied events left: %d, %v; want 1", left, err)
+	}
+}
+
+func TestPolicySoftBouncesDontCount(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.7.1"))
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.7.0"))
+	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
+	if got := mt.suppressed(t, to); got != "" {
+		t.Errorf("policy blocks counted as soft bounces: %q", got)
+	}
+}
+
+func TestADeliveryClearsOnlyASoftBounceSuppression(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	delivered, bounced := mt.accepted(t, to), mt.accepted(t, to)
+	mt.apply(t, event(bounced, to, EventHardBounce, "5.1.1"))
+	mt.apply(t, event(delivered, to, EventDelivered, ""))
+	if got := mt.suppressed(t, to); got != SuppressedHardBounce {
+		t.Errorf("a delivery cleared a hard bounce's suppression: %q", got)
+	}
+}
+
+// Soft bounces of an address's emails applied at once count each other.
+func TestSoftBouncesAppliedTogetherCountEachOther(t *testing.T) {
+	t.Parallel()
+	const to = "ada@example.org"
+	// Each apply waits in its hook, up to a while, for the others to reach theirs: without
+	// the address's lock, all three hold their transactions open together.
+	var arrived sync.WaitGroup
+	arrived.Add(3)
+	log := &mailerLog{}
+	hooks := log.hooks()
+	onEvent := hooks.OnEvent
+	hooks.OnEvent = func(ctx context.Context, tx pgx.Tx, e AppliedEvent) error {
+		arrived.Done()
+		together := make(chan struct{})
+		go func() { arrived.Wait(); close(together) }()
+		select {
+		case <-together:
+		case <-time.After(300 * time.Millisecond):
+		}
+		return onEvent(ctx, tx, e)
+	}
+	mt := newMailer(t, MailerConfig{Hooks: hooks})
+	var runs []RunID
+	for range 3 {
+		if _, err := mt.RecordEvent(t.Context(), event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1")); err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, mt.events.queued()[len(mt.events.queued())-1])
+	}
+	var wg sync.WaitGroup
+	for _, run := range runs {
+		wg.Go(func() {
+			if _, err := mt.Events().Attempt(t.Context(), run); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if got := mt.suppressed(t, to); got != SuppressedSoftBounces {
+		t.Errorf("three soft bounces applied together: suppressed %q, want %q", got, SuppressedSoftBounces)
+	}
+}

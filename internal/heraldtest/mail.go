@@ -2,7 +2,11 @@ package heraldtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +15,7 @@ import (
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
+	"github.com/shutthegoatup/herald/smtp2go"
 )
 
 // MailHarness makes the queue under test for a Mailer.
@@ -18,13 +23,16 @@ type MailHarness interface {
 	MailQueue(t testing.TB, pool *pgxpool.Pool) MailQueue
 }
 
-// MailQueue is a herald.Queue for a Mailer's runs, with what the suite needs to drive it.
+// MailQueue is a herald.Queue for a Mailer's sends, with its queue for the Mailer's events
+// and what the suite needs to drive both.
 type MailQueue interface {
 	herald.Queue
-	// Prepare readies the queue for m's runs, as declaring it.
+	// Events is the queue for the Mailer's events.
+	Events() herald.Queue
+	// Prepare readies both queues for m's runs, as declaring them.
 	Prepare(t testing.TB, m *herald.Mailer)
-	// Work starts workers for m's runs, and returns stop, which shuts them down as a
-	// signal would and returns once they have.
+	// Work starts workers for m's sends and events, and returns stop, which shuts them
+	// down as a signal would and returns once they have.
 	Work(t testing.TB, m *herald.Mailer, concurrency int) (stop func())
 }
 
@@ -34,6 +42,7 @@ func RunMail(t *testing.T, h MailHarness) {
 	for name, test := range map[string]func(*testing.T, MailHarness){
 		"EmailsAreSentOnceEach":         emailsAreSentOnceEach,
 		"AShutdownMidSendRecordsItOnce": aShutdownMidSendRecordsItOnce,
+		"ProviderEventsSettleEmails":    providerEventsSettleEmails,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -86,7 +95,7 @@ func newMailSuite(t *testing.T, h MailHarness, sender *countingSender) *mailSuit
 	t.Helper()
 	p := Pool(t)
 	q := h.MailQueue(t, p)
-	m, err := herald.NewMailer(p, herald.MailerConfig{Schema: Schema(t, "herald_mail"), Queue: q, Sender: sender, Logger: Quiet})
+	m, err := herald.NewMailer(p, herald.MailerConfig{Schema: Schema(t, "herald_mail"), Queue: q, Events: q.Events(), Sender: sender, Logger: Quiet})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,5 +160,50 @@ func aShutdownMidSendRecordsItOnce(t *testing.T, h MailHarness) {
 	e := s.waitFor(id, herald.EmailAccepted)
 	if n := s.sender.count(id); n != 1 || e.Sending {
 		t.Errorf("email = %+v, sent %d times; want accepted once", e, n)
+	}
+}
+
+// smtp2go's webhooks, posted to its handler, are stored once each and applied on the events
+// queue: a delivery settles its email, a hard bounce and a complaint suppress theirs.
+func providerEventsSettleEmails(t *testing.T, h MailHarness) {
+	s := newMailSuite(t, h, &countingSender{delay: time.Millisecond})
+	s.queue.Work(t, s.m, 2)
+	handler, err := smtp2go.Handler(s.m, smtp2go.Config{Secret: "s3cret", Logger: Quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer s3cret")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("webhook answered %d: %s", w.Code, w.Body)
+		}
+	}
+	webhook := func(event string, id herald.EmailID, to string) string {
+		return fmt.Sprintf(`{"event":%s,"rcpt":%q,"message-id":"<%s@example.com>","message":"550 5.1.1 unknown user"}`, event, to, id)
+	}
+	delivered, bounced, complained := s.send("ada@example.org"), s.send("grace@example.org"), s.send("linus@example.org")
+	for _, id := range []herald.EmailID{delivered, bounced, complained} {
+		s.waitFor(id, herald.EmailAccepted)
+	}
+	post(webhook(`"delivered"`, delivered, "ada@example.org"))
+	post(webhook(`"bounce","bounce":"hard"`, bounced, "grace@example.org"))
+	post(webhook(`"spam"`, complained, "linus@example.org"))
+	post(webhook(`"spam"`, complained, "linus@example.org"))
+	s.waitFor(delivered, herald.EmailDelivered)
+	s.waitFor(bounced, herald.EmailBounced)
+	s.waitFor(complained, herald.EmailComplained)
+	for addr, want := range map[string]herald.SuppressionReason{
+		"grace@example.org": herald.SuppressedHardBounce, "linus@example.org": herald.SuppressedComplaint,
+	} {
+		if got, err := s.m.Suppression(t.Context(), addr); err != nil || got.Reason != want {
+			t.Errorf("%s: %+v, %v; want suppressed for %s", addr, got, err, want)
+		}
+	}
+	if _, err := s.m.Suppression(t.Context(), "ada@example.org"); !errors.Is(err, herald.ErrNotFound) {
+		t.Errorf("a delivered address is suppressed: %v", err)
 	}
 }

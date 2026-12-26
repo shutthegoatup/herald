@@ -23,6 +23,8 @@ type Email struct {
 	State     EmailState
 	// Failure says why a failed email failed; "" otherwise.
 	Failure EmailFailure
+	// Bounce says how a bounced email bounced; "" otherwise.
+	Bounce EmailBounce
 	// Attempts counts the sends the relay answered about.
 	Attempts      int
 	NextAttemptAt time.Time
@@ -58,6 +60,9 @@ func (m *Mailer) GetEmail(ctx context.Context, tenant Tenant, id EmailID) (Email
 	}
 	if row.Failure != nil {
 		e.Failure = EmailFailure(*row.Failure)
+	}
+	if row.Bounce != nil {
+		e.Bounce = EmailBounce(*row.Bounce)
 	}
 	if row.NotAfter != nil {
 		e.NotAfter = *row.NotAfter
@@ -128,6 +133,9 @@ func suppressionKey(a string) (string, error) {
 
 // Suppress stops every email to the address, as the application decides, such as when its
 // owner asks. It keeps an existing suppression, and its reason.
+//
+// A complaint, once the relay reports one, is the only reason that replaces another, and
+// no other replaces it.
 func (m *Mailer) Suppress(ctx context.Context, addr, detail string) error {
 	key, err := suppressionKey(addr)
 	if err != nil {
@@ -139,19 +147,40 @@ func (m *Mailer) Suppress(ctx context.Context, addr, detail string) error {
 	return err
 }
 
+// ErrComplaint is a suppression for a complaint, which Unsuppress doesn't clear.
+var ErrComplaint = errors.New("herald: the address's owner complained of email from here")
+
 // Unsuppress lets email to the address be sent again. It returns ErrNotFound if it wasn't
-// suppressed.
+// suppressed, and ErrComplaint if it was for a complaint, which only ClearComplaint
+// clears: the person who complained can't ask for email again by the means they would use
+// to ask for any other.
+//
+// It clears herald's suppression, not the relay's own, which the relay may also keep.
 func (m *Mailer) Unsuppress(ctx context.Context, addr string) error {
+	return m.unsuppress(ctx, addr, false)
+}
+
+// ClearComplaint lets email to an address whose owner complained be sent again, as an
+// administrator decides on the owner's word. It returns ErrNotFound if the address isn't
+// suppressed, and clears a suppression for any other reason as Unsuppress does.
+func (m *Mailer) ClearComplaint(ctx context.Context, addr string) error {
+	return m.unsuppress(ctx, addr, true)
+}
+
+func (m *Mailer) unsuppress(ctx context.Context, addr string, complaints bool) error {
 	key, err := suppressionKey(addr)
 	if err != nil {
 		return err
 	}
-	n, err := m.queries.UnsuppressEmailAddress(ctx, m.conn(), key)
+	row, err := m.queries.UnsuppressEmailAddress(ctx, m.conn(), dbsqlc.UnsuppressEmailAddressParams{Address: key, Complaints: complaints})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		return ErrNotFound
+	if !row.Cleared {
+		return ErrComplaint
 	}
 	return nil
 }
@@ -192,23 +221,31 @@ func (m *Mailer) Relay(ctx context.Context) (Relay, error) {
 // PrunedEmails is what a batch of Mailer.Prune deleted.
 type PrunedEmails struct {
 	Emails int
+	// Events counts the relay's events deleted, applied and stored as long ago.
+	Events int
 	// More says the batch was full: call again for the next.
 	More bool
 }
 
 // Prune deletes up to limit (0 is 50) of the emails stored longer ago than
-// MailerConfig.Retention, oldest first, keeping any still queued. The application runs it
-// on a schedule.
+// MailerConfig.Retention, oldest first, keeping any still queued, and as many of the
+// relay's events, keeping any not yet applied. The application runs it on a schedule.
 func (m *Mailer) Prune(ctx context.Context, limit int) (PrunedEmails, error) {
 	limit, err := batchSize(limit)
 	if err != nil || m.retention < 0 {
 		return PrunedEmails{}, err
 	}
-	n, err := m.queries.PruneEmails(ctx, m.conn(), dbsqlc.PruneEmailsParams{
+	emails, err := m.queries.PruneEmails(ctx, m.conn(), dbsqlc.PruneEmailsParams{
 		Retention: m.retention, Max: int32(limit), Now: m.clock(), //nolint:gosec // at most maxListLimit
 	})
 	if err != nil {
 		return PrunedEmails{}, err
 	}
-	return PrunedEmails{Emails: int(n), More: int(n) == limit}, nil
+	events, err := m.queries.PruneEmailEvents(ctx, m.conn(), dbsqlc.PruneEmailEventsParams{
+		Retention: m.retention, Max: int32(limit), Now: m.clock(), //nolint:gosec // at most maxListLimit
+	})
+	if err != nil {
+		return PrunedEmails{}, err
+	}
+	return PrunedEmails{Emails: int(emails), Events: int(events), More: int(emails) == limit || int(events) == limit}, nil
 }
