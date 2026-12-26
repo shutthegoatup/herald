@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -59,16 +60,18 @@ func (mt mailerTest) apply(t testing.TB, ev EmailEvent) Next {
 	return next
 }
 
-func (mt mailerTest) suppressed(t testing.TB, addr string) SuppressionReason {
+// suppressed returns the reasons the address is suppressed for, oldest first.
+func (mt mailerTest) suppressed(t testing.TB, addr string) []SuppressionReason {
 	t.Helper()
-	s, err := mt.Suppression(t.Context(), addr)
-	if errors.Is(err, ErrNotFound) {
-		return ""
-	}
+	ss, err := mt.Suppressions(t.Context(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s.Reason
+	var reasons []SuppressionReason
+	for _, s := range ss {
+		reasons = append(reasons, s.Reason)
+	}
+	return reasons
 }
 
 func (mt mailerTest) eventResult(t testing.TB) string {
@@ -150,8 +153,12 @@ func TestEventsSuppressByWhatTheyMeanForTheAddress(t *testing.T) {
 		mt := newMailer(t, MailerConfig{})
 		id := mt.accepted(t, "ada@example.org")
 		mt.apply(t, event(id, "ada@example.org", tc.kind, tc.status))
-		if got := mt.suppressed(t, "ada@example.org"); got != tc.want {
-			t.Errorf("%s: suppressed %q, want %q", name, got, tc.want)
+		var want []SuppressionReason
+		if tc.want != "" {
+			want = append(want, tc.want)
+		}
+		if got := mt.suppressed(t, "ada@example.org"); !slices.Equal(got, want) {
+			t.Errorf("%s: suppressed %q, want %q", name, got, want)
 		}
 		if e := mt.get(t, id); e.Bounce != tc.bounce {
 			t.Errorf("%s: bounce %q, want %q", name, e.Bounce, tc.bounce)
@@ -170,23 +177,23 @@ func TestSoftBouncesSuppressAfterThreeEmailsWithNoDeliverySince(t *testing.T) {
 	for range 3 {
 		mt.apply(t, event(first, to, EventSoftBounce, "4.2.2"))
 	}
-	if got := mt.suppressed(t, to); got != "" {
+	if got := mt.suppressed(t, to); len(got) != 0 {
 		t.Fatalf("three bounces of one email suppressed it: %q", got)
 	}
 	second := mt.accepted(t, to)
 	mt.apply(t, event(second, to, EventSoftBounce, "4.4.1"))
 	mt.apply(t, event(mt.accepted(t, to), to, EventDelivered, ""))
 	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
-	if got := mt.suppressed(t, to); got != "" {
+	if got := mt.suppressed(t, to); len(got) != 0 {
 		t.Fatalf("bounces before a delivery counted: %q", got)
 	}
 	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
 	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "5.2.2"))
-	if got := mt.suppressed(t, to); got != SuppressedSoftBounces {
+	if got := mt.suppressed(t, to); !slices.Equal(got, []SuppressionReason{SuppressedSoftBounces}) {
 		t.Fatalf("three emails soft-bounced: suppressed %q, want %q", got, SuppressedSoftBounces)
 	}
 	mt.apply(t, event(second, to, EventDelivered, ""))
-	if got := mt.suppressed(t, to); got != "" {
+	if got := mt.suppressed(t, to); len(got) != 0 {
 		t.Errorf("a delivery left a soft-bounce suppression: %q", got)
 	}
 }
@@ -200,7 +207,7 @@ func TestSoftBouncesOutsideTheWindowDontCount(t *testing.T) {
 	}
 	mt.clock.Advance(softBounceWindow + time.Minute)
 	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
-	if got := mt.suppressed(t, to); got != "" {
+	if got := mt.suppressed(t, to); len(got) != 0 {
 		t.Errorf("bounces a week old counted: %q", got)
 	}
 }
@@ -212,29 +219,64 @@ func TestAComplaintIsClearedOnlyOnPurpose(t *testing.T) {
 	bounced, complained := mt.accepted(t, to), mt.accepted(t, to)
 	mt.apply(t, event(bounced, to, EventHardBounce, "5.1.1"))
 	mt.apply(t, event(complained, to, EventComplaint, ""))
-	if got := mt.suppressed(t, to); got != SuppressedComplaint {
-		t.Fatalf("a complaint after a bounce: suppressed %q, want a complaint", got)
-	}
 	if err := mt.Suppress(t.Context(), to, "by hand"); err != nil {
 		t.Fatal(err)
 	}
-	if got := mt.suppressed(t, to); got != SuppressedComplaint {
-		t.Errorf("suppressing by hand replaced a complaint: %q", got)
+	all := []SuppressionReason{SuppressedHardBounce, SuppressedComplaint, SuppressedManual}
+	if got := mt.suppressed(t, to); !slices.Equal(got, all) {
+		t.Fatalf("suppressed %q, want %q", got, all)
 	}
 	if err := mt.Unsuppress(t.Context(), to); !errors.Is(err, ErrComplaint) {
 		t.Errorf("Unsuppress of a complaint = %v, want ErrComplaint", err)
 	}
-	if got := mt.suppressed(t, to); got != SuppressedComplaint {
-		t.Errorf("Unsuppress cleared a complaint")
+	if got := mt.suppressed(t, to); !slices.Equal(got, all) {
+		t.Errorf("Unsuppress refused, yet left %q", got)
 	}
 	if err := mt.ClearComplaint(t.Context(), to); err != nil {
 		t.Fatal(err)
 	}
-	if got := mt.suppressed(t, to); got != "" {
-		t.Errorf("ClearComplaint left %q", got)
+	rest := []SuppressionReason{SuppressedHardBounce, SuppressedManual}
+	if got := mt.suppressed(t, to); !slices.Equal(got, rest) {
+		t.Errorf("ClearComplaint left %q, want %q", got, rest)
 	}
 	if err := mt.ClearComplaint(t.Context(), to); !errors.Is(err, ErrNotFound) {
-		t.Errorf("ClearComplaint of nothing = %v, want ErrNotFound", err)
+		t.Errorf("ClearComplaint of no complaint = %v, want ErrNotFound", err)
+	}
+	if err := mt.Unsuppress(t.Context(), to); err != nil {
+		t.Fatal(err)
+	}
+	if got := mt.suppressed(t, to); len(got) != 0 {
+		t.Errorf("Unsuppress left %q", got)
+	}
+	if err := mt.Unsuppress(t.Context(), to); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Unsuppress of nothing = %v, want ErrNotFound", err)
+	}
+}
+
+// Each suppression keeps the email and detail that made it, and an event that suppresses
+// for a reason the address is already suppressed for tells OnEvent it suppressed nothing.
+func TestEachReasonKeepsItsFirstSuppression(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	const to = "ada@example.org"
+	first, second, complained := mt.accepted(t, to), mt.accepted(t, to), mt.accepted(t, to)
+	mt.apply(t, event(first, to, EventHardBounce, "5.1.1"))
+	mt.apply(t, event(second, to, EventHardBounce, "5.1.1"))
+	mt.apply(t, event(complained, to, EventComplaint, ""))
+	ss, err := mt.Suppressions(t.Context(), to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ss) != 2 || ss[0].Reason != SuppressedHardBounce || ss[0].Email != first ||
+		ss[1].Reason != SuppressedComplaint || ss[1].Email != complained {
+		t.Errorf("suppressions = %+v, want the first hard bounce, then the complaint", ss)
+	}
+	var told []SuppressionReason
+	for _, ev := range mt.log.events {
+		told = append(told, ev.Suppressed)
+	}
+	if want := []SuppressionReason{SuppressedHardBounce, "", SuppressedComplaint}; !slices.Equal(told, want) {
+		t.Errorf("OnEvent told suppressed %q, want %q", told, want)
 	}
 }
 
@@ -327,7 +369,7 @@ func TestAnEventOfASendBeingRecordedWaitsForTheRecord(t *testing.T) {
 	if next, err := mt.Events().Attempt(t.Context(), runs[0]); err != nil || next.Kind != Done {
 		t.Fatalf("after the record: %+v, %v; want done", next, err)
 	}
-	if e := mt.get(t, id); e.State != EmailBounced || mt.suppressed(t, "ada@example.org") != SuppressedHardBounce {
+	if e := mt.get(t, id); e.State != EmailBounced || !slices.Equal(mt.suppressed(t, "ada@example.org"), []SuppressionReason{SuppressedHardBounce}) {
 		t.Errorf("email %+v, want bounced and suppressed", e)
 	}
 }
@@ -355,7 +397,7 @@ func TestEventsHeraldCantMatchSuppressNothing(t *testing.T) {
 		if got := mt.eventResult(t); got != tc.want {
 			t.Errorf("%s: result %q, want %q", name, got, tc.want)
 		}
-		if got := mt.suppressed(t, tc.ev.Recipient); got != "" {
+		if got := mt.suppressed(t, tc.ev.Recipient); len(got) != 0 {
 			t.Errorf("%s: suppressed %q", name, got)
 		}
 	}
@@ -388,7 +430,7 @@ func TestAHookErrorLeavesTheEventToApplyAgain(t *testing.T) {
 	if _, err := mt.Events().Attempt(t.Context(), run); !errors.Is(err, errHook) {
 		t.Fatalf("Attempt = %v, want the hook's error", err)
 	}
-	if e := mt.get(t, id); e.State != EmailAccepted || mt.suppressed(t, "ada@example.org") != "" {
+	if e := mt.get(t, id); e.State != EmailAccepted || len(mt.suppressed(t, "ada@example.org")) != 0 {
 		t.Fatalf("a failed hook's apply was kept: %+v", e)
 	}
 	if next, err := mt.Events().Attempt(t.Context(), run); err != nil || next.Kind != Done {
@@ -472,7 +514,7 @@ func TestPolicySoftBouncesDontCount(t *testing.T) {
 	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.7.1"))
 	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.7.0"))
 	mt.apply(t, event(mt.accepted(t, to), to, EventSoftBounce, "4.4.1"))
-	if got := mt.suppressed(t, to); got != "" {
+	if got := mt.suppressed(t, to); len(got) != 0 {
 		t.Errorf("policy blocks counted as soft bounces: %q", got)
 	}
 }
@@ -484,7 +526,7 @@ func TestADeliveryClearsOnlyASoftBounceSuppression(t *testing.T) {
 	delivered, bounced := mt.accepted(t, to), mt.accepted(t, to)
 	mt.apply(t, event(bounced, to, EventHardBounce, "5.1.1"))
 	mt.apply(t, event(delivered, to, EventDelivered, ""))
-	if got := mt.suppressed(t, to); got != SuppressedHardBounce {
+	if got := mt.suppressed(t, to); !slices.Equal(got, []SuppressionReason{SuppressedHardBounce}) {
 		t.Errorf("a delivery cleared a hard bounce's suppression: %q", got)
 	}
 }
@@ -527,7 +569,7 @@ func TestSoftBouncesAppliedTogetherCountEachOther(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if got := mt.suppressed(t, to); got != SuppressedSoftBounces {
+	if got := mt.suppressed(t, to); !slices.Equal(got, []SuppressionReason{SuppressedSoftBounces}) {
 		t.Errorf("three soft bounces applied together: suppressed %q, want %q", got, SuppressedSoftBounces)
 	}
 }
@@ -549,8 +591,8 @@ func TestAComplaintAppliesAfterTheProvidersRejection(t *testing.T) {
 	if e := mt.get(t, id); e.State != EmailComplained || !e.AcceptedAt.Equal(accepted) {
 		t.Errorf("email %+v, want complained, accepted when it was", e)
 	}
-	if got := mt.suppressed(t, to); got != SuppressedComplaint {
-		t.Errorf("suppressed %q, want a complaint", got)
+	if got, want := mt.suppressed(t, to), []SuppressionReason{SuppressedRejected, SuppressedComplaint}; !slices.Equal(got, want) {
+		t.Errorf("suppressed %q, want %q", got, want)
 	}
 	if len(mt.log.events) != told+1 || mt.log.events[told].Kind != EventComplaint || mt.log.events[told].Suppressed != SuppressedComplaint {
 		t.Errorf("OnEvent told %+v, want the complaint", mt.log.events[told:])
@@ -622,7 +664,7 @@ func TestAComplaintOfAnEmailNeverAcceptedDoesNothing(t *testing.T) {
 	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailRefused || !e.AcceptedAt.IsZero() {
 		t.Errorf("email %+v, want failed as refused, never accepted", e)
 	}
-	if got := mt.suppressed(t, to); got != "" {
+	if got := mt.suppressed(t, to); len(got) != 0 {
 		t.Errorf("suppressed %q", got)
 	}
 	if got := mt.eventResult(t); got != string(ResultUnsent) || len(mt.log.events) != 0 {

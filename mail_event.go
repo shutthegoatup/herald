@@ -102,7 +102,8 @@ type AppliedEvent struct {
 	// the worst outcome stands, a complaint over a bounce, a hard bounce over a delivery,
 	// a delivery over a soft bounce.
 	State EmailState
-	// Suppressed is why the event suppressed the address; "" if it didn't.
+	// Suppressed is the reason the event suppressed the address for; "" if it didn't, or
+	// the address already was for that reason.
 	Suppressed SuppressionReason
 }
 

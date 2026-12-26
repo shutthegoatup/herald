@@ -85,33 +85,35 @@ UPDATE /* TEMPLATE: schema */email SET
 WHERE id = @id;
 
 -- name: SuppressEmailAddress :execrows
--- Suppresses the address, unless it is already: a complaint replaces any other reason, as
--- it is the one the person gave, and is never replaced.
-INSERT INTO /* TEMPLATE: schema */email_suppression AS s (address, reason, email_id, detail, created_at)
+-- Suppresses the address for the reason, unless it already is for that reason.
+INSERT INTO /* TEMPLATE: schema */email_suppression (address, reason, email_id, detail, created_at)
 VALUES (@address, @reason, sqlc.narg('email_id'), @detail, coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()))
-ON CONFLICT (address) DO UPDATE SET
-    reason = excluded.reason, email_id = excluded.email_id, detail = excluded.detail, created_at = excluded.created_at
-WHERE excluded.reason = 'complaint' AND s.reason <> 'complaint';
+ON CONFLICT (address, reason) DO NOTHING;
 
 -- name: UnsuppressEmailAddress :one
--- Clears the address's suppression, a complaint only when complaints is true. Returns the
--- reason it was suppressed for, cleared or not.
+-- Clears the address's suppressions, unless one is for a complaint: then none is cleared.
 WITH s AS (
-    SELECT o.address, o.reason FROM /* TEMPLATE: schema */email_suppression AS o WHERE o.address = @address FOR UPDATE
+    SELECT o.reason FROM /* TEMPLATE: schema */email_suppression AS o WHERE o.address = @address
 ), d AS (
     DELETE FROM /* TEMPLATE: schema */email_suppression AS x
-    USING s WHERE x.address = s.address AND (s.reason <> 'complaint' OR @complaints::boolean)
-    RETURNING x.address
+    WHERE x.address = @address AND NOT EXISTS (SELECT 1 FROM s WHERE s.reason = 'complaint')
+    RETURNING x.reason
 )
-SELECT s.reason, EXISTS (SELECT 1 FROM d) AS cleared FROM s;
+SELECT
+    EXISTS (SELECT 1 FROM s WHERE s.reason = 'complaint') AS complained,
+    EXISTS (SELECT 1 FROM d) AS cleared;
+
+-- name: ClearEmailComplaint :execrows
+DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = @address AND reason = 'complaint';
 
 -- name: ClearSoftBounceSuppression :exec
 DELETE FROM /* TEMPLATE: schema */email_suppression WHERE address = @address AND reason = 'soft_bounces';
 
--- name: EmailSuppression :one
+-- name: EmailSuppressions :many
 SELECT address, reason, email_id, detail, created_at
 FROM /* TEMPLATE: schema */email_suppression
-WHERE address = @address;
+WHERE address = @address
+ORDER BY created_at, reason;
 
 -- name: HoldRelay :one
 -- Holds the relay, unless it is held already: for base, doubled for each hold since it last

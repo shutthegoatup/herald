@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -361,17 +362,17 @@ func TestARejectedAddressIsSuppressedOnlyWhenTheAddressIsAtFault(t *testing.T) {
 	)
 	policy, run := mt.send(t, "ada@example.org", SendOptions{})
 	mt.attempt(t, t.Context(), run)
-	if _, err := mt.Suppression(t.Context(), "ada@example.org"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("after a policy refusal: %v, want no suppression", err)
+	if got := mt.suppressed(t, "ada@example.org"); len(got) != 0 {
+		t.Errorf("after a policy refusal: suppressed %q, want not", got)
 	}
 	if e := mt.get(t, policy); e.State != EmailFailed || e.Failure != EmailRejected {
 		t.Errorf("email = %+v, want rejected", e)
 	}
 	gone, run := mt.send(t, "ada@example.org", SendOptions{})
 	mt.attempt(t, t.Context(), run)
-	s, err := mt.Suppression(t.Context(), "ADA@example.org")
-	if err != nil || s.Reason != SuppressedRejected || s.Email != gone {
-		t.Fatalf("suppression = %+v, %v; want rejected by the email", s, err)
+	ss, err := mt.Suppressions(t.Context(), "ADA@example.org")
+	if err != nil || len(ss) != 1 || ss[0].Reason != SuppressedRejected || ss[0].Email != gone {
+		t.Fatalf("suppressions = %+v, %v; want rejected by the email", ss, err)
 	}
 	suppressed, run := mt.send(t, "Ada@Example.org", SendOptions{})
 	mt.attempt(t, t.Context(), run)
@@ -567,9 +568,12 @@ func TestSuppressingByHand(t *testing.T) {
 	if err := mt.Suppress(t.Context(), "Ada <ADA@example.org>", "asked"); err != nil {
 		t.Fatal(err)
 	}
-	s, err := mt.Suppression(t.Context(), "ada@example.org")
-	if err != nil || s.Reason != SuppressedManual || s.Detail != "asked" {
-		t.Errorf("suppression = %+v, %v; want manual", s, err)
+	if err := mt.Suppress(t.Context(), "ada@example.org", "asked again"); err != nil {
+		t.Fatal(err)
+	}
+	ss, err := mt.Suppressions(t.Context(), "ada@example.org")
+	if err != nil || len(ss) != 1 || ss[0].Reason != SuppressedManual || ss[0].Detail != "asked" {
+		t.Errorf("suppressions = %+v, %v; want manual, as first asked", ss, err)
 	}
 	if err := mt.Suppress(t.Context(), "nobody", ""); !errors.Is(err, ErrInvalidAddress) {
 		t.Errorf("Suppress(nobody) = %v, want ErrInvalidAddress", err)
@@ -681,8 +685,8 @@ func TestAHookErrorAfterASendIsRecordedByTheNextRun(t *testing.T) {
 			if e.Failure != EmailRejected || len(log.failed) != 1 {
 				t.Errorf("%s: email = %+v, told %d; want rejected, told once", name, e, len(log.failed))
 			}
-			if _, err := mt.Suppression(t.Context(), "ada@example.org"); err != nil {
-				t.Errorf("%s: suppression: %v, want one", name, err)
+			if got := mt.suppressed(t, "ada@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedRejected}) {
+				t.Errorf("%s: suppressed %q, want rejected", name, got)
 			}
 		default:
 			if e.State != EmailQueued || e.Sending || len(log.held) != 1 {
@@ -777,8 +781,8 @@ func TestALateRejectionReplacesAnInferredUnknown(t *testing.T) {
 	if e := mt.get(t, id); e.State != EmailFailed || e.Failure != EmailRejected {
 		t.Errorf("email = %+v, want rejected", e)
 	}
-	if _, err := mt.Suppression(t.Context(), "ada@example.org"); err != nil {
-		t.Errorf("suppression: %v, want one", err)
+	if got := mt.suppressed(t, "ada@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedRejected}) {
+		t.Errorf("suppressed %q, want rejected", got)
 	}
 }
 

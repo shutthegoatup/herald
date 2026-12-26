@@ -3,6 +3,7 @@ package herald
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"uuid"
@@ -111,6 +112,7 @@ func TestMigrationsUpgradeAFilledSchema(t *testing.T) {
 		2: `INSERT INTO ` + s + `.message (id, tenant, event_type, body, created_at) VALUES ('msg_1', 't', 'a', '{}', now());
 			INSERT INTO ` + s + `.delivery (id, message_id, endpoint_id, status, failure, attempts, next_attempt_at, created_at, updated_at)
 			VALUES ('019b0000-0000-7000-8000-000000000002', 'msg_1', '019b0000-0000-7000-8000-000000000001', 'failed', 'exhausted', 3, now(), now(), now())`,
+		8: `INSERT INTO ` + s + `.email_suppression (address, reason, detail, created_at) VALUES ('ada@example.org', 'hard_bounce', 'gone', now())`,
 	}
 	for _, m := range steps {
 		if _, err := p.Exec(ctx, m.SQL); err != nil {
@@ -128,5 +130,15 @@ func TestMigrationsUpgradeAFilledSchema(t *testing.T) {
 	}
 	if err := c.Resend(ctx, "t", EndpointID(uuid.MustParse("019b0000-0000-7000-8000-000000000001")), "msg_1"); err != nil {
 		t.Errorf("Resend of a delivery from before: %v", err)
+	}
+	var reasons []string
+	if err := p.QueryRow(ctx, "SELECT array_agg(reason::text ORDER BY reason) FROM "+s+".email_suppression WHERE address = 'ada@example.org'").Scan(&reasons); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"hard_bounce"}; !slices.Equal(reasons, want) {
+		t.Errorf("a suppression from before: %q, want %q", reasons, want)
+	}
+	if _, err := p.Exec(ctx, "INSERT INTO "+s+".email_suppression (address, reason, detail, created_at) VALUES ('ada@example.org', 'complaint', '', now())"); err != nil {
+		t.Errorf("a second reason for an address suppressed before: %v", err)
 	}
 }

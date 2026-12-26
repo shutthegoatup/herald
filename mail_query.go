@@ -110,7 +110,9 @@ const (
 	SuppressedManual SuppressionReason = "manual"
 )
 
-// Suppression is an address no email is sent to, whichever tenant sends it.
+// Suppression is a reason no email is sent to an address, whichever tenant sends it. An
+// address is suppressed once for each reason, and is sent to again only once each is
+// cleared.
 type Suppression struct {
 	Address string
 	Reason  SuppressionReason
@@ -132,10 +134,7 @@ func suppressionKey(a string) (string, error) {
 }
 
 // Suppress stops every email to the address, as the application decides, such as when its
-// owner asks. It keeps an existing suppression, and its reason.
-//
-// A complaint, once the relay reports one, is the only reason that replaces another, and
-// no other replaces it.
+// owner asks. An address suppressed by hand already keeps its first detail.
 func (m *Mailer) Suppress(ctx context.Context, addr, detail string) error {
 	key, err := suppressionKey(addr)
 	if err != nil {
@@ -150,59 +149,67 @@ func (m *Mailer) Suppress(ctx context.Context, addr, detail string) error {
 // ErrComplaint is a suppression for a complaint, which Unsuppress doesn't clear.
 var ErrComplaint = errors.New("herald: the address's owner complained of email from here")
 
-// Unsuppress lets email to the address be sent again. It returns ErrNotFound if it wasn't
-// suppressed, and ErrComplaint if it was for a complaint, which only ClearComplaint
-// clears: the person who complained can't ask for email again by the means they would use
-// to ask for any other.
+// Unsuppress clears every suppression of the address, so email to it is sent again. It
+// returns ErrNotFound if it wasn't suppressed, and ErrComplaint, clearing nothing, if it
+// was for a complaint, which only ClearComplaint clears: the person who complained can't
+// ask for email again by the means they would use to ask for any other.
 //
-// It clears herald's suppression, not the relay's own, which the relay may also keep.
+// It clears herald's suppressions, not the relay's own, which the relay may also keep.
 func (m *Mailer) Unsuppress(ctx context.Context, addr string) error {
-	return m.unsuppress(ctx, addr, false)
-}
-
-// ClearComplaint lets email to an address whose owner complained be sent again, as an
-// administrator decides on the owner's word. It returns ErrNotFound if the address isn't
-// suppressed, and clears a suppression for any other reason as Unsuppress does.
-func (m *Mailer) ClearComplaint(ctx context.Context, addr string) error {
-	return m.unsuppress(ctx, addr, true)
-}
-
-func (m *Mailer) unsuppress(ctx context.Context, addr string, complaints bool) error {
 	key, err := suppressionKey(addr)
 	if err != nil {
 		return err
 	}
-	row, err := m.queries.UnsuppressEmailAddress(ctx, m.conn(), dbsqlc.UnsuppressEmailAddressParams{Address: key, Complaints: complaints})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
+	row, err := m.queries.UnsuppressEmailAddress(ctx, m.conn(), key)
+	switch {
+	case err != nil:
 		return err
-	}
-	if !row.Cleared {
+	case row.Complained:
 		return ErrComplaint
+	case !row.Cleared:
+		return ErrNotFound
 	}
 	return nil
 }
 
-// Suppression returns the address's suppression, or ErrNotFound.
-func (m *Mailer) Suppression(ctx context.Context, addr string) (Suppression, error) {
+// ClearComplaint clears the address's suppression for its owner's complaint, as an
+// administrator decides on the owner's word, or returns ErrNotFound if there is none. Its
+// other suppressions stay: a mailbox that bounced is gone whatever its owner says.
+func (m *Mailer) ClearComplaint(ctx context.Context, addr string) error {
 	key, err := suppressionKey(addr)
 	if err != nil {
-		return Suppression{}, err
+		return err
 	}
-	row, err := m.queries.EmailSuppression(ctx, m.conn(), key)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Suppression{}, ErrNotFound
-	}
+	n, err := m.queries.ClearEmailComplaint(ctx, m.conn(), key)
 	if err != nil {
-		return Suppression{}, err
+		return err
 	}
-	s := Suppression{Address: row.Address, Reason: SuppressionReason(row.Reason), Detail: row.Detail, CreatedAt: row.CreatedAt}
-	if row.EmailID != nil {
-		s.Email = EmailID(*row.EmailID)
+	if n == 0 {
+		return ErrNotFound
 	}
-	return s, nil
+	return nil
+}
+
+// Suppressions returns the address's suppressions, oldest first: none if email to it is
+// sent.
+func (m *Mailer) Suppressions(ctx context.Context, addr string) ([]Suppression, error) {
+	key, err := suppressionKey(addr)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := m.queries.EmailSuppressions(ctx, m.conn(), key)
+	if err != nil {
+		return nil, err
+	}
+	ss := make([]Suppression, 0, len(rows))
+	for _, row := range rows {
+		s := Suppression{Address: row.Address, Reason: SuppressionReason(row.Reason), Detail: row.Detail, CreatedAt: row.CreatedAt}
+		if row.EmailID != nil {
+			s.Email = EmailID(*row.EmailID)
+		}
+		ss = append(ss, s)
+	}
+	return ss, nil
 }
 
 // Relay returns the relay's state, as a health check would read it.
