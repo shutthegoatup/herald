@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+From v0.2.0, every merge to main is released and the changes are in each
+[release's notes](https://github.com/shutthegoatup/herald/releases), which open with any
+breaking changes and say when the schema changed.
+
+## v0.2.0 (2026-12-26)
+
+Breaking: `MaxFaults` is removed. Run `Client.Migrate`: migrations 006 and 007 add columns.
 
 - `herald`: an endpoint that throttles, answering 429, 502 or 504, or that answers with a
   `Retry-After`, is held: its other deliveries wait, uncounted, until then, and come back

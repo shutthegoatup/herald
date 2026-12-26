@@ -88,12 +88,17 @@ jobs:
           go-version-file: go.mod
       - run: go run golang.org/x/vuln/cmd/govulncheck@"$GOVULNCHECK_VERSION" ./...
 
-  # Reports how the exported API differs from the latest release, and the version the
-  # change calls for, so that a breaking change is made knowingly.
-  api:
-    if: github.event_name == 'pull_request'
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, lint, vulnerabilities]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: release
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,12 +106,51 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: API changes since the latest release
+          # The newest patch release, with its security fixes, not a cached older one.
+          check-latest: true
+      - name: publish the releases
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # As in the PR workflow's api check: gorelease fetches earlier releases from GitHub.
+          GOPRIVATE: github.com/${{ github.repository }}
         run: |
-          base=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
-          if [ -z "$base" ]; then
-            echo "No release to compare with yet."
-            exit 0
-          fi
-          go run golang.org/x/exp/cmd/gorelease@"$GORELEASE_VERSION" -base="$base" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Asks the module proxy to index a release, such as <dir>/v1.2.3: version v1.2.3 of
+          # module <repo>/<dir>. The proxy can answer "unknown revision" for a tag made a
+          # moment ago, and remembers that for a while; the release stands regardless, and the
+          # proxy fetches it on demand once it forgets.
+          index() {
+            curl -fsS --retry 4 --retry-delay 15 --retry-all-errors \
+              "https://proxy.golang.org/github.com/${GITHUB_REPOSITORY}/${1%v*}@v/${1##*/}.info" ||
+              echo "::warning::The module proxy does not know $1 yet."
+          }
+          # The root module, then each module of its own that is published, tagged <dir>/vX.Y.Z.
+          for module in ""; do
+            prefix=${module:+$module/}
+            semver="^${prefix}v[0-9]+\.[0-9]+\.[0-9]+$"
+            version=$(.github/release/next-version.sh "$GITHUB_SHA" "$module")
+            if [ -z "$version" ]; then
+              echo "Nothing to release in ${module:-the root module}: a release already contains this commit, or nothing it publishes changed."
+              # A run again after the proxy failed asks it again.
+              version=$(git tag --points-at "$GITHUB_SHA" | grep -E "$semver" | sort -V | tail -n 1 || true)
+              if [ -n "$version" ]; then
+                index "$version"
+              fi
+              continue
+            fi
+            last=$(git tag --merged "$GITHUB_SHA" | grep -E "$semver" | sort -V | tail -n 1 || true)
+            # A title can understate a change: take gorelease's suggestion when it is higher.
+            suggested=$(go -C "${module:-.}" run golang.org/x/exp/cmd/gorelease@"$GORELEASE_VERSION" ${last:+-base="${last#"$prefix"}"} | sed -n 's/^Suggested version: \(v[^ ]*\).*/\1/p')
+            version=$(printf '%s\n%s\n' "$version" "${suggested:+$prefix$suggested}" | grep -E "$semver" | sort -V | tail -n 1)
+            .github/release/notes.sh "$GITHUB_SHA" "$module" > "$RUNNER_TEMP/notes.md"
+            if [ -n "$last" ]; then
+              printf '\n**Full changelog**: %s/%s/compare/%s...%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$last" "$version" >> "$RUNNER_TEMP/notes.md"
+            fi
+            flags=()
+            if [ -n "$module" ]; then
+              # The repository's latest release stays the root module's.
+              flags+=(--latest=false)
+            fi
+            gh release create "$version" --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+            index "$version"
+          done
