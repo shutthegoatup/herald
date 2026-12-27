@@ -49,14 +49,19 @@ const (
 	maxLookupFailures = engine.MaxLookupFailures
 )
 
-// ErrNoLookup is a Sweep on a Mailer with no MailerConfig.Lookup.
-var ErrNoLookup = errors.New("herald: MailerConfig.Lookup is required to sweep")
+// ErrNoLookup is a Sweep on a Mailer or Texter with no Lookup.
+var ErrNoLookup = errors.New("herald: a Lookup is required to sweep")
+
+// ErrProviderBusy is what a lookup's error wraps when the provider refused it for its rate,
+// as Twilio's 429: Sweep stops there, and the message is asked about again shortly,
+// uncounted, rather than every message due being asked of a provider that won't answer.
+var ErrProviderBusy = engine.ErrProviderBusy
 
 // Swept is what a Sweep did.
 type Swept struct {
-	// LookedUp is how many emails were asked about.
+	// LookedUp is how many emails or texts were asked about.
 	LookedUp int
-	// Accepted is how many unknown emails the provider had.
+	// Accepted is how many unknown ones the provider had.
 	Accepted int
 	// Events is how many new events were stored.
 	Events int
@@ -79,6 +84,8 @@ type Swept struct {
 //
 // It stops when ctx ends, and returns the errors storing what was found, having gone on
 // with the rest; a lookup that failed, the provider's error or ctx's, is counted in Failed.
+// A lookup whose error wraps ErrProviderBusy, counted in Failed too, stops it, and is
+// returned.
 func (m *Mailer) Sweep(ctx context.Context, limit int) (Swept, error) {
 	if m.lookup == nil {
 		return Swept{}, ErrNoLookup
@@ -112,9 +119,9 @@ func (l mailLookups) Claim(ctx context.Context) (engine.Claim[SentEmail], bool, 
 	}, true, nil
 }
 
-func (l mailLookups) Look(ctx context.Context, c engine.Claim[SentEmail]) (bool, []EmailEvent, error) {
+func (l mailLookups) Look(ctx context.Context, c engine.Claim[SentEmail]) (engine.Found, []EmailEvent, error) {
 	got, err := l.m.lookup.LookupEmail(ctx, c.Of)
-	return got.Found, got.Events, err
+	return engine.Found{Yes: got.Found}, got.Events, err
 }
 
 func (l mailLookups) LookFailed(ctx context.Context, c engine.Claim[SentEmail], err error) {
@@ -136,7 +143,7 @@ func (l mailLookups) Store(ctx context.Context, c engine.Claim[SentEmail], ev Em
 	return stored, nil, nil
 }
 
-func (l mailLookups) AcceptUnknown(ctx context.Context, c engine.Claim[SentEmail]) (bool, error) {
+func (l mailLookups) AcceptUnknown(ctx context.Context, c engine.Claim[SentEmail], _ engine.Found) (bool, error) {
 	n, err := l.m.queries.AcceptUnknownEmail(ctx, l.m.conn(), dbsqlc.AcceptUnknownEmailParams{ID: c.ID, Now: c.Now})
 	return n > 0, err
 }

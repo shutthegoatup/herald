@@ -48,15 +48,18 @@ FOR UPDATE OF m;
 
 -- name: SettleSMS :exec
 -- Records a send's outcome. sending_at is kept for an unknown one, whose mark says a send
--- may have been accepted.
-UPDATE /* TEMPLATE: schema */sms SET
+-- may have been accepted. A provider's id another text holds, as one a lookup took for
+-- its own, isn't taken: the outcome is recorded without it.
+UPDATE /* TEMPLATE: schema */sms AS s SET
     state = @state::/* TEMPLATE: schema */sms_state,
     failure = sqlc.narg('failure'),
     attempts = @attempts,
     next_attempt_at = @next_attempt_at,
     sending_at = CASE WHEN @state::/* TEMPLATE: schema */sms_state = 'unknown' THEN sending_at END,
     answer = NULL,
-    provider_id = coalesce(sqlc.narg('provider_id'), provider_id),
+    provider_id = CASE WHEN EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */sms AS o WHERE o.provider_id = sqlc.narg('provider_id') AND o.id <> s.id
+    ) THEN s.provider_id ELSE coalesce(sqlc.narg('provider_id'), s.provider_id) END,
     status = sqlc.narg('status'),
     code = sqlc.narg('code'),
     error = sqlc.narg('error'),
@@ -65,7 +68,7 @@ UPDATE /* TEMPLATE: schema */sms SET
     lookup_failures = 0,
     lookup_at = sqlc.narg('lookup_at'),
     updated_at = @now
-WHERE id = @id;
+WHERE s.id = @id;
 
 -- name: ClearSMSSending :exec
 -- Forgets a send that sent nothing, as one cancelled or held at the provider, so the text is
@@ -266,3 +269,73 @@ ORDER BY v.received_at, v.id;
 SELECT EXISTS (
     SELECT 1 FROM /* TEMPLATE: schema */sms WHERE provider_id = @provider_id AND id <> @id
 )::boolean AS taken;
+
+-- name: ClaimSMSLookup :one
+-- Claims the text whose lookup is longest due, moving its lookup_at to lease_until so
+-- another Sweep passes it by while this one asks. The claim is the pair of lookups and
+-- lookup_at it returns: whatever ends it checks both are unchanged.
+WITH clock AS (
+    SELECT coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) AS now
+), due AS (
+    SELECT m.id FROM /* TEMPLATE: schema */sms AS m, clock AS c
+    WHERE m.lookup_at <= c.now
+    ORDER BY m.lookup_at
+    LIMIT 1
+    FOR UPDATE OF m SKIP LOCKED
+)
+UPDATE /* TEMPLATE: schema */sms AS s SET
+    lookup_at = c.now + @lease::interval
+FROM due, clock AS c
+WHERE s.id = due.id
+RETURNING s.id, s.recipient, s.body, s.state, s.provider_id, s.lookups, s.lookup_failures,
+    s.lookup_at::timestamptz AS leased_until,
+    -- An unknown text herald can't tell from another it may have sent the number within a
+    -- day: a lookup's match could be the other's.
+    (s.state = 'unknown' AND EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */sms AS t
+        WHERE t.recipient = s.recipient AND t.body = s.body AND t.id <> s.id
+            AND t.created_at BETWEEN s.created_at - interval '1 day' AND s.created_at + interval '1 day'
+            AND (t.state NOT IN ('queued', 'failed') OR t.sending_at IS NOT NULL)
+    ))::boolean AS ambiguous,
+    coalesce(s.accepted_at, s.sending_at, s.updated_at)::timestamptz AS sent_at, c.now::timestamptz AS now;
+
+-- name: EndSMSLookup :exec
+-- Ends a claimed lookup: counts it if counted, and sets when the text is next looked up,
+-- or that it isn't, unless a final word came or another Sweep took it meanwhile.
+UPDATE /* TEMPLATE: schema */sms SET
+    lookups = lookups + CASE WHEN @counted::boolean THEN 1 ELSE 0 END,
+    lookup_failures = @failures,
+    lookup_at = sqlc.narg('lookup_at')
+WHERE id = @id AND state IN ('accepted', 'sent', 'unknown')
+    AND lookups = @lookups AND lookup_at = sqlc.arg('leased_until')::timestamptz;
+
+-- name: AcceptUnknownSMS :execrows
+-- Settles an unknown text the provider has as accepted, under its id unless another text
+-- holds that.
+UPDATE /* TEMPLATE: schema */sms AS s SET
+    state = 'accepted', sending_at = NULL, answer = NULL,
+    provider_id = CASE WHEN NOT EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */sms AS o WHERE o.provider_id = sqlc.narg('provider_id') AND o.id <> s.id
+    ) THEN sqlc.narg('provider_id') END,
+    accepted_at = coalesce(accepted_at, @now), updated_at = @now
+WHERE s.id = @id AND s.state = 'unknown';
+
+-- name: PruneSMS :execrows
+DELETE FROM /* TEMPLATE: schema */sms AS d
+WHERE d.id IN (
+    SELECT o.id FROM /* TEMPLATE: schema */sms AS o
+    WHERE o.created_at < coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) - sqlc.arg('retention')::interval
+        AND o.state <> 'queued'
+    ORDER BY o.created_at
+    LIMIT @max
+);
+
+-- name: PruneSMSEvents :execrows
+DELETE FROM /* TEMPLATE: schema */sms_event AS d
+WHERE d.id IN (
+    SELECT o.id FROM /* TEMPLATE: schema */sms_event AS o
+    WHERE o.received_at < coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()) - sqlc.arg('retention')::interval
+        AND o.applied_at IS NOT NULL
+    ORDER BY o.received_at
+    LIMIT @max
+);

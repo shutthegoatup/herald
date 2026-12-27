@@ -73,6 +73,32 @@ func (q *Queries) AbandonSMSEvent(ctx context.Context, db DBTX, arg AbandonSMSEv
 	return err
 }
 
+const acceptUnknownSMS = `-- name: AcceptUnknownSMS :execrows
+UPDATE /* TEMPLATE: schema */sms AS s SET
+    state = 'accepted', sending_at = NULL, answer = NULL,
+    provider_id = CASE WHEN NOT EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */sms AS o WHERE o.provider_id = $1 AND o.id <> s.id
+    ) THEN $1 END,
+    accepted_at = coalesce(accepted_at, $2), updated_at = $2
+WHERE s.id = $3 AND s.state = 'unknown'
+`
+
+type AcceptUnknownSMSParams struct {
+	ProviderID *string
+	Now        time.Time
+	ID         uuid.UUID
+}
+
+// Settles an unknown text the provider has as accepted, under its id unless another text
+// holds that.
+func (q *Queries) AcceptUnknownSMS(ctx context.Context, db DBTX, arg AcceptUnknownSMSParams) (int64, error) {
+	result, err := db.Exec(ctx, acceptUnknownSMS, arg.ProviderID, arg.Now, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const applySMSEvent = `-- name: ApplySMSEvent :exec
 UPDATE /* TEMPLATE: schema */sms_event
 SET sms_id = coalesce(sms_id, $1), counts = $2, applied_at = $3::timestamptz,
@@ -97,6 +123,74 @@ func (q *Queries) ApplySMSEvent(ctx context.Context, db DBTX, arg ApplySMSEventP
 		arg.ID,
 	)
 	return err
+}
+
+const claimSMSLookup = `-- name: ClaimSMSLookup :one
+WITH clock AS (
+    SELECT coalesce($2::timestamptz, statement_timestamp()) AS now
+), due AS (
+    SELECT m.id FROM /* TEMPLATE: schema */sms AS m, clock AS c
+    WHERE m.lookup_at <= c.now
+    ORDER BY m.lookup_at
+    LIMIT 1
+    FOR UPDATE OF m SKIP LOCKED
+)
+UPDATE /* TEMPLATE: schema */sms AS s SET
+    lookup_at = c.now + $1::interval
+FROM due, clock AS c
+WHERE s.id = due.id
+RETURNING s.id, s.recipient, s.body, s.state, s.provider_id, s.lookups, s.lookup_failures,
+    s.lookup_at::timestamptz AS leased_until,
+    -- An unknown text herald can't tell from another it may have sent the number within a
+    -- day: a lookup's match could be the other's.
+    (s.state = 'unknown' AND EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */sms AS t
+        WHERE t.recipient = s.recipient AND t.body = s.body AND t.id <> s.id
+            AND t.created_at BETWEEN s.created_at - interval '1 day' AND s.created_at + interval '1 day'
+            AND (t.state NOT IN ('queued', 'failed') OR t.sending_at IS NOT NULL)
+    ))::boolean AS ambiguous,
+    coalesce(s.accepted_at, s.sending_at, s.updated_at)::timestamptz AS sent_at, c.now::timestamptz AS now
+`
+
+type ClaimSMSLookupParams struct {
+	Lease time.Duration
+	Now   *time.Time
+}
+
+type ClaimSMSLookupRow struct {
+	ID             uuid.UUID
+	Recipient      string
+	Body           string
+	State          SmsState
+	ProviderID     *string
+	Lookups        int32
+	LookupFailures int32
+	LeasedUntil    time.Time
+	Ambiguous      bool
+	SentAt         time.Time
+	Now            time.Time
+}
+
+// Claims the text whose lookup is longest due, moving its lookup_at to lease_until so
+// another Sweep passes it by while this one asks. The claim is the pair of lookups and
+// lookup_at it returns: whatever ends it checks both are unchanged.
+func (q *Queries) ClaimSMSLookup(ctx context.Context, db DBTX, arg ClaimSMSLookupParams) (ClaimSMSLookupRow, error) {
+	row := db.QueryRow(ctx, claimSMSLookup, arg.Lease, arg.Now)
+	var i ClaimSMSLookupRow
+	err := row.Scan(
+		&i.ID,
+		&i.Recipient,
+		&i.Body,
+		&i.State,
+		&i.ProviderID,
+		&i.Lookups,
+		&i.LookupFailures,
+		&i.LeasedUntil,
+		&i.Ambiguous,
+		&i.SentAt,
+		&i.Now,
+	)
+	return i, err
 }
 
 const clearSMSSending = `-- name: ClearSMSSending :exec
@@ -149,6 +243,38 @@ func (q *Queries) ClearSMSSuppression(ctx context.Context, db DBTX, arg ClearSMS
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const endSMSLookup = `-- name: EndSMSLookup :exec
+UPDATE /* TEMPLATE: schema */sms SET
+    lookups = lookups + CASE WHEN $1::boolean THEN 1 ELSE 0 END,
+    lookup_failures = $2,
+    lookup_at = $3
+WHERE id = $4 AND state IN ('accepted', 'sent', 'unknown')
+    AND lookups = $5 AND lookup_at = $6::timestamptz
+`
+
+type EndSMSLookupParams struct {
+	Counted     bool
+	Failures    int32
+	LookupAt    *time.Time
+	ID          uuid.UUID
+	Lookups     int32
+	LeasedUntil time.Time
+}
+
+// Ends a claimed lookup: counts it if counted, and sets when the text is next looked up,
+// or that it isn't, unless a final word came or another Sweep took it meanwhile.
+func (q *Queries) EndSMSLookup(ctx context.Context, db DBTX, arg EndSMSLookupParams) error {
+	_, err := db.Exec(ctx, endSMSLookup,
+		arg.Counted,
+		arg.Failures,
+		arg.LookupAt,
+		arg.ID,
+		arg.Lookups,
+		arg.LeasedUntil,
+	)
+	return err
 }
 
 const getSMS = `-- name: GetSMS :one
@@ -664,6 +790,56 @@ func (q *Queries) NewerSMSOpt(ctx context.Context, db DBTX, arg NewerSMSOptParam
 	return newer, err
 }
 
+const pruneSMS = `-- name: PruneSMS :execrows
+DELETE FROM /* TEMPLATE: schema */sms AS d
+WHERE d.id IN (
+    SELECT o.id FROM /* TEMPLATE: schema */sms AS o
+    WHERE o.created_at < coalesce($1::timestamptz, statement_timestamp()) - $2::interval
+        AND o.state <> 'queued'
+    ORDER BY o.created_at
+    LIMIT $3
+)
+`
+
+type PruneSMSParams struct {
+	Now       *time.Time
+	Retention time.Duration
+	Max       int32
+}
+
+func (q *Queries) PruneSMS(ctx context.Context, db DBTX, arg PruneSMSParams) (int64, error) {
+	result, err := db.Exec(ctx, pruneSMS, arg.Now, arg.Retention, arg.Max)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const pruneSMSEvents = `-- name: PruneSMSEvents :execrows
+DELETE FROM /* TEMPLATE: schema */sms_event AS d
+WHERE d.id IN (
+    SELECT o.id FROM /* TEMPLATE: schema */sms_event AS o
+    WHERE o.received_at < coalesce($1::timestamptz, statement_timestamp()) - $2::interval
+        AND o.applied_at IS NOT NULL
+    ORDER BY o.received_at
+    LIMIT $3
+)
+`
+
+type PruneSMSEventsParams struct {
+	Now       *time.Time
+	Retention time.Duration
+	Max       int32
+}
+
+func (q *Queries) PruneSMSEvents(ctx context.Context, db DBTX, arg PruneSMSEventsParams) (int64, error) {
+	result, err := db.Exec(ctx, pruneSMSEvents, arg.Now, arg.Retention, arg.Max)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const queuedSMSEventRuns = `-- name: QueuedSMSEventRuns :many
 SELECT run_id FROM /* TEMPLATE: schema */sms_event
 WHERE run_id = ANY($1::uuid[]) AND applied_at IS NULL
@@ -835,14 +1011,16 @@ func (q *Queries) SMSSuppressions(ctx context.Context, db DBTX, number string) (
 }
 
 const settleSMS = `-- name: SettleSMS :exec
-UPDATE /* TEMPLATE: schema */sms SET
+UPDATE /* TEMPLATE: schema */sms AS s SET
     state = $1::/* TEMPLATE: schema */sms_state,
     failure = $2,
     attempts = $3,
     next_attempt_at = $4,
     sending_at = CASE WHEN $1::/* TEMPLATE: schema */sms_state = 'unknown' THEN sending_at END,
     answer = NULL,
-    provider_id = coalesce($5, provider_id),
+    provider_id = CASE WHEN EXISTS (
+        SELECT 1 FROM /* TEMPLATE: schema */sms AS o WHERE o.provider_id = $5 AND o.id <> s.id
+    ) THEN s.provider_id ELSE coalesce($5, s.provider_id) END,
     status = $6,
     code = $7,
     error = $8,
@@ -851,7 +1029,7 @@ UPDATE /* TEMPLATE: schema */sms SET
     lookup_failures = 0,
     lookup_at = $10,
     updated_at = $9
-WHERE id = $11
+WHERE s.id = $11
 `
 
 type SettleSMSParams struct {
@@ -869,7 +1047,8 @@ type SettleSMSParams struct {
 }
 
 // Records a send's outcome. sending_at is kept for an unknown one, whose mark says a send
-// may have been accepted.
+// may have been accepted. A provider's id another text holds, as one a lookup took for
+// its own, isn't taken: the outcome is recorded without it.
 func (q *Queries) SettleSMS(ctx context.Context, db DBTX, arg SettleSMSParams) error {
 	_, err := db.Exec(ctx, settleSMS,
 		arg.State,

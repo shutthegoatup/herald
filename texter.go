@@ -36,6 +36,10 @@ type TexterConfig struct {
 	// own, on herald's database. Required to record events.
 	EventQueue Queue
 
+	// Lookup asks the provider what came of a text whose callbacks haven't come, for
+	// Sweep, as twilio.API does. Sweep alone needs it.
+	Lookup TextLookup
+
 	// LookupAfter is when a text accepted or unknown with no outcome is next asked about,
 	// the first after it settled so, each next after the last. Nil is DefaultLookupAfter().
 	LookupAfter []time.Duration
@@ -50,6 +54,10 @@ type TexterConfig struct {
 	// ShutdownGrace is how long a send already under way may go on once its run's context
 	// ends, as MailerConfig.ShutdownGrace. Default 5 seconds; negative, none.
 	ShutdownGrace time.Duration
+
+	// Retention is how long Prune keeps a text and the provider's events. Default 90 days.
+	// Negative keeps them for ever.
+	Retention time.Duration
 
 	// Logger receives the errors herald recovers from by trying again later. Default
 	// slog.Default().
@@ -126,7 +134,9 @@ type Texter struct {
 	queue       Queue
 	events      Queue
 	sender      TextSender
+	lookup      TextLookup
 	lookupAfter []time.Duration
+	retention   time.Duration
 	retry       []time.Duration
 	sendLimit   time.Duration
 	// grace is negative for none.
@@ -178,12 +188,15 @@ func NewTexter(db DB, cfg TexterConfig) (*Texter, error) {
 	if cfg.ShutdownGrace == 0 {
 		cfg.ShutdownGrace = defaultShutdownGrace
 	}
+	if cfg.Retention == 0 {
+		cfg.Retention = defaultRetention
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	return &Texter{
 		db: db, queries: dbsqlc.New(), schema: cfg.Schema, sql: newSchemaSQL(cfg.Schema),
-		queue: cfg.Queue, events: cfg.EventQueue, sender: cfg.Sender, lookupAfter: cfg.LookupAfter, retry: cfg.Retry,
+		queue: cfg.Queue, events: cfg.EventQueue, sender: cfg.Sender, lookup: cfg.Lookup, lookupAfter: cfg.LookupAfter, retention: cfg.Retention, retry: cfg.Retry,
 		sendLimit: cfg.SendLimit, grace: cfg.ShutdownGrace, logger: cfg.Logger, hooks: cfg.Hooks,
 		now: cfg.Now,
 	}, nil
