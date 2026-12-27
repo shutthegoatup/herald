@@ -129,8 +129,8 @@ func (l mailLookups) LookFailed(ctx context.Context, c engine.Claim[SentEmail], 
 }
 
 func (l mailLookups) Store(ctx context.Context, c engine.Claim[SentEmail], ev EmailEvent) (bool, error, error) {
-	if ev.Email == (EmailID{}) {
-		ev.Email = c.Of.ID
+	if ev.Message == (EmailID{}) {
+		ev.Message = c.Of.ID
 	}
 	stored, err := l.m.RecordEvent(ctx, ev)
 	if errors.Is(err, ErrInvalidEvent) {

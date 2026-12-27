@@ -110,8 +110,8 @@ func (l textLookups) LookFailed(ctx context.Context, c engine.Claim[sentText], e
 }
 
 func (l textLookups) Store(ctx context.Context, c engine.Claim[sentText], ev TextEvent) (bool, error, error) {
-	if ev.Text == (TextID{}) {
-		ev.Text = c.Of.ID
+	if ev.Message == (TextID{}) {
+		ev.Message = c.Of.ID
 	}
 	stored, err := l.t.RecordEvent(ctx, ev)
 	if errors.Is(err, ErrInvalidEvent) {
@@ -142,7 +142,7 @@ func (l textLookups) End(ctx context.Context, c engine.Claim[sentText], end engi
 
 // PrunedTexts is what a batch of Texter.Prune deleted.
 type PrunedTexts struct {
-	Texts int
+	Messages int
 	// Events counts the provider's events deleted, applied and stored as long ago.
 	Events int
 	// More says the batch was full: call again for the next.
@@ -170,5 +170,5 @@ func (t *Texter) Prune(ctx context.Context, limit int) (PrunedTexts, error) {
 	if err != nil {
 		return PrunedTexts{}, err
 	}
-	return PrunedTexts{Texts: int(texts), Events: int(events), More: int(texts) == limit || int(events) == limit}, nil
+	return PrunedTexts{Messages: int(texts), Events: int(events), More: int(texts) == limit || int(events) == limit}, nil
 }

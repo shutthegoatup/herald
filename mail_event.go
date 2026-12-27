@@ -26,9 +26,9 @@ type EmailEvent struct {
 	// stored once.
 	Key  string
 	Kind EmailEventKind
-	// Email is the email the event is of, if herald sent it; zero if the provider named
+	// Message is the email the event is of, if herald sent it; zero if the provider named
 	// none herald could read.
-	Email EmailID
+	Message EmailID
 	// Recipient is the address the event is of. An event of an email to another address is
 	// stored, and does nothing.
 	Recipient string
@@ -126,9 +126,9 @@ func (id *EmailEventID) UnmarshalText(b []byte) error {
 type AppliedEvent struct {
 	ID   EmailEventID
 	Kind EmailEventKind
-	// Email and Tenant are the email's; zero for an event of the address alone, as a
+	// Message and Tenant are the email's; zero for an event of the address alone, as a
 	// reactivation.
-	Email     EmailID
+	Message   EmailID
 	Tenant    Tenant
 	Recipient string
 	Status    email.Status
@@ -176,8 +176,8 @@ func (m *Mailer) RecordEvent(ctx context.Context, ev EmailEvent) (bool, error) {
 	if params.Payload == nil {
 		params.Payload = []byte{}
 	}
-	if ev.Email != (EmailID{}) {
-		params.EmailID = (*uuid.UUID)(&ev.Email)
+	if ev.Message != (EmailID{}) {
+		params.EmailID = (*uuid.UUID)(&ev.Message)
 	}
 	if ev.Status != (email.Status{}) {
 		st := ev.Status.String()
@@ -438,7 +438,7 @@ func (m *Mailer) applyEvent(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailE
 	}
 	if m.hooks.OnEventApplied != nil {
 		applied := AppliedEvent{
-			ID: EmailEventID(ev.ID), Kind: EmailEventKind(kind), Email: EmailID(row.ID), Tenant: Tenant(row.Tenant),
+			ID: EmailEventID(ev.ID), Kind: EmailEventKind(kind), Message: EmailID(row.ID), Tenant: Tenant(row.Tenant),
 			Recipient: row.Recipient, Status: status, Detail: ev.Detail, State: EmailState(to.state), Suppressed: suppressed,
 		}
 		if err := m.hooks.OnEventApplied(ctx, tx, applied); err != nil {
@@ -534,11 +534,11 @@ type StoredEmailEvent struct {
 	Payload []byte
 }
 
-// EmailEvents returns every event stored of the tenant's email, in the order they came,
+// Events returns every event stored of the tenant's email, in the order they came,
 // whatever each did: a bounce and the complaint after it are both there, though the
 // email's State is only the worst of them. It returns ErrNotFound for an email that
 // doesn't exist, and none for one with no events.
-func (m *Mailer) EmailEvents(ctx context.Context, tenant Tenant, id EmailID) ([]StoredEmailEvent, error) {
+func (m *Mailer) Events(ctx context.Context, tenant Tenant, id EmailID) ([]StoredEmailEvent, error) {
 	if _, err := m.queries.GetEmail(ctx, m.conn(), dbsqlc.GetEmailParams{Tenant: string(tenant), ID: uuid.UUID(id)}); errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {

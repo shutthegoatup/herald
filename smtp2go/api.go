@@ -219,7 +219,7 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 			}
 			got.Found = true
 			if ev, ok := ae.event(); ok {
-				ev.Email, ev.Payload = e.ID, raw
+				ev.Message, ev.Payload = e.ID, raw
 				got.Events = append(got.Events, ev)
 			}
 		}

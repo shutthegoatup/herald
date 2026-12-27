@@ -33,7 +33,7 @@ func (mt mailerTest) accepted(t testing.TB, to string) EmailID {
 }
 
 func event(id EmailID, to string, kind EmailEventKind, status string) EmailEvent {
-	ev := EmailEvent{Provider: "test", Key: fmt.Sprint(eventKeys.Add(1)), Kind: kind, Email: id, Recipient: to, Detail: status, Payload: []byte(`{}`)}
+	ev := EmailEvent{Provider: "test", Key: fmt.Sprint(eventKeys.Add(1)), Kind: kind, Message: id, Recipient: to, Detail: status, Payload: []byte(`{}`)}
 	ev.Status, _ = email.ParseStatus(status)
 	return ev
 }
@@ -270,8 +270,8 @@ func TestEachReasonKeepsItsFirstSuppression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ss) != 2 || ss[0].Reason != SuppressedHardBounce || ss[0].Email != first ||
-		ss[1].Reason != SuppressedComplaint || ss[1].Email != complained {
+	if len(ss) != 2 || ss[0].Reason != SuppressedHardBounce || ss[0].Message != first ||
+		ss[1].Reason != SuppressedComplaint || ss[1].Message != complained {
 		t.Errorf("suppressions = %+v, want the first hard bounce, then the complaint", ss)
 	}
 	var told []SuppressionReason
@@ -519,7 +519,7 @@ func TestPruneKeepsEventsNotYetApplied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Events != 1 || p.Emails != 1 {
+	if p.Events != 1 || p.Messages != 1 {
 		t.Errorf("pruned %+v, want the email and its applied event", p)
 	}
 	var left int
@@ -636,7 +636,7 @@ func TestAnEmailsEventsAreListedInOrder(t *testing.T) {
 	if _, err := mt.RecordEvent(t.Context(), event(id, to, EventUnsubscribed, "")); err != nil {
 		t.Fatal(err)
 	}
-	got, err := mt.EmailEvents(t.Context(), "acme", id)
+	got, err := mt.Events(t.Context(), "acme", id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,10 +664,10 @@ func TestAnEmailsEventsAreListedInOrder(t *testing.T) {
 	if e := mt.get(t, id); e.State != EmailComplained {
 		t.Errorf("email %s, want complained", e.State)
 	}
-	if _, err := mt.EmailEvents(t.Context(), "other", id); !errors.Is(err, ErrNotFound) {
+	if _, err := mt.Events(t.Context(), "other", id); !errors.Is(err, ErrNotFound) {
 		t.Errorf("another tenant's email's events: %v, want ErrNotFound", err)
 	}
-	if evs, err := mt.EmailEvents(t.Context(), "acme", mt.accepted(t, "linus@example.org")); err != nil || len(evs) != 0 {
+	if evs, err := mt.Events(t.Context(), "acme", mt.accepted(t, "linus@example.org")); err != nil || len(evs) != 0 {
 		t.Errorf("an email with no events: %+v, %v", evs, err)
 	}
 }
@@ -721,7 +721,7 @@ func TestTheProvidersSuppressionWins(t *testing.T) {
 		if e := mt.get(t, id); e.State != tc.state {
 			t.Errorf("%s: email %s, want %s", name, e.State, tc.state)
 		}
-		evs, err := mt.EmailEvents(t.Context(), "acme", id)
+		evs, err := mt.Events(t.Context(), "acme", id)
 		if err != nil || len(evs) != 1 || !evs[0].ProviderSuppressed || evs[0].Result != ResultApplied {
 			t.Errorf("%s: events %+v, %v; want the one, applied, provider suppressed", name, evs, err)
 		}
@@ -776,7 +776,7 @@ func TestAReactivationClearsOnlyTheProvidersSuppression(t *testing.T) {
 	}
 	told := mt.log.events[len(mt.log.events)-2:]
 	if told[0].Kind != EventReactivated || told[0].Unsuppressed != SuppressedProvider || told[0].Recipient != deactivated ||
-		told[0].Email != (EmailID{}) || told[1].Unsuppressed != "" {
+		told[0].Message != (EmailID{}) || told[1].Unsuppressed != "" {
 		t.Errorf("OnEventApplied told %+v; want the first reactivation to clear the provider's suppression, the second nothing", told)
 	}
 }

@@ -107,7 +107,7 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 		t.Fatalf("status answered %d", w.Code)
 	}
 	apply()
-	if x, _ := texter.GetText(t.Context(), "acme", id); x.State != herald.TextSent {
+	if x, _ := texter.Get(t.Context(), "acme", id); x.State != herald.TextSent {
 		t.Fatalf("a status naming only the SID left %s, want sent", x.State)
 	}
 	form := url.Values{"MessageSid": {"SM77"}, "MessageStatus": {"delivered"}, "To": {to}}
@@ -120,7 +120,7 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 		t.Fatalf("queued %d event runs, want 2: a status sent again is stored once", n)
 	}
 	apply()
-	x, err := texter.GetText(t.Context(), "acme", id)
+	x, err := texter.Get(t.Context(), "acme", id)
 	if err != nil || x.State != herald.TextDelivered || x.ProviderID != "SM77" {
 		t.Fatalf("text = %+v, %v; want delivered as SM77", x, err)
 	}
@@ -141,7 +141,7 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 	if _, err := texter.Attempt(t.Context(), sends.last()); err != nil {
 		t.Fatal(err)
 	}
-	if x, _ := texter.GetText(t.Context(), "acme", next); x.State != herald.TextFailed || x.Failure != herald.TextFailureSuppressed {
+	if x, _ := texter.Get(t.Context(), "acme", next); x.State != herald.TextFailed || x.Failure != herald.TextFailureSuppressed {
 		t.Errorf("a text after STOP = %+v, want suppressed unsent", x)
 	}
 }
@@ -195,7 +195,7 @@ func TestTwilioLookupSettlesATextWhoseAnswerWasLost(t *testing.T) {
 	if _, err := texter.Attempt(t.Context(), sends.last()); err != nil {
 		t.Fatal(err)
 	}
-	if x, _ := texter.GetText(t.Context(), "acme", id); x.State != herald.TextUnknown {
+	if x, _ := texter.Get(t.Context(), "acme", id); x.State != herald.TextUnknown {
 		t.Fatalf("a send answered 502 = %s, want unknown", x.State)
 	}
 	mu.Lock()
@@ -208,7 +208,7 @@ func TestTwilioLookupSettlesATextWhoseAnswerWasLost(t *testing.T) {
 	if _, err := texter.EventApplier().Attempt(t.Context(), events.last()); err != nil {
 		t.Fatal(err)
 	}
-	if x, _ := texter.GetText(t.Context(), "acme", id); x.State != herald.TextDelivered || x.ProviderID != "SM42" || len(sends.ids) != 1 {
+	if x, _ := texter.Get(t.Context(), "acme", id); x.State != herald.TextDelivered || x.ProviderID != "SM42" || len(sends.ids) != 1 {
 		t.Errorf("text = %+v after %d sends; want delivered as SM42, sent once", x, len(sends.ids))
 	}
 }

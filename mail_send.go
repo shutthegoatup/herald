@@ -211,7 +211,7 @@ func (s mailSends) Accept(ctx context.Context, tx pgx.Tx, sent engine.Sent[Settl
 	if err != nil {
 		return err
 	}
-	if len(ended) == 0 || m.hooks.OnRelayRecovered == nil {
+	if len(ended) == 0 || m.hooks.OnProviderRecovered == nil {
 		return nil
 	}
 	spell := ended[0]
@@ -222,7 +222,7 @@ func (s mailSends) Accept(ctx context.Context, tx pgx.Tx, sent engine.Sent[Settl
 	if spell.HeldSince != nil {
 		r.HeldSince = *spell.HeldSince
 	}
-	return m.hooks.OnRelayRecovered(ctx, tx, r)
+	return m.hooks.OnProviderRecovered(ctx, tx, r)
 }
 
 func (s mailSends) Requeue(ctx context.Context, tx pgx.Tx, sent engine.Sent[SettledEmail], attempts int32, at time.Time, res email.Result) error {
@@ -249,8 +249,8 @@ func (s mailSends) HoldProvider(ctx context.Context, tx pgx.Tx, id uuid.UUID, no
 	if err := s.Clear(ctx, tx, id, now, h.HeldUntil, res); err != nil {
 		return time.Time{}, err
 	}
-	if h.Began && m.hooks.OnRelayHeld != nil {
-		if err := m.hooks.OnRelayHeld(ctx, tx, Relay{HeldUntil: h.HeldUntil, HeldSince: now, Holds: 1, Err: errText(res.Err)}); err != nil {
+	if h.Began && m.hooks.OnProviderHeld != nil {
+		if err := m.hooks.OnProviderHeld(ctx, tx, Relay{HeldUntil: h.HeldUntil, HeldSince: now, Holds: 1, Err: errText(res.Err)}); err != nil {
 			return time.Time{}, err
 		}
 	}
@@ -293,8 +293,8 @@ func (s mailSends) Fail(ctx context.Context, tx pgx.Tx, outcome SettledEmail, id
 		return nil, err
 	}
 	outcome.State, outcome.Failure = EmailFailed, f
-	if m.hooks.OnEmailFailed != nil {
-		if err := m.hooks.OnEmailFailed(ctx, tx, outcome); err != nil {
+	if m.hooks.OnFailed != nil {
+		if err := m.hooks.OnFailed(ctx, tx, outcome); err != nil {
 			return nil, err
 		}
 	}
@@ -306,11 +306,11 @@ func (s mailSends) SettleUnknown(ctx context.Context, tx pgx.Tx, outcome Settled
 	if err := m.settleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateUnknown, nil, attempts, now, res)); err != nil {
 		return err
 	}
-	if m.hooks.OnEmailUnknown == nil {
+	if m.hooks.OnUnknown == nil {
 		return nil
 	}
 	outcome.State, outcome.Err = EmailUnknown, res.Err
-	return m.hooks.OnEmailUnknown(ctx, tx, outcome)
+	return m.hooks.OnUnknown(ctx, tx, outcome)
 }
 
 func settleParams(id uuid.UUID, state dbsqlc.EmailState, failure *dbsqlc.EmailFailure, attempts int32, now time.Time, res email.Result) dbsqlc.SettleEmailParams {
@@ -380,14 +380,14 @@ func (m *Mailer) Abandon(ctx context.Context, runs ...RunID) error {
 			outcome := SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: errQueueGaveUpOnEmail}
 			if row.State == dbsqlc.EmailStateUnknown {
 				outcome.State = EmailUnknown
-				if m.hooks.OnEmailUnknown != nil {
-					return m.hooks.OnEmailUnknown(ctx, tx, outcome)
+				if m.hooks.OnUnknown != nil {
+					return m.hooks.OnUnknown(ctx, tx, outcome)
 				}
 				return nil
 			}
 			outcome.State, outcome.Failure = EmailFailed, EmailFailureAbandoned
-			if m.hooks.OnEmailFailed != nil {
-				return m.hooks.OnEmailFailed(ctx, tx, outcome)
+			if m.hooks.OnFailed != nil {
+				return m.hooks.OnFailed(ctx, tx, outcome)
 			}
 			return nil
 		})

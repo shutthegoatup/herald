@@ -80,7 +80,7 @@ func (l *texterLog) hooks() TexterHooks {
 		}
 	}
 	return TexterHooks{
-		OnTextFailed: add(&l.failed), OnTextUnknown: add(&l.unknown),
+		OnFailed: add(&l.failed), OnUnknown: add(&l.unknown),
 		OnProviderHeld: addProvider(&l.held), OnProviderRecovered: addProvider(&l.recovered),
 		OnEventApplied: func(_ context.Context, _ pgx.Tx, a AppliedTextEvent) error {
 			l.mu.Lock()
@@ -155,7 +155,7 @@ func (tt texterTest) attempt(t testing.TB, ctx context.Context, run RunID) Next 
 
 func (tt texterTest) get(t testing.TB, id TextID) Text {
 	t.Helper()
-	x, err := tt.GetText(t.Context(), "acme", id)
+	x, err := tt.Get(t.Context(), "acme", id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestTheProvidersFaultHoldsEveryTextUncounted(t *testing.T) {
 	if x := tt.get(t, first); x.State != TextQueued || x.Attempts != 0 || x.Sending {
 		t.Errorf("held text = %+v, want queued, uncounted", x)
 	}
-	if p, err := tt.Provider(t.Context()); err != nil || p.HeldUntil.IsZero() || p.Holds != 1 || p.Err != "bad credentials" {
+	if p, err := tt.ProviderHold(t.Context()); err != nil || p.HeldUntil.IsZero() || p.Holds != 1 || p.Err != "bad credentials" {
 		t.Errorf("Provider while held = %+v, %v", p, err)
 	}
 	_, second := tt.send(t, "+447700900456", time.Time{})
@@ -302,7 +302,7 @@ func TestTheProvidersFaultHoldsEveryTextUncounted(t *testing.T) {
 	if x := tt.get(t, first); x.State != TextAccepted || x.Attempts != 1 {
 		t.Errorf("after the hold: %+v, want accepted on its first counted attempt", x)
 	}
-	if p, err := tt.Provider(t.Context()); err != nil || !p.HeldUntil.IsZero() || p.Holds != 0 {
+	if p, err := tt.ProviderHold(t.Context()); err != nil || !p.HeldUntil.IsZero() || p.Holds != 0 {
 		t.Errorf("Provider after recovering = %+v, %v; want no hold", p, err)
 	}
 	if _, _, held, recovered := tt.log.counts(); held != 1 || recovered != 1 {
@@ -365,7 +365,7 @@ func TestATextExpiresUnsent(t *testing.T) {
 func TestAKeptTextAnswerIsRecordedByTheNextRun(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
-	tt.hooks.OnTextFailed = func(context.Context, pgx.Tx, SettledText) error { return errors.New("hook down") }
+	tt.hooks.OnFailed = func(context.Context, pgx.Tx, SettledText) error { return errors.New("hook down") }
 	tt.sender.then(sms.Result{Outcome: sms.Rejected, Cause: sms.CauseNumber, Status: 400, Code: 21614, Err: errors.New("not a mobile")})
 	id, run := tt.send(t, ada, time.Time{})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -379,7 +379,7 @@ func TestAKeptTextAnswerIsRecordedByTheNextRun(t *testing.T) {
 	if x := tt.get(t, id); x.State != TextQueued || !x.Sending {
 		t.Fatalf("text = %+v, want its send marked, the answer kept", x)
 	}
-	tt.hooks.OnTextFailed = nil
+	tt.hooks.OnFailed = nil
 	tt.attempt(t, t.Context(), run)
 	if x := tt.get(t, id); x.State != TextFailed || x.Failure != TextFailureRejected || x.Code != 21614 || len(tt.sender.sends()) != 1 {
 		t.Errorf("text = %+v after %d sends, want the kept rejection, sent once", x, len(tt.sender.sends()))
@@ -507,8 +507,8 @@ func TestATextSentInARolledBackTransactionIsNot(t *testing.T) {
 	if err := tx.Rollback(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tt.GetText(t.Context(), "acme", id); !errors.Is(err, ErrNotFound) {
-		t.Errorf("GetText after the rollback: %v, want ErrNotFound", err)
+	if _, err := tt.Get(t.Context(), "acme", id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get after the rollback: %v, want ErrNotFound", err)
 	}
 }
 
@@ -516,8 +516,8 @@ func TestATextIsOnlyItsTenants(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id, _ := tt.send(t, ada, time.Time{})
-	if _, err := tt.GetText(t.Context(), "globex", id); !errors.Is(err, ErrNotFound) {
-		t.Errorf("another tenant's GetText: %v, want ErrNotFound", err)
+	if _, err := tt.Get(t.Context(), "globex", id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another tenant's Get: %v, want ErrNotFound", err)
 	}
 }
 

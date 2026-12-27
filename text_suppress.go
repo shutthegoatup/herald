@@ -32,8 +32,8 @@ const (
 type TextSuppression struct {
 	Number string
 	Reason TextSuppressionReason
-	// Text is the text that suppressed it, if one did.
-	Text      TextID
+	// Message is the text that suppressed it, if one did.
+	Message   TextID
 	Detail    string
 	CreatedAt time.Time
 }
@@ -90,7 +90,7 @@ func (t *Texter) Suppressions(ctx context.Context, number string) ([]TextSuppres
 	for _, row := range rows {
 		s := TextSuppression{Number: row.Number, Reason: TextSuppressionReason(row.Reason), Detail: row.Detail, CreatedAt: row.CreatedAt}
 		if row.SmsID != nil {
-			s.Text = TextID(*row.SmsID)
+			s.Message = TextID(*row.SmsID)
 		}
 		ss = append(ss, s)
 	}

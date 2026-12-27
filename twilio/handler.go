@@ -47,7 +47,7 @@ func StatusHandler(r Recorder, cfg HandlerConfig) (http.Handler, error) {
 			ProviderStatus: s.State, Code: s.ErrorCode,
 		}
 		// A message herald didn't send names none, or names it as herald wouldn't.
-		ev.Text, _ = herald.ParseTextID(s.Message)
+		ev.Message, _ = herald.ParseTextID(s.Message)
 		return ev, sms.ValidNumber(s.To), nil
 	})
 }

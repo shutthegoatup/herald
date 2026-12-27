@@ -63,25 +63,25 @@ type mailerLog struct {
 
 func (l *mailerLog) hooks() MailerHooks {
 	return MailerHooks{
-		OnEmailFailed: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
+		OnFailed: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.failed = append(l.failed, e)
 			return nil
 		},
-		OnEmailUnknown: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
+		OnUnknown: func(_ context.Context, _ pgx.Tx, e SettledEmail) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.unknown = append(l.unknown, e)
 			return nil
 		},
-		OnRelayHeld: func(_ context.Context, _ pgx.Tx, r Relay) error {
+		OnProviderHeld: func(_ context.Context, _ pgx.Tx, r Relay) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.held = append(l.held, r)
 			return nil
 		},
-		OnRelayRecovered: func(_ context.Context, _ pgx.Tx, r Relay) error {
+		OnProviderRecovered: func(_ context.Context, _ pgx.Tx, r Relay) error {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.recovered = append(l.recovered, r)
@@ -116,7 +116,7 @@ func newMailer(t testing.TB, cfg MailerConfig) mailerTest {
 	if cfg.Sender == nil {
 		cfg.Sender = mt.sender
 	}
-	if cfg.Hooks.OnEmailFailed == nil {
+	if cfg.Hooks.OnFailed == nil {
 		cfg.Hooks = mt.log.hooks()
 	}
 	m, err := NewMailer(p, cfg)
@@ -164,7 +164,7 @@ func (mt mailerTest) attempt(t testing.TB, ctx context.Context, run RunID) Next 
 
 func (mt mailerTest) get(t testing.TB, id EmailID) Email {
 	t.Helper()
-	e, err := mt.GetEmail(t.Context(), "acme", id)
+	e, err := mt.Get(t.Context(), "acme", id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestSendCommitsWithTheCaller(t *testing.T) {
 	if err := tx.Rollback(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mt.GetEmail(t.Context(), "acme", id); !errors.Is(err, ErrNotFound) {
+	if _, err := mt.Get(t.Context(), "acme", id); !errors.Is(err, ErrNotFound) {
 		t.Errorf("after a rollback: %v, want ErrNotFound", err)
 	}
 }
@@ -248,7 +248,7 @@ func TestASendMarkedAndNeverRecordedBecomesUnknownAndIsNotSentAgain(t *testing.T
 		t.Errorf("email = %+v, want unknown, its mark kept", e)
 	}
 	if len(mt.log.unknown) != 1 || mt.log.unknown[0].ID != id {
-		t.Errorf("OnEmailUnknown told of %+v, want the email once", mt.log.unknown)
+		t.Errorf("OnUnknown told of %+v, want the email once", mt.log.unknown)
 	}
 }
 
@@ -308,7 +308,7 @@ func TestADeferredEmailFollowsTheRetriesThenIsExhausted(t *testing.T) {
 		t.Errorf("email = %+v, want failed as exhausted after 3", e)
 	}
 	if len(mt.log.failed) != 1 || mt.log.failed[0].Failure != EmailFailureExhausted {
-		t.Errorf("OnEmailFailed told of %+v, want it exhausted", mt.log.failed)
+		t.Errorf("OnFailed told of %+v, want it exhausted", mt.log.failed)
 	}
 }
 
@@ -328,7 +328,7 @@ func TestARelayFaultHoldsEveryEmailUncountedAndIsToldOnce(t *testing.T) {
 	if held := mt.attempt(t, t.Context(), run2); held.Kind != NextWait || len(mt.sender.sends()) != 1 {
 		t.Fatalf("another email while held: %+v after %d sends; want a wait, unsent", held, len(mt.sender.sends()))
 	}
-	r, err := mt.Relay(t.Context())
+	r, err := mt.ProviderHold(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestARelayFaultHoldsEveryEmailUncountedAndIsToldOnce(t *testing.T) {
 		t.Errorf("held again: %+v, want a longer hold", next)
 	}
 	if len(mt.log.held) != 1 {
-		t.Errorf("OnRelayHeld told %d times, want once a spell", len(mt.log.held))
+		t.Errorf("OnProviderHeld told %d times, want once a spell", len(mt.log.held))
 	}
 	mt.clock.Advance(2 * relayHold)
 	if next := mt.attempt(t, t.Context(), run1); next.Kind != NextDone {
@@ -349,11 +349,11 @@ func TestARelayFaultHoldsEveryEmailUncountedAndIsToldOnce(t *testing.T) {
 	if e := mt.get(t, first); e.State != EmailAccepted || e.Attempts != 1 {
 		t.Errorf("email = %+v, want accepted, the held sends uncounted", e)
 	}
-	if r, _ := mt.Relay(t.Context()); r.Holds != 0 || len(mt.log.recovered) != 1 {
+	if r, _ := mt.ProviderHold(t.Context()); r.Holds != 0 || len(mt.log.recovered) != 1 {
 		t.Errorf("relay = %+v, recovered %v; want its holds reset, told once", r, mt.log.recovered)
 	}
 	if spell := mt.log.recovered[0]; spell.Holds != 2 || spell.HeldSince.IsZero() || spell.Err == "" {
-		t.Errorf("OnRelayRecovered told %+v, want the spell that ended: two holds, since when, and why", spell)
+		t.Errorf("OnProviderRecovered told %+v, want the spell that ended: two holds, since when, and why", spell)
 	}
 }
 
@@ -375,7 +375,7 @@ func TestARejectedAddressIsSuppressedOnlyWhenTheAddressIsAtFault(t *testing.T) {
 	gone, run := mt.send(t, "ada@example.org", SendOptions{})
 	mt.attempt(t, t.Context(), run)
 	ss, err := mt.Suppressions(t.Context(), "ADA@example.org")
-	if err != nil || len(ss) != 1 || ss[0].Reason != SuppressedRejected || ss[0].Email != gone {
+	if err != nil || len(ss) != 1 || ss[0].Reason != SuppressedRejected || ss[0].Message != gone {
 		t.Fatalf("suppressions = %+v, %v; want rejected by the email", ss, err)
 	}
 	suppressed, run := mt.send(t, "Ada@Example.org", SendOptions{})
@@ -460,7 +460,7 @@ func TestAShutdownBeforeTheSendSendsNothing(t *testing.T) {
 	if e := mt.get(t, id); e.State != EmailQueued || e.Sending {
 		t.Errorf("email = %+v, want queued, no mark", e)
 	}
-	if r, _ := mt.Relay(t.Context()); r.Holds != 0 {
+	if r, _ := mt.ProviderHold(t.Context()); r.Holds != 0 {
 		t.Errorf("relay = %+v, want a shutdown to hold nothing", r)
 	}
 	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || mt.get(t, id).State != EmailAccepted {
@@ -557,10 +557,10 @@ func TestPruneKeepsQueuedEmails(t *testing.T) {
 	queued, _ := mt.send(t, "grace@example.org", SendOptions{})
 	mt.clock.Advance(2 * time.Hour)
 	p, err := mt.Prune(t.Context(), 0)
-	if err != nil || p.Emails != 1 {
+	if err != nil || p.Messages != 1 {
 		t.Fatalf("Prune = %+v, %v; want one", p, err)
 	}
-	if _, err := mt.GetEmail(t.Context(), "acme", sent); !errors.Is(err, ErrNotFound) {
+	if _, err := mt.Get(t.Context(), "acme", sent); !errors.Is(err, ErrNotFound) {
 		t.Errorf("sent: %v, want pruned", err)
 	}
 	if mt.get(t, queued).State != EmailQueued {
@@ -662,14 +662,14 @@ func TestAHookErrorAfterASendIsRecordedByTheNextRun(t *testing.T) {
 	} {
 		log, once := &mailerLog{}, &failingFirst{n: recordTries}
 		hooks := log.hooks()
-		onFailed, onHeld := hooks.OnEmailFailed, hooks.OnRelayHeld
-		hooks.OnEmailFailed = func(ctx context.Context, tx pgx.Tx, e SettledEmail) error {
+		onFailed, onHeld := hooks.OnFailed, hooks.OnProviderHeld
+		hooks.OnFailed = func(ctx context.Context, tx pgx.Tx, e SettledEmail) error {
 			if err := once.fail(); err != nil {
 				return err
 			}
 			return onFailed(ctx, tx, e)
 		}
-		hooks.OnRelayHeld = func(ctx context.Context, tx pgx.Tx, r Relay) error {
+		hooks.OnProviderHeld = func(ctx context.Context, tx pgx.Tx, r Relay) error {
 			if err := once.fail(); err != nil {
 				return err
 			}
@@ -718,7 +718,7 @@ func TestFaultsTogetherHoldTheRelayOnce(t *testing.T) {
 		wg.Go(func() { _, _ = mt.Attempt(t.Context(), run) })
 	}
 	wg.Wait()
-	r, err := mt.Relay(t.Context())
+	r, err := mt.ProviderHold(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -754,7 +754,7 @@ func TestAnAcceptanceDuringAHoldEndsIt(t *testing.T) {
 	mt.attempt(t, t.Context(), second)
 	close(release)
 	<-done
-	if r, _ := mt.Relay(t.Context()); !r.HeldUntil.IsZero() || r.Holds != 0 || len(mt.log.recovered) != 1 {
+	if r, _ := mt.ProviderHold(t.Context()); !r.HeldUntil.IsZero() || r.Holds != 0 || len(mt.log.recovered) != 1 {
 		t.Errorf("relay = %+v, recovered %v; want no hold, told once", r, mt.log.recovered)
 	}
 	if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || mt.get(t, third).State != EmailAccepted {

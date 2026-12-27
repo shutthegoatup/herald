@@ -143,12 +143,12 @@ func TestALookupReadsTheMessagesDeliveriesAndBounces(t *testing.T) {
 	}
 	d, b := got.Events[0], got.Events[1]
 	webhook := parseOne(t, string(fixture(t, "delivery")))
-	if d.Kind != herald.EventDelivered || d.Key != webhook.Key || d.Email != emailID || d.Recipient != "margareth@nasa.com" ||
+	if d.Kind != herald.EventDelivered || d.Key != webhook.Key || d.Message != emailID || d.Recipient != "margareth@nasa.com" ||
 		d.Status != (email.Status{Class: 2}) || !d.OccurredAt.Equal(webhook.OccurredAt) {
 		t.Errorf("delivery %+v, want the webhook's %+v", d, webhook)
 	}
 	wb := parseOne(t, bounce)
-	if b.Kind != herald.EventHardBounce || b.Key != wb.Key || b.Email != emailID || !b.ProviderSuppressed || string(b.Payload) != bounce {
+	if b.Kind != herald.EventHardBounce || b.Key != wb.Key || b.Message != emailID || !b.ProviderSuppressed || string(b.Payload) != bounce {
 		t.Errorf("bounce %+v, want the webhook's %+v", b, wb)
 	}
 	if q := (*seen)[0]; !strings.Contains(q, "metadata_herald-email="+id) || !strings.Contains(q, "messagestream=outbound") {

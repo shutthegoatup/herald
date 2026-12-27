@@ -24,13 +24,13 @@ type TextEvent struct {
 	// stored once.
 	Key  string
 	Kind sms.EventKind
-	// Text is the text the event is of, if herald sent it and the provider named it; zero
+	// Message is the text the event is of, if herald sent it and the provider named it; zero
 	// otherwise, as for a recipient's reply.
-	Text TextID
+	Message TextID
 	// ProviderID is the provider's id of the text, such as Twilio's SID: it finds the text
-	// when Text is zero, and settles an unknown text under it. An event that names the text
+	// when Message is zero, and settles an unknown text under it. An event that names the text
 	// by it alone finds no text the provider's answer isn't yet recorded for, and does nothing;
-	// one naming Text waits for the record. One naming an id another text holds does nothing.
+	// one naming Message waits for the record. One naming an id another text holds does nothing.
 	ProviderID string
 	// Number is the number the event is of, in E.164 form: a status's recipient, a reply's
 	// sender. An event of a text to another number is stored, and does nothing.
@@ -76,8 +76,8 @@ func (id *TextEventID) UnmarshalText(b []byte) error {
 type AppliedTextEvent struct {
 	ID   TextEventID
 	Kind sms.EventKind
-	// Text and Tenant are the text's; zero for an event of the number alone, as an opt-in.
-	Text           TextID
+	// Message and Tenant are the text's; zero for an event of the number alone, as an opt-in.
+	Message        TextID
 	Tenant         Tenant
 	Number         string
 	ProviderID     string
@@ -120,8 +120,8 @@ func (t *Texter) RecordEvent(ctx context.Context, ev TextEvent) (bool, error) {
 	if params.Payload == nil {
 		params.Payload = []byte{}
 	}
-	if ev.Text != (TextID{}) {
-		params.SmsID = (*uuid.UUID)(&ev.Text)
+	if ev.Message != (TextID{}) {
+		params.SmsID = (*uuid.UUID)(&ev.Message)
 	}
 	if ev.ProviderID != "" {
 		params.ProviderID = &ev.ProviderID
@@ -446,7 +446,7 @@ func (t *Texter) appliedOf(ev dbsqlc.LockSMSEventRow, row *dbsqlc.LockSMSForEven
 		State: TextState(state),
 	}
 	if row != nil {
-		a.Text, a.Tenant = TextID(row.ID), Tenant(row.Tenant)
+		a.Message, a.Tenant = TextID(row.ID), Tenant(row.Tenant)
 	}
 	if ev.ProviderID != nil {
 		a.ProviderID = *ev.ProviderID
@@ -503,10 +503,10 @@ type StoredTextEvent struct {
 	Payload []byte
 }
 
-// TextEvents returns every event stored of the tenant's text, in the order they came,
+// Events returns every event stored of the tenant's text, in the order they came,
 // whatever each did. It returns ErrNotFound for a text that doesn't exist, and none for
 // one with no events.
-func (t *Texter) TextEvents(ctx context.Context, tenant Tenant, id TextID) ([]StoredTextEvent, error) {
+func (t *Texter) Events(ctx context.Context, tenant Tenant, id TextID) ([]StoredTextEvent, error) {
 	if _, err := t.queries.GetSMS(ctx, t.conn(), dbsqlc.GetSMSParams{Tenant: string(tenant), ID: uuid.UUID(id)}); errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {

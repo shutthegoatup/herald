@@ -257,8 +257,8 @@ func (s textSends) Fail(ctx context.Context, tx pgx.Tx, outcome SettledText, id 
 		return nil, err
 	}
 	outcome.State, outcome.Failure = TextFailed, f
-	if t.hooks.OnTextFailed != nil {
-		if err := t.hooks.OnTextFailed(ctx, tx, outcome); err != nil {
+	if t.hooks.OnFailed != nil {
+		if err := t.hooks.OnFailed(ctx, tx, outcome); err != nil {
 			return nil, err
 		}
 	}
@@ -282,11 +282,11 @@ func (s textSends) SettleUnknown(ctx context.Context, tx pgx.Tx, outcome Settled
 	if err := t.settleText(ctx, t.on(tx), textSettleParams(id, dbsqlc.SmsStateUnknown, nil, attempts, now, res)); err != nil {
 		return err
 	}
-	if t.hooks.OnTextUnknown == nil {
+	if t.hooks.OnUnknown == nil {
 		return nil
 	}
 	outcome.State, outcome.Err = TextUnknown, res.Err
-	return t.hooks.OnTextUnknown(ctx, tx, outcome)
+	return t.hooks.OnUnknown(ctx, tx, outcome)
 }
 
 // settleText records a send's outcome, scheduling a text accepted or unknown to be looked up.
@@ -372,14 +372,14 @@ func (t *Texter) Abandon(ctx context.Context, runs ...RunID) error {
 			outcome := SettledText{ID: TextID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: errQueueGaveUpOnText}
 			if row.State == dbsqlc.SmsStateUnknown {
 				outcome.State = TextUnknown
-				if t.hooks.OnTextUnknown != nil {
-					return t.hooks.OnTextUnknown(ctx, tx, outcome)
+				if t.hooks.OnUnknown != nil {
+					return t.hooks.OnUnknown(ctx, tx, outcome)
 				}
 				return nil
 			}
 			outcome.State, outcome.Failure = TextFailed, TextFailureAbandoned
-			if t.hooks.OnTextFailed != nil {
-				return t.hooks.OnTextFailed(ctx, tx, outcome)
+			if t.hooks.OnFailed != nil {
+				return t.hooks.OnFailed(ctx, tx, outcome)
 			}
 			return nil
 		})
@@ -418,8 +418,8 @@ type Text struct {
 	AcceptedAt time.Time
 }
 
-// GetText returns the tenant's text, or ErrNotFound.
-func (t *Texter) GetText(ctx context.Context, tenant Tenant, id TextID) (Text, error) {
+// Get returns the tenant's text, or ErrNotFound.
+func (t *Texter) Get(ctx context.Context, tenant Tenant, id TextID) (Text, error) {
 	row, err := t.queries.GetSMS(ctx, t.conn(), dbsqlc.GetSMSParams{Tenant: string(tenant), ID: uuid.UUID(id)})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Text{}, ErrNotFound

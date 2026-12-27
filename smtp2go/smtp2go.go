@@ -208,7 +208,7 @@ func (f fields) event() (herald.EmailEvent, bool, error) {
 	if f["bounce"] == "" {
 		ev.Kind = classify(ev.Kind, ev.Status)
 	}
-	ev.Email = emailID(f["message-id"])
+	ev.Message = emailID(f["message-id"])
 	ev.OccurredAt = parseTime(f["time"])
 	ev.Key = key(ev, f["email_id"], f["time"])
 	return ev, true, nil

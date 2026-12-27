@@ -104,14 +104,14 @@ func TestPostmarksExampleWebhooksAreRead(t *testing.T) {
 	} {
 		body := fixture(t, name)
 		got := parseOne(t, string(body))
-		want.Provider, want.Email, want.Recipient, want.OccurredAt, want.Payload = Provider, email1, "margareth@nasa.com", at, body
+		want.Provider, want.Message, want.Recipient, want.OccurredAt, want.Payload = Provider, email1, "margareth@nasa.com", at, body
 		if want.Key == "" {
 			if typ, hash, ok := strings.Cut(got.Key, ":"); !ok || typ == "" || len(hash) != 64 {
 				t.Errorf("%s: key %q, want a hash", name, got.Key)
 			}
 			want.Key = got.Key
 		}
-		if got.Provider != want.Provider || got.Key != want.Key || got.Kind != want.Kind || got.Email != want.Email ||
+		if got.Provider != want.Provider || got.Key != want.Key || got.Kind != want.Kind || got.Message != want.Message ||
 			got.Recipient != want.Recipient || got.Status != want.Status || got.Detail != want.Detail ||
 			got.ProviderSuppressed != want.ProviderSuppressed || !got.OccurredAt.Equal(want.OccurredAt) || string(got.Payload) != string(want.Payload) {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, want)
@@ -228,8 +228,8 @@ func TestOnlyHeraldsMetadataNamesAnEmail(t *testing.T) {
 		`{"Herald-Email":"not-an-id","herald-email":"` + id + `"}`: want,
 	} {
 		ev := parseOne(t, `{"RecordType":"Delivery","Recipient":"a@example.org","Metadata":`+metadata+`}`)
-		if ev.Email != wantID {
-			t.Errorf("%s: %v, want %v", metadata, ev.Email, wantID)
+		if ev.Message != wantID {
+			t.Errorf("%s: %v, want %v", metadata, ev.Message, wantID)
 		}
 	}
 }

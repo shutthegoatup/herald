@@ -30,7 +30,7 @@
 // most once whatever crashes: one whose answer was lost is unknown, and never sent again
 // by herald. An address the relay refuses for good is suppressed, for every tenant. A
 // relay that can't be reached, secured or logged in to is held, and every email waits for
-// it, uncounted; the application hears once through MailerHooks.OnRelayHeld. A worker
+// it, uncounted; the application hears once through MailerHooks.OnProviderHeld. A worker
 // told to stop lets a send under way finish, for MailerConfig.ShutdownGrace, and records
 // it; a send not yet begun waits for the next worker.
 //

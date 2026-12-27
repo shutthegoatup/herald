@@ -74,12 +74,12 @@ type TexterConfig struct {
 // that records it, as MailerHooks: an error rolls it back, and the record is made again from
 // the send's answer, which is kept.
 type TexterHooks struct {
-	// OnTextFailed is told of each text that fails for good.
-	OnTextFailed func(ctx context.Context, tx pgx.Tx, t SettledText) error
+	// OnFailed is told of each text that fails for good.
+	OnFailed func(ctx context.Context, tx pgx.Tx, t SettledText) error
 
-	// OnTextUnknown is told of each text sent whose answer was lost: the provider may have
+	// OnUnknown is told of each text sent whose answer was lost: the provider may have
 	// accepted it, so herald won't send it again.
-	OnTextUnknown func(ctx context.Context, tx pgx.Tx, t SettledText) error
+	OnUnknown func(ctx context.Context, tx pgx.Tx, t SettledText) error
 
 	// OnProviderHeld is told when the provider is first held: it couldn't be reached,
 	// refused the account, or limited its rate. Every text waits, uncounted, until it can be
@@ -309,8 +309,8 @@ const (
 	TextFailureAbandoned TextFailure = "abandoned"
 )
 
-// Provider returns the provider's hold, as a health check would read it.
-func (t *Texter) Provider(ctx context.Context) (ProviderHold, error) {
+// ProviderHold returns the provider's hold, as a health check would read it.
+func (t *Texter) ProviderHold(ctx context.Context) (ProviderHold, error) {
 	row, err := t.queries.SMSProviderState(ctx, t.conn())
 	if err != nil {
 		return ProviderHold{}, err

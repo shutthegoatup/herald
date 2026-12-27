@@ -150,7 +150,7 @@ func (s *mailSuite) waitFor(id herald.EmailID, want herald.EmailState) herald.Em
 	var e herald.Email
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		var err error
-		if e, err = s.m.GetEmail(s.t.Context(), "acme", id); err != nil {
+		if e, err = s.m.Get(s.t.Context(), "acme", id); err != nil {
 			s.t.Fatal(err)
 		}
 		if e.State == want {
@@ -299,7 +299,7 @@ func postmarkEventsSettleEmails(t *testing.T, h MailHarness) {
 	if got, err := s.m.Suppressions(t.Context(), "ada@example.org"); err != nil || len(got) != 0 {
 		t.Errorf("a delivered address: %+v, %v; want not suppressed", got, err)
 	}
-	if evs, err := s.m.EmailEvents(t.Context(), "acme", complained); err != nil || len(evs) != 1 {
+	if evs, err := s.m.Events(t.Context(), "acme", complained); err != nil || len(evs) != 1 {
 		t.Errorf("the complaint sent twice: %+v, %v; want stored once", evs, err)
 	}
 	// Postmark's reactivation clears what herald held on its word alone, and only that.
@@ -328,7 +328,7 @@ type deliveredLookup struct{}
 
 func (deliveredLookup) LookupEmail(_ context.Context, e herald.SentEmail) (herald.LookedUp, error) {
 	return herald.LookedUp{Found: true, Events: []herald.EmailEvent{{
-		Provider: "test", Key: "delivered:" + e.ID.String(), Kind: herald.EventDelivered, Email: e.ID,
+		Provider: "test", Key: "delivered:" + e.ID.String(), Kind: herald.EventDelivered, Message: e.ID,
 		Recipient: e.Recipient, Payload: []byte(`{}`),
 	}}}, nil
 }

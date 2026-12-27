@@ -196,7 +196,7 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 	if ev.Recipient == "" {
 		return herald.EmailEvent{}, false, fmt.Errorf("%w: no recipient", ErrPayload)
 	}
-	ev.Email = w.emailID()
+	ev.Message = w.emailID()
 	ev.OccurredAt = parseTime(at)
 	ev.Key = w.key()
 	return ev, true, nil

@@ -104,7 +104,7 @@ func TestASentTextIsLookedUpTillTheScheduleEnds(t *testing.T) {
 	t.Parallel()
 	tt, l := newSweptTexter(t)
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventSent, Text: id})
+	tt.event(t, TextEvent{Kind: sms.EventSent, Message: id})
 	tt.clock.Advance(time.Hour)
 	tt.sweep(t)
 	tt.clock.Advance(6 * time.Hour)
@@ -226,7 +226,7 @@ func TestPruneDeletesOldTextsButKeepsQueuedOnesAndSuppressions(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{Retention: 24 * time.Hour})
 	old := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Text: old})
+	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Message: old})
 	queued, _ := tt.send(t, "+447700900456", time.Time{})
 	if _, err := tt.RecordEvent(t.Context(), TextEvent{Provider: "twilio", Key: "pending", Kind: sms.EventOptedOut, Number: "+447700900789"}); err != nil {
 		t.Fatal(err)
@@ -234,14 +234,14 @@ func TestPruneDeletesOldTextsButKeepsQueuedOnesAndSuppressions(t *testing.T) {
 	tt.clock.Advance(25 * time.Hour)
 	recent := tt.sent(t)
 	pruned, err := tt.Prune(t.Context(), 0)
-	if err != nil || pruned.Texts != 1 || pruned.Events != 1 || pruned.More {
+	if err != nil || pruned.Messages != 1 || pruned.Events != 1 || pruned.More {
 		t.Fatalf("Prune = %+v, %v; want the old text and its event", pruned, err)
 	}
-	if _, err := tt.GetText(t.Context(), "acme", old); !errors.Is(err, ErrNotFound) {
+	if _, err := tt.Get(t.Context(), "acme", old); !errors.Is(err, ErrNotFound) {
 		t.Errorf("the old text: %v, want pruned", err)
 	}
 	for _, id := range []TextID{queued, recent} {
-		if _, err := tt.GetText(t.Context(), "acme", id); err != nil {
+		if _, err := tt.Get(t.Context(), "acme", id); err != nil {
 			t.Errorf("text %v was pruned: %v", id, err)
 		}
 	}
@@ -255,7 +255,7 @@ func TestPruneDeletesOldTextsButKeepsQueuedOnesAndSuppressions(t *testing.T) {
 	forever := newTexter(t, TexterConfig{Retention: -1})
 	forever.sent(t)
 	forever.clock.Advance(1000 * 24 * time.Hour)
-	if pruned, err := forever.Prune(t.Context(), 0); err != nil || pruned.Texts != 0 {
+	if pruned, err := forever.Prune(t.Context(), 0); err != nil || pruned.Messages != 0 {
 		t.Errorf("Prune with Retention -1 = %+v, %v; want nothing", pruned, err)
 	}
 }
@@ -330,7 +330,7 @@ func TestAFinalWordDuringALookupStands(t *testing.T) {
 	tt, l := newSweptTexter(t)
 	id := tt.sent(t)
 	l.answer(id, func(s SentText) (LookedUpText, error) {
-		tt.event(t, TextEvent{Kind: sms.EventDelivered, Text: s.ID})
+		tt.event(t, TextEvent{Kind: sms.EventDelivered, Message: s.ID})
 		return LookedUpText{Found: true, ProviderID: s.ProviderID}, nil
 	})
 	tt.clock.Advance(time.Hour)

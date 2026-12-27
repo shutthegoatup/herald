@@ -45,8 +45,8 @@ type Email struct {
 	AcceptedAt time.Time
 }
 
-// GetEmail returns the tenant's email.
-func (m *Mailer) GetEmail(ctx context.Context, tenant Tenant, id EmailID) (Email, error) {
+// Get returns the tenant's email.
+func (m *Mailer) Get(ctx context.Context, tenant Tenant, id EmailID) (Email, error) {
 	row, err := m.queries.GetEmail(ctx, m.conn(), dbsqlc.GetEmailParams{Tenant: string(tenant), ID: uuid.UUID(id)})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Email{}, ErrNotFound
@@ -120,8 +120,8 @@ const (
 type Suppression struct {
 	Address string
 	Reason  SuppressionReason
-	// Email is the email that suppressed it, if one did.
-	Email     EmailID
+	// Message is the email that suppressed it, if one did.
+	Message   EmailID
 	Detail    string
 	CreatedAt time.Time
 }
@@ -228,15 +228,15 @@ func (m *Mailer) Suppressions(ctx context.Context, addr string) ([]Suppression, 
 	for _, row := range rows {
 		s := Suppression{Address: row.Address, Reason: SuppressionReason(row.Reason), Detail: row.Detail, CreatedAt: row.CreatedAt}
 		if row.EmailID != nil {
-			s.Email = EmailID(*row.EmailID)
+			s.Message = EmailID(*row.EmailID)
 		}
 		ss = append(ss, s)
 	}
 	return ss, nil
 }
 
-// Relay returns the relay's state, as a health check would read it.
-func (m *Mailer) Relay(ctx context.Context) (Relay, error) {
+// ProviderHold returns the relay's state, as a health check would read it.
+func (m *Mailer) ProviderHold(ctx context.Context) (Relay, error) {
 	row, err := m.queries.EmailRelay(ctx, m.conn())
 	if err != nil {
 		return Relay{}, err
@@ -250,7 +250,7 @@ func (m *Mailer) Relay(ctx context.Context) (Relay, error) {
 
 // PrunedEmails is what a batch of Mailer.Prune deleted.
 type PrunedEmails struct {
-	Emails int
+	Messages int
 	// Events counts the relay's events deleted, applied and stored as long ago.
 	Events int
 	// More says the batch was full: call again for the next.
@@ -277,5 +277,5 @@ func (m *Mailer) Prune(ctx context.Context, limit int) (PrunedEmails, error) {
 	if err != nil {
 		return PrunedEmails{}, err
 	}
-	return PrunedEmails{Emails: int(emails), Events: int(events), More: int(emails) == limit || int(events) == limit}, nil
+	return PrunedEmails{Messages: int(emails), Events: int(events), More: int(emails) == limit || int(events) == limit}, nil
 }

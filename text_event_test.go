@@ -20,7 +20,7 @@ func (tt texterTest) event(t testing.TB, ev TextEvent) Next {
 		ev.Provider = "twilio"
 	}
 	if ev.Key == "" {
-		ev.Key = string(ev.Kind) + ev.Number + ev.ProviderID + ev.Text.String() + tt.clock.Now().String()
+		ev.Key = string(ev.Kind) + ev.Number + ev.ProviderID + ev.Message.String() + tt.clock.Now().String()
 	}
 	if ev.Number == "" {
 		ev.Number = ada
@@ -75,7 +75,7 @@ func TestATextMovesOnByItsStatusesAndNeverBack(t *testing.T) {
 		{sms.EventFailed, TextDelivered},
 	} {
 		tt.clock.Advance(time.Second)
-		tt.event(t, TextEvent{Kind: step.kind, Text: id})
+		tt.event(t, TextEvent{Kind: step.kind, Message: id})
 		if x := tt.get(t, id); x.State != step.want {
 			t.Fatalf("after %s: %s, want %s", step.kind, x.State, step.want)
 		}
@@ -89,7 +89,7 @@ func TestAnUndeliveredTextSaysWhy(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventUnreachable, Text: id, ProviderStatus: "undelivered", Code: 30003})
+	tt.event(t, TextEvent{Kind: sms.EventUnreachable, Message: id, ProviderStatus: "undelivered", Code: 30003})
 	if x := tt.get(t, id); x.State != TextUndelivered || x.Undelivered != sms.EventUnreachable {
 		t.Errorf("text = %+v, want undelivered as unreachable", x)
 	}
@@ -103,7 +103,7 @@ func TestAStatusSettlesAnUnknownTextUnderTheProvidersID(t *testing.T) {
 	tt := newTexter(t, TexterConfig{})
 	tt.sender.then(sms.Result{Outcome: sms.Unknown, Err: errors.New("connection lost")})
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventOther, ProviderStatus: "queued", Text: id, ProviderID: "SM42"})
+	tt.event(t, TextEvent{Kind: sms.EventOther, ProviderStatus: "queued", Message: id, ProviderID: "SM42"})
 	if x := tt.get(t, id); x.State != TextAccepted || x.ProviderID != "SM42" || x.AcceptedAt.IsZero() {
 		t.Errorf("text = %+v, want accepted as SM42", x)
 	}
@@ -111,9 +111,9 @@ func TestAStatusSettlesAnUnknownTextUnderTheProvidersID(t *testing.T) {
 	if x := tt.get(t, id); x.State != TextDelivered {
 		t.Errorf("a status naming only the provider's id: %s, want delivered", x.State)
 	}
-	evs, err := tt.TextEvents(t.Context(), "acme", id)
+	evs, err := tt.Events(t.Context(), "acme", id)
 	if err != nil || len(evs) != 2 || evs[1].Result != TextResultApplied || evs[1].ProviderID != "SM42" {
-		t.Errorf("TextEvents = %+v, %v; want both, the second found by the provider's id", evs, err)
+		t.Errorf("Events = %+v, %v; want both, the second found by the provider's id", evs, err)
 	}
 }
 
@@ -124,7 +124,7 @@ func TestAStatusAheadOfTheSendsRecordWaits(t *testing.T) {
 	if _, err := tt.db.Exec(t.Context(), "UPDATE "+tt.schema+".sms SET sending_at = now() WHERE id = $1", id.String()); err != nil {
 		t.Fatal(err)
 	}
-	if next := tt.event(t, TextEvent{Kind: sms.EventDelivered, Text: id}); next.Kind != NextWait || next.After != eventSendWait {
+	if next := tt.event(t, TextEvent{Kind: sms.EventDelivered, Message: id}); next.Kind != NextWait || next.After != eventSendWait {
 		t.Fatalf("next = %+v, want a wait for the send's record", next)
 	}
 	if _, err := tt.db.Exec(t.Context(), "UPDATE "+tt.schema+".sms SET sending_at = NULL WHERE id = $1", id.String()); err != nil {
@@ -143,7 +143,7 @@ func TestAStatusOfAnotherNumberOrOfNoTextDoesNothing(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Text: id, Number: "+447700900999"})
+	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Message: id, Number: "+447700900999"})
 	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, ProviderID: "SM-nobody"})
 	if x := tt.get(t, id); x.State != TextAccepted {
 		t.Errorf("text = %s, want accepted still", x.State)
@@ -151,9 +151,9 @@ func TestAStatusOfAnotherNumberOrOfNoTextDoesNothing(t *testing.T) {
 	if rs := tt.reasons(t); len(rs) != 0 {
 		t.Errorf("suppressed %q", rs)
 	}
-	evs, _ := tt.TextEvents(t.Context(), "acme", id)
+	evs, _ := tt.Events(t.Context(), "acme", id)
 	if len(evs) != 1 || evs[0].Result != TextResultMismatched {
-		t.Errorf("TextEvents = %+v, want the one mismatched", evs)
+		t.Errorf("Events = %+v, want the one mismatched", evs)
 	}
 }
 
@@ -162,9 +162,9 @@ func TestAStatusOfAnUnsentTextDoesNothing(t *testing.T) {
 	tt := newTexter(t, TexterConfig{})
 	tt.sender.then(sms.Result{Outcome: sms.Refused, Status: 400, Err: errors.New("no")})
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Text: id})
-	if evs, _ := tt.TextEvents(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultUnsent {
-		t.Errorf("TextEvents = %+v, want unsent", evs)
+	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Message: id})
+	if evs, _ := tt.Events(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultUnsent {
+		t.Errorf("Events = %+v, want unsent", evs)
 	}
 	if rs := tt.reasons(t); len(rs) != 0 {
 		t.Errorf("suppressed %q", rs)
@@ -175,11 +175,11 @@ func TestAnUndeliverableNumberIsSuppressed(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Text: id, Code: 21614})
+	tt.event(t, TextEvent{Kind: sms.EventUndeliverable, Message: id, Code: 21614})
 	if rs := tt.reasons(t); !slices.Equal(rs, []TextSuppressionReason{TextSuppressedUndeliverable}) {
 		t.Errorf("suppressed %q, want undeliverable", rs)
 	}
-	if a := tt.log.applied; len(a) != 1 || a[0].Suppressed != TextSuppressedUndeliverable || a[0].Text != id || a[0].Code != 21614 {
+	if a := tt.log.applied; len(a) != 1 || a[0].Suppressed != TextSuppressedUndeliverable || a[0].Message != id || a[0].Code != 21614 {
 		t.Errorf("applied %+v", a)
 	}
 }
@@ -191,8 +191,8 @@ func TestThreeSuspectTextsInAWeekSuppressTheNumberTillADelivery(t *testing.T) {
 	suspect := func() {
 		id := tt.sent(t)
 		tt.clock.Advance(time.Hour)
-		tt.event(t, TextEvent{Kind: sms.EventSuspectNumber, Text: id, Code: 30005})
-		tt.event(t, TextEvent{Kind: sms.EventSuspectNumber, Text: id, Code: 30006, Key: "again" + id.String()})
+		tt.event(t, TextEvent{Kind: sms.EventSuspectNumber, Message: id, Code: 30005})
+		tt.event(t, TextEvent{Kind: sms.EventSuspectNumber, Message: id, Code: 30006, Key: "again" + id.String()})
 	}
 	suspect()
 	suspect()
@@ -204,7 +204,7 @@ func TestThreeSuspectTextsInAWeekSuppressTheNumberTillADelivery(t *testing.T) {
 		t.Fatalf("three suspect texts: suppressed %q, want suspect_number", rs)
 	}
 	tt.clock.Advance(time.Hour)
-	tt.event(t, TextEvent{Kind: sms.EventDelivered, Text: earlier})
+	tt.event(t, TextEvent{Kind: sms.EventDelivered, Message: earlier})
 	if rs := tt.reasons(t); len(rs) != 0 {
 		t.Fatalf("a delivery left the number suppressed as suspect: %q", rs)
 	}
@@ -220,7 +220,7 @@ func TestSuspectTextsOutsideTheWeekDontCount(t *testing.T) {
 	tt := newTexter(t, TexterConfig{})
 	for range 3 {
 		id := tt.sent(t)
-		tt.event(t, TextEvent{Kind: sms.EventSuspectNumber, Text: id})
+		tt.event(t, TextEvent{Kind: sms.EventSuspectNumber, Message: id})
 		tt.clock.Advance(4 * 24 * time.Hour)
 	}
 	if rs := tt.reasons(t); len(rs) != 0 {
@@ -260,7 +260,7 @@ func TestAnOptOutStopsTextsTillTheOptIn(t *testing.T) {
 	tt.clock.Advance(time.Minute)
 	tt.event(t, TextEvent{Kind: sms.EventOptedIn, Detail: "START", Key: "again"})
 	if a := tt.log.applied; len(a) != 3 || a[0].Suppressed != TextSuppressedOptedOut || a[1].Unsuppressed != TextSuppressedOptedOut ||
-		a[1].Text != (TextID{}) || a[2].Unsuppressed != "" {
+		a[1].Message != (TextID{}) || a[2].Unsuppressed != "" {
 		t.Errorf("applied %+v; want the opt-out suppressing, the opt-in clearing, a second clearing nothing", a)
 	}
 }
@@ -302,7 +302,7 @@ func TestAnOptOutOnAStatusFailsItsTextAndSuppressesTheNumber(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventOptedOut, Text: id, ProviderStatus: "undelivered", Code: 21610})
+	tt.event(t, TextEvent{Kind: sms.EventOptedOut, Message: id, ProviderStatus: "undelivered", Code: 21610})
 	if x := tt.get(t, id); x.State != TextUndelivered || x.Undelivered != sms.EventOptedOut {
 		t.Errorf("text = %+v, want undelivered as opted out", x)
 	}
@@ -315,7 +315,7 @@ func TestAnEventIsStoredOnceAndAppliedOnce(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
-	ev := TextEvent{Provider: "twilio", Key: "SM1:delivered:0", Kind: sms.EventDelivered, Text: id, Number: ada}
+	ev := TextEvent{Provider: "twilio", Key: "SM1:delivered:0", Kind: sms.EventDelivered, Message: id, Number: ada}
 	tt.event(t, ev)
 	if stored, err := tt.RecordEvent(t.Context(), ev); err != nil || stored {
 		t.Errorf("recording it again: %v, %v; want not stored", stored, err)
@@ -330,7 +330,7 @@ func TestAnAbandonedTextEventChangesNothing(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
-	if _, err := tt.RecordEvent(t.Context(), TextEvent{Provider: "twilio", Key: "k", Kind: sms.EventUndeliverable, Text: id, Number: ada}); err != nil {
+	if _, err := tt.RecordEvent(t.Context(), TextEvent{Provider: "twilio", Key: "k", Kind: sms.EventUndeliverable, Message: id, Number: ada}); err != nil {
 		t.Fatal(err)
 	}
 	run := tt.events.queued()[0]
@@ -340,8 +340,8 @@ func TestAnAbandonedTextEventChangesNothing(t *testing.T) {
 	if next, err := tt.EventApplier().Attempt(t.Context(), run); err != nil || next.Kind != NextDone {
 		t.Errorf("applying an abandoned event: %+v, %v; want done, nothing to apply", next, err)
 	}
-	if evs, _ := tt.TextEvents(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultAbandoned {
-		t.Errorf("TextEvents = %+v, want abandoned", evs)
+	if evs, _ := tt.Events(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultAbandoned {
+		t.Errorf("Events = %+v, want abandoned", evs)
 	}
 	if rs := tt.reasons(t); len(rs) != 0 || tt.get(t, id).State != TextAccepted {
 		t.Errorf("an abandoned event acted: suppressed %q", rs)
@@ -397,9 +397,9 @@ func TestAStatusThatTellsNothingNewIsIgnored(t *testing.T) {
 	t.Parallel()
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
-	tt.event(t, TextEvent{Kind: sms.EventOther, ProviderStatus: "sending", Text: id})
-	if evs, _ := tt.TextEvents(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultIgnored || len(tt.log.applied) != 0 {
-		t.Errorf("TextEvents = %+v, told %d; want ignored, untold", evs, len(tt.log.applied))
+	tt.event(t, TextEvent{Kind: sms.EventOther, ProviderStatus: "sending", Message: id})
+	if evs, _ := tt.Events(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultIgnored || len(tt.log.applied) != 0 {
+		t.Errorf("Events = %+v, told %d; want ignored, untold", evs, len(tt.log.applied))
 	}
 }
 
@@ -411,8 +411,8 @@ func TestAnEventNamingAnotherTextsProviderIDDoesNothing(t *testing.T) {
 	accepted := tt.sent(t)
 	held := tt.get(t, accepted).ProviderID
 	for _, ev := range []TextEvent{
-		{Kind: sms.EventDelivered, Text: unknown, ProviderID: held},
-		{Kind: sms.EventDelivered, Text: accepted, ProviderID: "SM-other"},
+		{Kind: sms.EventDelivered, Message: unknown, ProviderID: held},
+		{Kind: sms.EventDelivered, Message: accepted, ProviderID: "SM-other"},
 	} {
 		if next := tt.event(t, ev); next.Kind != NextDone {
 			t.Fatalf("next = %+v, want done", next)
@@ -425,8 +425,8 @@ func TestAnEventNamingAnotherTextsProviderIDDoesNothing(t *testing.T) {
 		t.Errorf("accepted text = %+v, want accepted still as %s", x, held)
 	}
 	for _, id := range []TextID{unknown, accepted} {
-		if evs, _ := tt.TextEvents(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultMismatched {
-			t.Errorf("TextEvents = %+v, want mismatched", evs)
+		if evs, _ := tt.Events(t.Context(), "acme", id); len(evs) != 1 || evs[0].Result != TextResultMismatched {
+			t.Errorf("Events = %+v, want mismatched", evs)
 		}
 	}
 }
@@ -436,7 +436,7 @@ func TestAnEventWhoseHookFailsAppliesAgain(t *testing.T) {
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
 	tt.hooks.OnEventApplied = func(context.Context, pgx.Tx, AppliedTextEvent) error { return errors.New("hook down") }
-	if _, err := tt.RecordEvent(t.Context(), TextEvent{Provider: "twilio", Key: "k", Kind: sms.EventUndeliverable, Text: id, Number: ada}); err != nil {
+	if _, err := tt.RecordEvent(t.Context(), TextEvent{Provider: "twilio", Key: "k", Kind: sms.EventUndeliverable, Message: id, Number: ada}); err != nil {
 		t.Fatal(err)
 	}
 	run := tt.events.queued()[0]
@@ -461,7 +461,7 @@ func TestSuspectTextsAppliedTogetherCountEachOther(t *testing.T) {
 	var runs []RunID
 	for i := range suspectNumbers {
 		id := tt.sent(t)
-		if _, err := tt.RecordEvent(t.Context(), TextEvent{Provider: "twilio", Key: fmt.Sprint(i), Kind: sms.EventSuspectNumber, Text: id, Number: ada}); err != nil {
+		if _, err := tt.RecordEvent(t.Context(), TextEvent{Provider: "twilio", Key: fmt.Sprint(i), Kind: sms.EventSuspectNumber, Message: id, Number: ada}); err != nil {
 			t.Fatal(err)
 		}
 		runs = tt.events.queued()
@@ -485,7 +485,7 @@ func TestATextEventThatCantBeQueuedIsntStored(t *testing.T) {
 	tt := newTexter(t, TexterConfig{})
 	id := tt.sent(t)
 	tt.events.fail = errors.New("queue down")
-	ev := TextEvent{Provider: "twilio", Key: "k", Kind: sms.EventDelivered, Text: id, Number: ada}
+	ev := TextEvent{Provider: "twilio", Key: "k", Kind: sms.EventDelivered, Message: id, Number: ada}
 	if _, err := tt.RecordEvent(t.Context(), ev); err == nil {
 		t.Fatal("RecordEvent with the queue down: nil error")
 	}
@@ -502,18 +502,18 @@ func TestATextsEventsAreListedInTheOrderTheyCame(t *testing.T) {
 	kinds := []sms.EventKind{sms.EventDelivered, sms.EventSent, sms.EventOther}
 	for _, k := range kinds {
 		tt.clock.Advance(time.Second)
-		tt.event(t, TextEvent{Kind: k, Text: id, ProviderStatus: string(k)})
+		tt.event(t, TextEvent{Kind: k, Message: id, ProviderStatus: string(k)})
 	}
-	evs, err := tt.TextEvents(t.Context(), "acme", id)
+	evs, err := tt.Events(t.Context(), "acme", id)
 	if err != nil || len(evs) != 3 {
-		t.Fatalf("TextEvents = %+v, %v", evs, err)
+		t.Fatalf("Events = %+v, %v", evs, err)
 	}
 	for i, k := range kinds {
 		if evs[i].Kind != k || evs[i].ProviderStatus != string(k) || evs[i].AppliedAt.IsZero() {
 			t.Errorf("event %d = %+v, want %s", i, evs[i], k)
 		}
 	}
-	if _, err := tt.TextEvents(t.Context(), "globex", id); !errors.Is(err, ErrNotFound) {
-		t.Errorf("another tenant's TextEvents: %v, want ErrNotFound", err)
+	if _, err := tt.Events(t.Context(), "globex", id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another tenant's Events: %v, want ErrNotFound", err)
 	}
 }

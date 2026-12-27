@@ -137,7 +137,7 @@ func TestAnEventTheCallbackBroughtIsStoredOnce(t *testing.T) {
 	lookup := &fakeLookup{}
 	mt := newMailer(t, MailerConfig{Lookup: lookup})
 	id := mt.accepted(t, "ada@example.org")
-	ev := EmailEvent{Provider: "test", Key: "bounce:7", Kind: EventSoftBounce, Email: id, Recipient: "ada@example.org", Detail: "452 4.2.2 full", Payload: []byte(`{}`)}
+	ev := EmailEvent{Provider: "test", Key: "bounce:7", Kind: EventSoftBounce, Message: id, Recipient: "ada@example.org", Detail: "452 4.2.2 full", Payload: []byte(`{}`)}
 	if _, err := mt.RecordEvent(t.Context(), ev); err != nil {
 		t.Fatal(err)
 	}

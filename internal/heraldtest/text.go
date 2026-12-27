@@ -127,7 +127,7 @@ func (s *textSuite) waitFor(id herald.TextID, want herald.TextState) herald.Text
 	var x herald.Text
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		var err error
-		if x, err = s.x.GetText(s.t.Context(), "acme", id); err != nil {
+		if x, err = s.x.Get(s.t.Context(), "acme", id); err != nil {
 			s.t.Fatal(err)
 		}
 		if x.State == want {
@@ -187,7 +187,7 @@ func eventsSettleTextsAndStopNumbers(t *testing.T, h TextHarness) {
 	delivered, byID := s.send("+447700900123"), s.send("+447700900456")
 	s.waitFor(delivered, herald.TextAccepted)
 	sid := s.waitFor(byID, herald.TextAccepted).ProviderID
-	s.record(herald.TextEvent{Key: "d", Kind: sms.EventDelivered, Text: delivered, Number: "+447700900123"})
+	s.record(herald.TextEvent{Key: "d", Kind: sms.EventDelivered, Message: delivered, Number: "+447700900123"})
 	s.record(herald.TextEvent{Key: "u", Kind: sms.EventUndeliverable, ProviderID: sid, Number: "+447700900456"})
 	s.record(herald.TextEvent{Key: "stop", Kind: sms.EventOptedOut, Number: "+447700900789"})
 	s.waitFor(delivered, herald.TextDelivered)
@@ -217,7 +217,7 @@ func aHeldProviderHoldsTextsUncounted(t *testing.T, h TextHarness) {
 	s.queue.Work(t, s.x, 2)
 	id := s.send("+447700900123")
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		p, err := s.x.Provider(t.Context())
+		p, err := s.x.ProviderHold(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +228,7 @@ func aHeldProviderHoldsTextsUncounted(t *testing.T, h TextHarness) {
 			t.Fatal("the provider was never held")
 		}
 	}
-	if x, err := s.x.GetText(t.Context(), "acme", id); err != nil || x.State != herald.TextQueued || x.Attempts != 0 {
+	if x, err := s.x.Get(t.Context(), "acme", id); err != nil || x.State != herald.TextQueued || x.Attempts != 0 {
 		t.Errorf("a held text = %+v, %v; want queued, uncounted", x, err)
 	}
 }

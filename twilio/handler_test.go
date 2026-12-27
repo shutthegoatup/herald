@@ -74,7 +74,7 @@ func TestAStatusIsStoredAsItsTextsEvent(t *testing.T) {
 	}
 	ev := rec.events[0]
 	want, _ := herald.ParseTextID(id)
-	if ev.Provider != "twilio" || ev.Key != "SM1:undelivered:30006" || ev.Kind != sms.EventSuspectNumber || ev.Text != want ||
+	if ev.Provider != "twilio" || ev.Key != "SM1:undelivered:30006" || ev.Kind != sms.EventSuspectNumber || ev.Message != want ||
 		ev.ProviderID != "SM1" || ev.Number != "+447700900123" || ev.ProviderStatus != "undelivered" || ev.Code != 30006 {
 		t.Errorf("stored %+v", ev)
 	}
@@ -92,7 +92,7 @@ func TestAStatusOfAMessageHeraldDidntNameIsStoredByItsSID(t *testing.T) {
 		}
 	}
 	for _, ev := range rec.events {
-		if ev.Text != (herald.TextID{}) || ev.ProviderID != "SM1" {
+		if ev.Message != (herald.TextID{}) || ev.ProviderID != "SM1" {
 			t.Errorf("stored %+v, want no text, the SID", ev)
 		}
 	}
@@ -169,7 +169,7 @@ func TestAnOptOutOrInIsStoredAndOtherRepliesArent(t *testing.T) {
 	}
 	for i, want := range []sms.EventKind{sms.EventOptedOut, sms.EventOptedOut, sms.EventOptedIn} {
 		ev := rec.events[i]
-		if ev.Kind != want || ev.Number != "+447700900123" || ev.ProviderID != "" || ev.Text != (herald.TextID{}) || ev.Provider != "twilio" {
+		if ev.Kind != want || ev.Number != "+447700900123" || ev.ProviderID != "" || ev.Message != (herald.TextID{}) || ev.Provider != "twilio" {
 			t.Errorf("event %d = %+v, want %s of the sender's number, naming no text", i, ev, want)
 		}
 	}

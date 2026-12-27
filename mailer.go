@@ -99,22 +99,22 @@ type MailerConfig struct {
 // from the send's answer, which is kept: an email isn't sent again for a hook's error.
 // Keep them to writes in the same database.
 type MailerHooks struct {
-	// OnEmailFailed is told of each email that fails for good.
-	OnEmailFailed func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
+	// OnFailed is told of each email that fails for good.
+	OnFailed func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
 
-	// OnEmailUnknown is told of each email sent whose answer was lost: the relay may have
+	// OnUnknown is told of each email sent whose answer was lost: the relay may have
 	// accepted it, so herald won't send it again. The relay's events, or its records,
 	// settle it.
-	OnEmailUnknown func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
+	OnUnknown func(ctx context.Context, tx pgx.Tx, e SettledEmail) error
 
-	// OnRelayHeld is told when the relay is first held after accepting an email: it
+	// OnProviderHeld is told when the relay is first held after accepting an email: it
 	// couldn't be reached, secured or logged in to. Every email waits, uncounted, until it
 	// can. It comes once a spell, so an application can alert whoever runs the relay.
-	OnRelayHeld func(ctx context.Context, tx pgx.Tx, r Relay) error
+	OnProviderHeld func(ctx context.Context, tx pgx.Tx, r Relay) error
 
-	// OnRelayRecovered is told when a held relay next accepts an email, ending the spell
-	// OnRelayHeld told of: the relay as it was in the spell.
-	OnRelayRecovered func(ctx context.Context, tx pgx.Tx, r Relay) error
+	// OnProviderRecovered is told when a held relay next accepts an email, ending the spell
+	// OnProviderHeld told of: the relay as it was in the spell.
+	OnProviderRecovered func(ctx context.Context, tx pgx.Tx, r Relay) error
 
 	// OnEventApplied is told of each event the relay sent of an email herald sent, once
 	// applied: what the email is now, and whether its address was suppressed for it. A

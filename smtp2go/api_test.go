@@ -191,7 +191,7 @@ func TestALookupReadsTheEmailsActivity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev.Kind != herald.EventHardBounce || ev.Key != webhook[0].Key || ev.Email != emailID || ev.Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) ||
+	if ev.Kind != herald.EventHardBounce || ev.Key != webhook[0].Key || ev.Message != emailID || ev.Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) ||
 		!ev.OccurredAt.Equal(webhook[0].OccurredAt) || !strings.Contains(string(ev.Payload), "hard-bounced") {
 		t.Errorf("bounce %+v, want the webhook's %+v", ev, webhook[0])
 	}

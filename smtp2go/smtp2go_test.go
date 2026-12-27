@@ -78,7 +78,7 @@ func TestAWebhookIsReadAsJSONOrForm(t *testing.T) {
 		}
 		ev := r.events[0]
 		want, _ := herald.ParseEmailID(id)
-		if ev.Provider != Provider || ev.Kind != herald.EventHardBounce || ev.Email != want ||
+		if ev.Provider != Provider || ev.Kind != herald.EventHardBounce || ev.Message != want ||
 			ev.Recipient != "Ada@Example.org" || ev.Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) ||
 			!ev.OccurredAt.Equal(time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)) || string(ev.Payload) != strings.Trim(body, "[]") {
 			t.Errorf("%s: %+v", name, ev)

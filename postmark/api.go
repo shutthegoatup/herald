@@ -230,7 +230,7 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 				return herald.LookedUp{}, err
 			}
 			ev := herald.EmailEvent{
-				Provider: Provider, Key: deliveryKey(msg, me.Recipient), Kind: herald.EventDelivered, Email: e.ID,
+				Provider: Provider, Key: deliveryKey(msg, me.Recipient), Kind: herald.EventDelivered, Message: e.ID,
 				Recipient: me.Recipient, Detail: me.Details.DeliveryMessage, OccurredAt: parseTime(me.ReceivedAt), Payload: payload,
 			}
 			ev.Status, _ = email.ReplyStatus(me.Details.DeliveryMessage)
@@ -244,7 +244,7 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 				return herald.LookedUp{}, err
 			}
 			if ok {
-				ev.Email = e.ID
+				ev.Message = e.ID
 				got.Events = append(got.Events, ev)
 			}
 		}
