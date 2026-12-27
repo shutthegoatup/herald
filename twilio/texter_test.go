@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -141,5 +143,72 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 	}
 	if x, _ := texter.GetText(t.Context(), "acme", next); x.State != herald.TextFailed || x.Failure != herald.TextFailureSuppressed {
 		t.Errorf("a text after STOP = %+v, want suppressed unsent", x)
+	}
+}
+
+// TestTwilioLookupSettlesATextWhoseAnswerWasLost sends a text whose answer from a fake
+// Twilio is lost, and sweeps: the API finds it among the number's messages, and the text is
+// accepted as Twilio's and settled by its status.
+func TestTwilioLookupSettlesATextWhoseAnswerWasLost(t *testing.T) {
+	t.Parallel()
+	pool := heraldtest.Pool(t)
+	var mu sync.Mutex
+	now := time.Now().UTC().Truncate(time.Second)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	const to, body = "+447700900123", "Your code is 123456"
+	created := now.Add(2 * time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprintf(w, `{"messages":[%s],"next_page_uri":null}`, messageJSON("SM42", to, body, "delivered", "", created))
+	}))
+	t.Cleanup(srv.Close)
+	sender, err := NewSender(Config{AccountSID: "AC1", Username: "SK1", Password: "x", From: "+15005550006", StatusCallback: statusURL, URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := NewAPI(APIConfig{AccountSID: "AC1", Username: "SK1", Password: "x", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sends, events := &runs{}, &runs{}
+	texter, err := herald.NewTexter(pool, herald.TexterConfig{
+		Schema: heraldtest.Schema(t, "herald_twilio"), Queue: sends, EventQueue: events, Sender: sender, Lookup: api,
+		LookupAfter: []time.Duration{time.Hour}, Logger: quiet, Now: clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := texter.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	id, err := texter.Send(t.Context(), "acme", sms.Message{To: to, Body: body}, herald.TextOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := texter.Attempt(t.Context(), sends.last()); err != nil {
+		t.Fatal(err)
+	}
+	if x, _ := texter.GetText(t.Context(), "acme", id); x.State != herald.TextUnknown {
+		t.Fatalf("a send answered 502 = %s, want unknown", x.State)
+	}
+	mu.Lock()
+	now = now.Add(time.Hour)
+	mu.Unlock()
+	swept, err := texter.Sweep(t.Context(), 0)
+	if err != nil || swept.Accepted != 1 || swept.Events != 1 {
+		t.Fatalf("Sweep = %+v, %v; want it accepted, with its status", swept, err)
+	}
+	if _, err := texter.EventApplier().Attempt(t.Context(), events.last()); err != nil {
+		t.Fatal(err)
+	}
+	if x, _ := texter.GetText(t.Context(), "acme", id); x.State != herald.TextDelivered || x.ProviderID != "SM42" || len(sends.ids) != 1 {
+		t.Errorf("text = %+v after %d sends; want delivered as SM42, sent once", x, len(sends.ids))
 	}
 }

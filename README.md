@@ -70,8 +70,9 @@ Status: v0.x. The API may change in a minor release until v1.
   drover and River, as `heralddrover.NewText` and `heraldriver.NewText`, each with its
   events' queue; both pass the same conformance suite. `Texter.Sweep` asks a `TextLookup`
   about texts whose callbacks never came, accepting an unknown one the provider has, and
-  stops on `ErrProviderBusy`; `Texter.Prune` deletes old texts and events. Twilio's lookup
-  is still to come.
+  stops on `ErrProviderBusy`; `Texter.Prune` deletes old texts and events. `twilio.API`
+  is that lookup for Twilio: by the message's SID, or for an unknown text by the one
+  message to its number with its body made within minutes of it.
 
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.
