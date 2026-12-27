@@ -46,17 +46,28 @@ type End struct {
 type Lookups[C, E any] interface {
 	// Claim claims the message whose lookup is longest due; ok is false when none is.
 	Claim(ctx context.Context) (c Claim[C], ok bool, err error)
-	// Look asks the provider whether it has the message, and its events of it.
-	Look(ctx context.Context, c Claim[C]) (found bool, events []E, err error)
+	// Look asks the provider whether it has the message, under what id, and its events
+	// of it.
+	Look(ctx context.Context, c Claim[C]) (found Found, events []E, err error)
 	// LookFailed is told of a lookup that failed while ctx hadn't ended.
 	LookFailed(ctx context.Context, c Claim[C], err error)
 	// Store records an event the provider holds. invalid is one that can't be stored as it
 	// is, which the lookup fails on; err is herald's failure to store it.
 	Store(ctx context.Context, c Claim[C], e E) (stored bool, invalid, err error)
-	// AcceptUnknown accepts the unknown message, and says whether it did.
-	AcceptUnknown(ctx context.Context, c Claim[C]) (bool, error)
+	// AcceptUnknown accepts the unknown message the provider has, and says whether it did.
+	AcceptUnknown(ctx context.Context, c Claim[C], found Found) (bool, error)
 	End(ctx context.Context, c Claim[C], end End) error
 }
+
+// Found is whether the provider has a message, and its id for it, if it gave one.
+type Found struct {
+	Yes        bool
+	ProviderID string
+}
+
+// ErrProviderBusy is a lookup the provider refused for its rate: the sweep stops, giving
+// the message back uncounted, rather than ask of the rest.
+var ErrProviderBusy = errors.New("herald: the provider is limiting the lookups' rate")
 
 // Swept is what a sweep did.
 type Swept struct {
@@ -95,6 +106,9 @@ func Sweep[C, E any](ctx context.Context, l Lookups[C, E], after []time.Duration
 		swept.LookedUp++
 		if err := sweepOne(ctx, l, after, c, &swept); err != nil {
 			errs = append(errs, err)
+			if errors.Is(err, ErrProviderBusy) {
+				break
+			}
 		}
 	}
 	return swept, errors.Join(errs...)
@@ -121,6 +135,10 @@ func sweepOne[C, E any](ctx context.Context, l Lookups[C, E], after []time.Durat
 		return errors.Join(cause, l.End(context.WithoutCancel(ctx), c, End{Failures: c.Failures, LookupAt: &t}))
 	}
 	found, events, err := l.Look(ctx, c)
+	if errors.Is(err, ErrProviderBusy) && ctx.Err() == nil {
+		swept.Failed++
+		return giveBack(err)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			l.LookFailed(ctx, c, err)
@@ -139,8 +157,8 @@ func sweepOne[C, E any](ctx context.Context, l Lookups[C, E], after []time.Durat
 			swept.Events++
 		}
 	}
-	if found && c.Unknown {
-		accepted, err := l.AcceptUnknown(ctx, c)
+	if found.Yes && c.Unknown {
+		accepted, err := l.AcceptUnknown(ctx, c, found)
 		if err != nil {
 			return giveBack(err)
 		}

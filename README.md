@@ -68,7 +68,10 @@ Status: v0.x. The API may change in a minor release until v1.
   a number that opted out, can't take texts, or was suspect three times in a week; an
   opt-out is cleared only by the recipient's opt-in, as no provider API lifts one. It runs on
   drover and River, as `heralddrover.NewText` and `heraldriver.NewText`, each with its
-  events' queue; both pass the same conformance suite. Its sweep is still to come.
+  events' queue; both pass the same conformance suite. `Texter.Sweep` asks a `TextLookup`
+  about texts whose callbacks never came, accepting an unknown one the provider has, and
+  stops on `ErrProviderBusy`; `Texter.Prune` deletes old texts and events. Twilio's lookup
+  is still to come.
 
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.
