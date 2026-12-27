@@ -298,6 +298,24 @@ func TestAnEventSentAgainIsStoredOnce(t *testing.T) {
 	}
 }
 
+func TestAnEventWhoseRunCantBeQueuedIsntStored(t *testing.T) {
+	t.Parallel()
+	mt := newMailer(t, MailerConfig{})
+	ev := event(mt.accepted(t, "ada@example.org"), "ada@example.org", EventDelivered, "")
+	mt.events.mu.Lock()
+	mt.events.fail = errors.New("queue down")
+	mt.events.mu.Unlock()
+	if stored, err := mt.RecordEvent(t.Context(), ev); err == nil || stored {
+		t.Fatalf("record with the queue down: %v, %v; want an error and not stored", stored, err)
+	}
+	mt.events.mu.Lock()
+	mt.events.fail = nil
+	mt.events.mu.Unlock()
+	if stored, err := mt.RecordEvent(t.Context(), ev); err != nil || !stored {
+		t.Errorf("record once the queue is back: %v, %v; want stored, as the first was rolled back", stored, err)
+	}
+}
+
 func TestAnEventSettlesAnUnknownEmail(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {

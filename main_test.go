@@ -154,11 +154,16 @@ func newSchemaClient(t testing.TB, cfg Config) *Client {
 type fakeQueue struct {
 	mu   sync.Mutex
 	runs []Run
+	// fail, if set, is every Enqueue's error.
+	fail error
 }
 
 func (q *fakeQueue) Enqueue(_ context.Context, _ pgx.Tx, runs []Run) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.fail != nil {
+		return q.fail
+	}
 	q.runs = append(q.runs, runs...)
 	return nil
 }
