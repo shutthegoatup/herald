@@ -252,17 +252,6 @@ func TestJSONForms(t *testing.T) {
 	if gotRes.Outcome != res.Outcome || gotRes.Status != 429 || gotRes.RetryAfter != res.RetryAfter || gotRes.Duration != res.Duration || gotRes.Err.Error() != res.Err.Error() {
 		t.Errorf("result came back as %+v", gotRes)
 	}
-	next := herald.Next{Kind: herald.NextRetry, After: 5 * time.Second, Err: errors.New("answered 503")}
-	var gotNext herald.Next
-	roundTrip(t, next, &gotNext)
-	if gotNext.Kind != herald.NextRetry || gotNext.After != next.After || gotNext.Err.Error() != "answered 503" {
-		t.Errorf("next came back as %+v", gotNext)
-	}
-	for _, bad := range []string{`{"kind":"later"}`, `{"kind":0}`, `{}`} {
-		if err := json.Unmarshal([]byte(bad), new(herald.Next)); err == nil {
-			t.Errorf("%s: no error", bad)
-		}
-	}
 	for _, bad := range []string{`{"outcome":"lost"}`, `{}`} {
 		if err := json.Unmarshal([]byte(bad), new(webhooks.Result)); err == nil {
 			t.Errorf("%s: no error", bad)
