@@ -117,7 +117,7 @@ func TestLookupTextFailsOnTwilioErrors(t *testing.T) {
 func listing(t *testing.T, next string, ms ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		if r.URL.Path != "/2010-04-01/Accounts/AC1/Messages.json" || q.Get("To") != "+447700900123" || q.Get("DateSent>") != "2030-01-01" {
+		if r.URL.Path != "/2010-04-01/Accounts/AC1/Messages.json" || q.Get("To") != "+447700900123" || q.Get("DateSent>") != "2030-01-01T11:50:00Z" {
 			t.Errorf("listed %s", r.URL)
 		}
 		fmt.Fprintf(w, `{"messages":[%s],"next_page_uri":%q}`, strings.Join(ms, ","), next)
@@ -177,12 +177,12 @@ func TestNewAPINeedsTheAccount(t *testing.T) {
 	}
 }
 
-func TestLookupTextListsFromTheDayBeforeJustAfterMidnight(t *testing.T) {
+func TestLookupTextListsFromShortlyBeforeTheTextInUTC(t *testing.T) {
 	t.Parallel()
-	at := time.Date(2030, 1, 2, 0, 5, 0, 0, time.UTC)
+	at := time.Date(2030, 1, 2, 1, 5, 0, 0, time.FixedZone("CET", 3600))
 	a := newAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("DateSent>"); got != "2030-01-01" {
-			t.Errorf("listed from %q, want the day before, 2030-01-01", got)
+		if got := r.URL.Query().Get("DateSent>"); got != "2030-01-01T23:55:00Z" {
+			t.Errorf("listed from %q, want 2030-01-01T23:55:00Z", got)
 		}
 		fmt.Fprintf(w, `{"messages":[%s]}`, messageJSON("SM1", "+447700900123", "hi", "delivered", "", at.Add(-time.Minute)))
 	})
