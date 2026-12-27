@@ -56,6 +56,7 @@ func (s *scriptedTexts) sends() []sms.Message {
 }
 
 type texterLog struct {
+	applied         []AppliedTextEvent
 	mu              sync.Mutex
 	failed, unknown []SettledText
 	held, recovered []ProviderHold
@@ -81,6 +82,12 @@ func (l *texterLog) hooks() TexterHooks {
 	return TexterHooks{
 		OnTextFailed: add(&l.failed), OnTextUnknown: add(&l.unknown),
 		OnProviderHeld: addProvider(&l.held), OnProviderRecovered: addProvider(&l.recovered),
+		OnEventApplied: func(_ context.Context, _ pgx.Tx, a AppliedTextEvent) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.applied = append(l.applied, a)
+			return nil
+		},
 	}
 }
 
@@ -93,6 +100,7 @@ func (l *texterLog) counts() (failed, unknown, held, recovered int) {
 type texterTest struct {
 	*Texter
 	queue  *fakeQueue
+	events *fakeQueue
 	sender *scriptedTexts
 	clock  *testClock
 	log    *texterLog
@@ -101,11 +109,11 @@ type texterTest struct {
 func newTexter(t testing.TB, cfg TexterConfig) texterTest {
 	t.Helper()
 	p := pool(t)
-	tt := texterTest{queue: &fakeQueue{}, sender: &scriptedTexts{}, clock: &testClock{now: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}, log: &texterLog{}}
+	tt := texterTest{queue: &fakeQueue{}, events: &fakeQueue{}, sender: &scriptedTexts{}, clock: &testClock{now: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}, log: &texterLog{}}
 	if cfg.Schema == "" {
 		cfg.Schema = fmt.Sprintf("herald_test_%x", rand.Uint64())
 	}
-	cfg.Queue, cfg.Now, cfg.Logger, cfg.Sender, cfg.Hooks = tt.queue, tt.clock.Now, quiet, tt.sender, tt.log.hooks()
+	cfg.Queue, cfg.EventQueue, cfg.Now, cfg.Logger, cfg.Sender, cfg.Hooks = tt.queue, tt.events, tt.clock.Now, quiet, tt.sender, tt.log.hooks()
 	x, err := NewTexter(p, cfg)
 	if err != nil {
 		t.Fatal(err)

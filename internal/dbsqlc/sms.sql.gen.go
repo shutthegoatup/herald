@@ -57,6 +57,48 @@ func (q *Queries) AbandonSMS(ctx context.Context, db DBTX, arg AbandonSMSParams)
 	return i, err
 }
 
+const abandonSMSEvent = `-- name: AbandonSMSEvent :exec
+UPDATE /* TEMPLATE: schema */sms_event
+SET applied_at = coalesce($1::timestamptz, statement_timestamp()), result = 'abandoned'
+WHERE run_id = $2 AND applied_at IS NULL
+`
+
+type AbandonSMSEventParams struct {
+	Now   *time.Time
+	RunID uuid.UUID
+}
+
+func (q *Queries) AbandonSMSEvent(ctx context.Context, db DBTX, arg AbandonSMSEventParams) error {
+	_, err := db.Exec(ctx, abandonSMSEvent, arg.Now, arg.RunID)
+	return err
+}
+
+const applySMSEvent = `-- name: ApplySMSEvent :exec
+UPDATE /* TEMPLATE: schema */sms_event
+SET sms_id = coalesce(sms_id, $1), counts = $2, applied_at = $3::timestamptz,
+    result = $4::/* TEMPLATE: schema */sms_event_result
+WHERE id = $5
+`
+
+type ApplySMSEventParams struct {
+	SmsID  *uuid.UUID
+	Counts bool
+	Now    time.Time
+	Result SmsEventResult
+	ID     uuid.UUID
+}
+
+func (q *Queries) ApplySMSEvent(ctx context.Context, db DBTX, arg ApplySMSEventParams) error {
+	_, err := db.Exec(ctx, applySMSEvent,
+		arg.SmsID,
+		arg.Counts,
+		arg.Now,
+		arg.Result,
+		arg.ID,
+	)
+	return err
+}
+
 const clearSMSSending = `-- name: ClearSMSSending :exec
 UPDATE /* TEMPLATE: schema */sms SET
     sending_at = NULL,
@@ -90,6 +132,23 @@ func (q *Queries) ClearSMSSending(ctx context.Context, db DBTX, arg ClearSMSSend
 		arg.ID,
 	)
 	return err
+}
+
+const clearSMSSuppression = `-- name: ClearSMSSuppression :execrows
+DELETE FROM /* TEMPLATE: schema */sms_suppression WHERE number = $1 AND reason = $2
+`
+
+type ClearSMSSuppressionParams struct {
+	Number string
+	Reason SmsSuppressionReason
+}
+
+func (q *Queries) ClearSMSSuppression(ctx context.Context, db DBTX, arg ClearSMSSuppressionParams) (int64, error) {
+	result, err := db.Exec(ctx, clearSMSSuppression, arg.Number, arg.Reason)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getSMS = `-- name: GetSMS :one
@@ -226,6 +285,245 @@ func (q *Queries) InsertSMS(ctx context.Context, db DBTX, arg InsertSMSParams) e
 	return err
 }
 
+const insertSMSEvent = `-- name: InsertSMSEvent :one
+WITH i AS (
+    INSERT INTO /* TEMPLATE: schema */sms_event
+        (id, provider, key, kind, sms_id, recipient, provider_id, status, code, detail, occurred_at, payload, run_id, received_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11, $12, $13,
+        coalesce($14::timestamptz, statement_timestamp()))
+    ON CONFLICT (provider, key) DO NOTHING
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM i)::boolean AS stored
+`
+
+type InsertSMSEventParams struct {
+	ID         uuid.UUID
+	Provider   string
+	Key        string
+	Kind       SmsEventKind
+	SmsID      *uuid.UUID
+	Recipient  string
+	ProviderID *string
+	Status     string
+	Code       *int32
+	Detail     string
+	OccurredAt *time.Time
+	Payload    []byte
+	RunID      uuid.UUID
+	Now        *time.Time
+}
+
+// Stores the event, unless the provider sent it before. Returns whether it is new.
+func (q *Queries) InsertSMSEvent(ctx context.Context, db DBTX, arg InsertSMSEventParams) (bool, error) {
+	row := db.QueryRow(ctx, insertSMSEvent,
+		arg.ID,
+		arg.Provider,
+		arg.Key,
+		arg.Kind,
+		arg.SmsID,
+		arg.Recipient,
+		arg.ProviderID,
+		arg.Status,
+		arg.Code,
+		arg.Detail,
+		arg.OccurredAt,
+		arg.Payload,
+		arg.RunID,
+		arg.Now,
+	)
+	var stored bool
+	err := row.Scan(&stored)
+	return stored, err
+}
+
+const listSMSEvents = `-- name: ListSMSEvents :many
+SELECT v.id, v.provider, v.kind, v.recipient, v.provider_id, v.status, v.code, v.detail, v.occurred_at,
+    v.payload, v.received_at, v.applied_at, v.result
+FROM /* TEMPLATE: schema */sms_event AS v
+JOIN /* TEMPLATE: schema */sms AS s ON s.id = v.sms_id
+WHERE s.tenant = $1 AND s.id = $2
+ORDER BY v.received_at, v.id
+`
+
+type ListSMSEventsParams struct {
+	Tenant string
+	ID     uuid.UUID
+}
+
+type ListSMSEventsRow struct {
+	ID         uuid.UUID
+	Provider   string
+	Kind       SmsEventKind
+	Recipient  string
+	ProviderID *string
+	Status     string
+	Code       *int32
+	Detail     string
+	OccurredAt *time.Time
+	Payload    []byte
+	ReceivedAt time.Time
+	AppliedAt  *time.Time
+	Result     *SmsEventResult
+}
+
+// The tenant's text's events, in the order they came.
+func (q *Queries) ListSMSEvents(ctx context.Context, db DBTX, arg ListSMSEventsParams) ([]ListSMSEventsRow, error) {
+	rows, err := db.Query(ctx, listSMSEvents, arg.Tenant, arg.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSMSEventsRow
+	for rows.Next() {
+		var i ListSMSEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Provider,
+			&i.Kind,
+			&i.Recipient,
+			&i.ProviderID,
+			&i.Status,
+			&i.Code,
+			&i.Detail,
+			&i.OccurredAt,
+			&i.Payload,
+			&i.ReceivedAt,
+			&i.AppliedAt,
+			&i.Result,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockSMSByProviderID = `-- name: LockSMSByProviderID :one
+SELECT id, tenant, recipient, state, sending_at, accepted_at, provider_id
+FROM /* TEMPLATE: schema */sms
+WHERE provider_id = $1
+FOR UPDATE
+`
+
+type LockSMSByProviderIDRow struct {
+	ID         uuid.UUID
+	Tenant     string
+	Recipient  string
+	State      SmsState
+	SendingAt  *time.Time
+	AcceptedAt *time.Time
+	ProviderID *string
+}
+
+func (q *Queries) LockSMSByProviderID(ctx context.Context, db DBTX, providerID *string) (LockSMSByProviderIDRow, error) {
+	row := db.QueryRow(ctx, lockSMSByProviderID, providerID)
+	var i LockSMSByProviderIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.Tenant,
+		&i.Recipient,
+		&i.State,
+		&i.SendingAt,
+		&i.AcceptedAt,
+		&i.ProviderID,
+	)
+	return i, err
+}
+
+const lockSMSEvent = `-- name: LockSMSEvent :one
+SELECT id, provider, kind, sms_id, recipient, provider_id, status, code, detail, received_at,
+    coalesce($1::timestamptz, statement_timestamp())::timestamptz AS now
+FROM /* TEMPLATE: schema */sms_event
+WHERE run_id = $2 AND applied_at IS NULL
+FOR UPDATE
+`
+
+type LockSMSEventParams struct {
+	Now   *time.Time
+	RunID uuid.UUID
+}
+
+type LockSMSEventRow struct {
+	ID         uuid.UUID
+	Provider   string
+	Kind       SmsEventKind
+	SmsID      *uuid.UUID
+	Recipient  string
+	ProviderID *string
+	Status     string
+	Code       *int32
+	Detail     string
+	ReceivedAt time.Time
+	Now        time.Time
+}
+
+func (q *Queries) LockSMSEvent(ctx context.Context, db DBTX, arg LockSMSEventParams) (LockSMSEventRow, error) {
+	row := db.QueryRow(ctx, lockSMSEvent, arg.Now, arg.RunID)
+	var i LockSMSEventRow
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.Kind,
+		&i.SmsID,
+		&i.Recipient,
+		&i.ProviderID,
+		&i.Status,
+		&i.Code,
+		&i.Detail,
+		&i.ReceivedAt,
+		&i.Now,
+	)
+	return i, err
+}
+
+const lockSMSForEvent = `-- name: LockSMSForEvent :one
+SELECT id, tenant, recipient, state, sending_at, accepted_at, provider_id
+FROM /* TEMPLATE: schema */sms
+WHERE id = $1
+FOR UPDATE
+`
+
+type LockSMSForEventRow struct {
+	ID         uuid.UUID
+	Tenant     string
+	Recipient  string
+	State      SmsState
+	SendingAt  *time.Time
+	AcceptedAt *time.Time
+	ProviderID *string
+}
+
+func (q *Queries) LockSMSForEvent(ctx context.Context, db DBTX, id uuid.UUID) (LockSMSForEventRow, error) {
+	row := db.QueryRow(ctx, lockSMSForEvent, id)
+	var i LockSMSForEventRow
+	err := row.Scan(
+		&i.ID,
+		&i.Tenant,
+		&i.Recipient,
+		&i.State,
+		&i.SendingAt,
+		&i.AcceptedAt,
+		&i.ProviderID,
+	)
+	return i, err
+}
+
+const lockSMSNumber = `-- name: LockSMSNumber :exec
+SELECT pg_advisory_xact_lock(hashtextextended('herald.sms_number:' || $1::text, 0))
+`
+
+// Holds the number for the transaction, so the events of its texts count and suppress it
+// one at a time.
+func (q *Queries) LockSMSNumber(ctx context.Context, db DBTX, number string) error {
+	_, err := db.Exec(ctx, lockSMSNumber, number)
+	return err
+}
+
 const lockSMSSent = `-- name: LockSMSSent :one
 WITH clock AS (
     SELECT coalesce($3::timestamptz, statement_timestamp()) AS now
@@ -343,6 +641,54 @@ func (q *Queries) MarkSMSSending(ctx context.Context, db DBTX, arg MarkSMSSendin
 	return err
 }
 
+const newerSMSOpt = `-- name: NewerSMSOpt :one
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */sms_event AS v
+    WHERE v.recipient = $1 AND v.result = 'applied' AND v.kind = $2
+        AND v.received_at > $3
+)::boolean AS newer
+`
+
+type NewerSMSOptParams struct {
+	Recipient  string
+	Kind       SmsEventKind
+	ReceivedAt time.Time
+}
+
+// Whether the number opted the other way after this event came: opt-outs and opt-ins carry
+// no time of their own, so the order they came in stands.
+func (q *Queries) NewerSMSOpt(ctx context.Context, db DBTX, arg NewerSMSOptParams) (bool, error) {
+	row := db.QueryRow(ctx, newerSMSOpt, arg.Recipient, arg.Kind, arg.ReceivedAt)
+	var newer bool
+	err := row.Scan(&newer)
+	return newer, err
+}
+
+const queuedSMSEventRuns = `-- name: QueuedSMSEventRuns :many
+SELECT run_id FROM /* TEMPLATE: schema */sms_event
+WHERE run_id = ANY($1::uuid[]) AND applied_at IS NULL
+`
+
+func (q *Queries) QueuedSMSEventRuns(ctx context.Context, db DBTX, runs []uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, queuedSMSEventRuns, runs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var run_id uuid.UUID
+		if err := rows.Scan(&run_id); err != nil {
+			return nil, err
+		}
+		items = append(items, run_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const queuedSMSRuns = `-- name: QueuedSMSRuns :many
 SELECT run_id FROM /* TEMPLATE: schema */sms
 WHERE run_id = ANY($1::uuid[]) AND state = 'queued'
@@ -413,6 +759,25 @@ func (q *Queries) SMSProviderAccepted(ctx context.Context, db DBTX) ([]SMSProvid
 	return items, nil
 }
 
+const sMSProviderIDTaken = `-- name: SMSProviderIDTaken :one
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */sms WHERE provider_id = $1 AND id <> $2
+)::boolean AS taken
+`
+
+type SMSProviderIDTakenParams struct {
+	ProviderID *string
+	ID         uuid.UUID
+}
+
+// Whether another text holds the provider's id.
+func (q *Queries) SMSProviderIDTaken(ctx context.Context, db DBTX, arg SMSProviderIDTakenParams) (bool, error) {
+	row := db.QueryRow(ctx, sMSProviderIDTaken, arg.ProviderID, arg.ID)
+	var taken bool
+	err := row.Scan(&taken)
+	return taken, err
+}
+
 const sMSProviderState = `-- name: SMSProviderState :one
 SELECT held_until, holds, held_since, last_error FROM /* TEMPLATE: schema */sms_provider WHERE id
 `
@@ -434,6 +799,39 @@ func (q *Queries) SMSProviderState(ctx context.Context, db DBTX) (SMSProviderSta
 		&i.LastError,
 	)
 	return i, err
+}
+
+const sMSSuppressions = `-- name: SMSSuppressions :many
+SELECT number, reason, sms_id, detail, created_at
+FROM /* TEMPLATE: schema */sms_suppression
+WHERE number = $1
+ORDER BY created_at, reason
+`
+
+func (q *Queries) SMSSuppressions(ctx context.Context, db DBTX, number string) ([]SmsSuppression, error) {
+	rows, err := db.Query(ctx, sMSSuppressions, number)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SmsSuppression
+	for rows.Next() {
+		var i SmsSuppression
+		if err := rows.Scan(
+			&i.Number,
+			&i.Reason,
+			&i.SmsID,
+			&i.Detail,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const settleSMS = `-- name: SettleSMS :exec
@@ -489,6 +887,41 @@ func (q *Queries) SettleSMS(ctx context.Context, db DBTX, arg SettleSMSParams) e
 	return err
 }
 
+const settleSMSByEvent = `-- name: SettleSMSByEvent :exec
+UPDATE /* TEMPLATE: schema */sms SET
+    state = $1::/* TEMPLATE: schema */sms_state,
+    undelivered = $2,
+    -- An unknown text the provider has news of was accepted, under the id it names.
+    provider_id = coalesce(provider_id, $3),
+    sending_at = NULL,
+    answer = NULL,
+    accepted_at = coalesce(accepted_at, $4),
+    -- A final word ends the lookups; one that isn't keeps them.
+    lookup_at = CASE WHEN $1::/* TEMPLATE: schema */sms_state IN ('delivered', 'undelivered') THEN NULL
+        ELSE lookup_at END,
+    updated_at = $4
+WHERE id = $5
+`
+
+type SettleSMSByEventParams struct {
+	State       SmsState
+	Undelivered *SmsEventKind
+	ProviderID  *string
+	Now         time.Time
+	ID          uuid.UUID
+}
+
+func (q *Queries) SettleSMSByEvent(ctx context.Context, db DBTX, arg SettleSMSByEventParams) error {
+	_, err := db.Exec(ctx, settleSMSByEvent,
+		arg.State,
+		arg.Undelivered,
+		arg.ProviderID,
+		arg.Now,
+		arg.ID,
+	)
+	return err
+}
+
 const storeSMSAnswer = `-- name: StoreSMSAnswer :exec
 UPDATE /* TEMPLATE: schema */sms SET answer = $1 WHERE id = $2 AND sending_at = $3
 `
@@ -531,4 +964,56 @@ func (q *Queries) SuppressSMSNumber(ctx context.Context, db DBTX, arg SuppressSM
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const suspectSMSNumbers = `-- name: SuspectSMSNumbers :one
+SELECT count(DISTINCT e.sms_id)::integer
+FROM /* TEMPLATE: schema */sms_event AS e
+WHERE e.recipient = $1 AND e.kind = 'suspect_number' AND e.counts AND e.sms_id <> $2
+    AND e.received_at > $3
+    AND e.received_at > coalesce((
+        SELECT max(l.received_at) FROM /* TEMPLATE: schema */sms_event AS l
+        WHERE l.recipient = $1 AND l.kind = 'delivered' AND l.result = 'applied'
+    ), '-infinity')
+`
+
+type SuspectSMSNumbersParams struct {
+	Recipient string
+	SmsID     *uuid.UUID
+	Since     time.Time
+}
+
+// How many texts to the number, other than this one, were suspect in the window, since it
+// last had one delivered.
+func (q *Queries) SuspectSMSNumbers(ctx context.Context, db DBTX, arg SuspectSMSNumbersParams) (int32, error) {
+	row := db.QueryRow(ctx, suspectSMSNumbers, arg.Recipient, arg.SmsID, arg.Since)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const unsuppressSMSNumber = `-- name: UnsuppressSMSNumber :one
+WITH s AS (
+    SELECT o.reason FROM /* TEMPLATE: schema */sms_suppression AS o WHERE o.number = $1
+), d AS (
+    DELETE FROM /* TEMPLATE: schema */sms_suppression AS x
+    WHERE x.number = $1 AND NOT EXISTS (SELECT 1 FROM s WHERE s.reason = 'opted_out')
+    RETURNING x.reason
+)
+SELECT
+    EXISTS (SELECT 1 FROM s WHERE s.reason = 'opted_out') AS opted_out,
+    EXISTS (SELECT 1 FROM d) AS cleared
+`
+
+type UnsuppressSMSNumberRow struct {
+	OptedOut bool
+	Cleared  bool
+}
+
+// Clears the number's suppressions, unless one is its opt-out: then none is cleared.
+func (q *Queries) UnsuppressSMSNumber(ctx context.Context, db DBTX, number string) (UnsuppressSMSNumberRow, error) {
+	row := db.QueryRow(ctx, unsuppressSMSNumber, number)
+	var i UnsuppressSMSNumberRow
+	err := row.Scan(&i.OptedOut, &i.Cleared)
+	return i, err
 }
