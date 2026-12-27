@@ -54,8 +54,9 @@ while IFS= read -r -d '' commit; do
 done < <(git log --first-parent --reverse --format='%s%n%b%x00' "$range" -- "${paths[@]}")
 
 schema=
-if [ -z "$module" ] && [ -n "$last" ] && ! git diff --quiet "$last" "$target" -- migrations/; then
-  schema='This release changes the schema: run `Client.Migrate`, or apply `Client.Migrations` with your own tooling.'
+# The migrations were once in migrations/: a file only moved from there changes nothing.
+if [ -z "$module" ] && [ -n "$last" ] && [ -n "$(git diff --name-only -M100% --diff-filter=r "$last" "$target" -- migrations/ internal/store/migrations/)" ]; then
+  schema='This release changes the schema: run `Migrate`, or apply `Migrations` with your own tooling.'
 fi
 
 if [ -n "$breaking" ]; then

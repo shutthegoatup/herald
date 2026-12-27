@@ -94,7 +94,8 @@ const maxListed = 1000
 // would have told it, with the same key. A message Twilio hasn't sent yet is found only on
 // a later lookup, and one it failed without sending, or whose body a Messaging Service's
 // Smart Encoding or Link Shortening changed, or redaction emptied, isn't found that way at
-// all: the text stays unknown. Twilio limiting the requests' rate is an error wrapping herald.ErrProviderBusy.
+// all: the text stays unknown. Twilio limiting the requests' rate is an error
+// wrapping herald.ErrProviderBusy.
 func (a *API) LookupText(ctx context.Context, t sms.SentMessage) (sms.LookedUp, error) {
 	if t.ProviderID != "" {
 		var m message

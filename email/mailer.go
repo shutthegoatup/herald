@@ -31,8 +31,8 @@ type ProviderSuppressions interface {
 
 // MailerConfig configures a Mailer. Queue and Sender are required.
 type MailerConfig struct {
-	// Schema holds herald's tables, as publisher.Config.Schema. Default "herald". A schema holds one
-	// Mailer's emails, sent through one relay.
+	// Schema holds herald's tables, as publisher.Config.Schema. Default "herald". A
+	// schema holds one Mailer's emails, sent through one relay.
 	Schema string
 
 	// Queue runs the Mailer's sends. It must be on herald's database, so that an email

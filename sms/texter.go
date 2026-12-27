@@ -23,12 +23,13 @@ type Sender interface {
 
 // TexterConfig configures a Texter. Queue and Sender are required.
 type TexterConfig struct {
-	// Schema holds herald's tables, as publisher.Config.Schema. Default "herald". A schema holds one
-	// Texter's texts, sent through one provider.
+	// Schema holds herald's tables, as publisher.Config.Schema. Default "herald". A
+	// schema holds one Texter's texts, sent through one provider.
 	Schema string
 
 	// Queue runs the Texter's sends. It must be on herald's database, so that a text and its
-	// run commit together, and not a publisher.Client's or an email.Mailer's: each has its own runs.
+	// run commit together, and not a publisher.Client's or an email.Mailer's: each has its
+	// own runs.
 	Queue herald.Queue
 
 	// Sender sends each text to the provider. Required.
@@ -73,8 +74,8 @@ type TexterConfig struct {
 }
 
 // TexterHooks let the application act on what came of its texts, each in the transaction
-// that records it, as email.MailerHooks: an error rolls it back, and the record is made again from
-// the send's answer, which is kept.
+// that records it, as email.MailerHooks: an error rolls it back, and the record is made
+// again from the send's answer, which is kept.
 type TexterHooks struct {
 	// OnFailed is told of each text that fails for good.
 	OnFailed func(ctx context.Context, tx pgx.Tx, t SettledMessage) error

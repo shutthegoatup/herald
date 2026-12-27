@@ -306,9 +306,9 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error
 }
 
 // Register adds the workers that run d's attempts and the sweep. d is what the queue was
-// made for: a *publisher.Client, or publisher.Via one in another process; an *email.Mailer or a
-// *sms.Texter; or the EventApplier of either. Every River client that is started on herald's database must have them,
-// and SweepJob among its periodic jobs: River's rescuer and periodic jobs run on whichever
+// made for: a *publisher.Client, or publisher.Via one in another process; an *email.Mailer or an
+// *sms.Texter; or the EventApplier of either. Every River client that is started on
+// herald's database must have them, and SweepJob among its periodic jobs: River's rescuer and periodic jobs run on whichever
 // client is elected leader, and its rescuer discards a stuck job whose kind the leader
 // can't work.
 func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
