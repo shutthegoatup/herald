@@ -233,6 +233,28 @@ func TestFailedLookupsInARowWaitLonger(t *testing.T) {
 	}
 }
 
+func TestASweepGoesOnPastAnEmailItCantSettle(t *testing.T) {
+	t.Parallel()
+	lookup := &fakeLookup{}
+	mt := newMailer(t, MailerConfig{Lookup: lookup})
+	// The email that can't be settled is due first.
+	bad := mt.accepted(t, "ada@example.org")
+	mt.clock.Advance(time.Second)
+	good := mt.accepted(t, "grace@example.org")
+	lookup.answers = map[EmailID]LookedUp{
+		bad:  {Found: true, Events: []EmailEvent{{Provider: "test", Key: "bad"}}},
+		good: {Found: true, Events: []EmailEvent{event(good, "grace@example.org", EventDelivered, "")}},
+	}
+	mt.clock.Advance(time.Hour)
+	s, err := mt.Sweep(t.Context(), 100)
+	if !errors.Is(err, ErrInvalidEvent) {
+		t.Errorf("Sweep error %v, want ErrInvalidEvent", err)
+	}
+	if s != (Swept{LookedUp: 2, Events: 1, Failed: 1}) {
+		t.Errorf("swept %+v, want both looked up, the good one's event stored", s)
+	}
+}
+
 func TestASweepTakesEachEmailOnce(t *testing.T) {
 	t.Parallel()
 	lookup := &fakeLookup{}
