@@ -792,6 +792,39 @@ func TestALateRejectionReplacesAnInferredUnknown(t *testing.T) {
 	}
 }
 
+func TestALateAnswerThatWouldSendAgainLeavesAnInferredUnknown(t *testing.T) {
+	t.Parallel()
+	for name, res := range map[string]email.Result{
+		"deferred":        {Outcome: email.Deferred, Step: email.StepEnvelope, Code: 451, Err: errors.New("try later")},
+		"the relay's own": {Outcome: email.Deferred, Step: email.StepConnect, Err: errors.New("unreachable")},
+		"a login refused": {Outcome: email.Refused, Step: email.StepLogin, Code: 535, Err: errors.New("bad credentials")},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		sending, release := make(chan struct{}), make(chan struct{})
+		mt.sender.answers = []func(context.Context) email.Result{func(context.Context) email.Result {
+			close(sending)
+			<-release
+			return res
+		}}
+		id, run := mt.send(t, "ada@example.org", SendOptions{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = mt.Attempt(t.Context(), run)
+		}()
+		<-sending
+		mt.clock.Advance(mt.sendLimit + mt.grace + sendSlack)
+		mt.attempt(t, t.Context(), run)
+		close(release)
+		<-done
+		mt.clock.Advance(24 * time.Hour)
+		mt.attempt(t, t.Context(), run)
+		if e := mt.get(t, id); e.State != EmailUnknown || len(mt.sender.sends()) != 1 || len(mt.log.held) != 0 {
+			t.Errorf("%s: email = %+v after %d sends, relay held %d times; want unknown, sent once, nothing held", name, e, len(mt.sender.sends()), len(mt.log.held))
+		}
+	}
+}
+
 func TestAWaitEndsByTheEmailsNotAfter(t *testing.T) {
 	t.Parallel()
 	mt := newMailer(t, MailerConfig{})
