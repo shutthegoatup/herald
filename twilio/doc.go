@@ -11,6 +11,9 @@
 // to as configured, never as the request says: a proxy in front changes the host, scheme
 // and port.
 //
+// StatusHandler and InboundHandler store the callbacks as a Texter's events: mount the
+// first at Config.StatusCallback and the second at the sending number's messaging webhook.
+//
 // Twilio's status callbacks carry no time, and Twilio sends each once, or again only on a
 // connection failure: a callback that is lost is lost, and only asking Twilio for the
 // message says what it would have.

@@ -44,7 +44,8 @@ type TextEvent struct {
 	// OccurredAt is when the provider says the event happened; zero if it didn't, as
 	// Twilio doesn't. herald orders events as they come.
 	OccurredAt time.Time
-	// Payload is the callback's body as the provider sent it, kept with the event.
+	// Payload is the callback as the provider's package keeps it, with the event: its body
+	// as sent, or the fields of it herald reads.
 	Payload []byte
 }
 
