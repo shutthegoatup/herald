@@ -14,6 +14,7 @@ import (
 
 	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/internal/dbsqlc"
+	"github.com/shutthegoatup/herald/internal/engine"
 )
 
 // EmailEvent is what a relay said came of an email after accepting it, as a provider's
@@ -185,18 +186,13 @@ func (m *Mailer) RecordEvent(ctx context.Context, ev EmailEvent) (bool, error) {
 	if !ev.OccurredAt.IsZero() {
 		params.OccurredAt = &ev.OccurredAt
 	}
-	var stored bool
-	err := m.inTx(ctx, func(tx pgx.Tx) error {
-		var err error
-		if stored, err = m.queries.InsertEmailEvent(ctx, m.on(tx), params); err != nil || !stored {
-			return err
-		}
-		return m.events.Enqueue(ctx, tx, []Run{{ID: RunID(params.RunID)}})
-	})
-	if err != nil {
-		return false, err
-	}
-	return stored, nil
+	return engine.Record(ctx, m.inTx,
+		func(ctx context.Context, tx pgx.Tx) (bool, error) {
+			return m.queries.InsertEmailEvent(ctx, m.on(tx), params)
+		},
+		func(ctx context.Context, tx pgx.Tx) error {
+			return m.events.Enqueue(ctx, tx, []Run{{ID: RunID(params.RunID)}})
+		})
 }
 
 // EventApplier applies a Mailer's recorded events, for the workers of
@@ -221,54 +217,49 @@ const (
 // Attempt applies the run's event, if it hasn't been. An error is herald's own: see
 // FaultWait.
 func (e *EventApplier) Attempt(ctx context.Context, run RunID) (Next, error) {
-	m := e.m
-	next := Next{Kind: NextDone}
-	err := m.inTx(ctx, func(tx pgx.Tx) error {
-		q := m.on(tx)
-		ev, err := m.queries.LockEmailEvent(ctx, q, dbsqlc.LockEmailEventParams{RunID: uuid.UUID(run), Now: m.clock()})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		applied, err := m.applyEvent(ctx, tx, ev)
-		if err != nil {
-			return err
-		}
-		if applied.wait > 0 {
-			next = Next{Kind: NextWait, After: applied.wait}
-			return nil
-		}
-		return m.queries.ApplyEmailEvent(ctx, q, dbsqlc.ApplyEmailEventParams{
-			ID: ev.ID, Kind: applied.kind, Counts: applied.counts, Now: ev.Now, Result: applied.result,
-		})
-	})
-	if err != nil {
-		return Next{}, err
-	}
-	return next, nil
+	next, err := engine.ApplyEvent(ctx, e.m.inTx, mailEvents{e.m}, uuid.UUID(run))
+	return nextOf(next), err
 }
 
 // Abandon gives up on the runs' events, as their queue did: they stay stored, as
 // abandoned, until pruned, and change nothing.
 func (e *EventApplier) Abandon(ctx context.Context, runs ...RunID) error {
-	if len(runs) == 0 {
-		return nil
-	}
+	m := e.m
 	ids := make([]uuid.UUID, len(runs))
 	for i, r := range runs {
 		ids[i] = uuid.UUID(r)
 	}
-	queued, err := e.m.queries.QueuedEmailEventRuns(ctx, e.m.conn(), ids)
-	if err != nil {
-		return err
+	return engine.AbandonEvents(ctx, ids,
+		func(ctx context.Context, ids []uuid.UUID) ([]uuid.UUID, error) {
+			return m.queries.QueuedEmailEventRuns(ctx, m.conn(), ids)
+		},
+		func(ctx context.Context, r uuid.UUID) error {
+			return m.queries.AbandonEmailEvent(ctx, m.conn(), dbsqlc.AbandonEmailEventParams{RunID: r, Now: m.clock()})
+		})
+}
+
+// mailEvents is the Mailer's events, to the engine.
+type mailEvents struct{ m *Mailer }
+
+var _ engine.Events[dbsqlc.LockEmailEventRow, applying] = mailEvents{}
+
+func (e mailEvents) LockEvent(ctx context.Context, tx pgx.Tx, run uuid.UUID) (dbsqlc.LockEmailEventRow, bool, error) {
+	ev, err := e.m.queries.LockEmailEvent(ctx, e.m.on(tx), dbsqlc.LockEmailEventParams{RunID: run, Now: e.m.clock()})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return dbsqlc.LockEmailEventRow{}, false, nil
 	}
-	var errs []error
-	for _, r := range queued {
-		errs = append(errs, e.m.queries.AbandonEmailEvent(ctx, e.m.conn(), dbsqlc.AbandonEmailEventParams{RunID: r, Now: e.m.clock()}))
-	}
-	return errors.Join(errs...)
+	return ev, err == nil, err
+}
+
+func (e mailEvents) Apply(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailEventRow) (applying, time.Duration, error) {
+	applied, err := e.m.applyEvent(ctx, tx, ev)
+	return applied, applied.wait, err
+}
+
+func (e mailEvents) MarkApplied(ctx context.Context, tx pgx.Tx, ev dbsqlc.LockEmailEventRow, applied applying) error {
+	return e.m.queries.ApplyEmailEvent(ctx, e.m.on(tx), dbsqlc.ApplyEmailEventParams{
+		ID: ev.ID, Kind: applied.kind, Counts: applied.counts, Now: ev.Now, Result: applied.result,
+	})
 }
 
 // outcome is where an event leaves an email: its state, bounce and failure.
