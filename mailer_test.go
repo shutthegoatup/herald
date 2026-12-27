@@ -396,11 +396,13 @@ func TestARejectedAddressIsSuppressedOnlyWhenTheAddressIsAtFault(t *testing.T) {
 func TestPermanentAnswersFailAtOnce(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		res  email.Result
-		want EmailFailure
+		res      email.Result
+		want     EmailFailure
+		attempts int
 	}{
-		{email.Result{Outcome: email.Refused, Step: email.StepMessage, Code: 554, Err: errors.New("content")}, EmailFailureRefused},
-		{email.Result{Outcome: email.Invalid, Err: email.ErrMessage}, EmailFailureInvalid},
+		{email.Result{Outcome: email.Refused, Step: email.StepMessage, Code: 554, Err: errors.New("content")}, EmailFailureRefused, 1},
+		// The relay never answered for a message that couldn't be sent: it counts nothing.
+		{email.Result{Outcome: email.Invalid, Err: email.ErrMessage}, EmailFailureInvalid, 0},
 	} {
 		mt := newMailer(t, MailerConfig{})
 		mt.sender.then(tt.res)
@@ -408,8 +410,8 @@ func TestPermanentAnswersFailAtOnce(t *testing.T) {
 		if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || next.Err == nil {
 			t.Errorf("%v: next = %+v, want done with why", tt.want, next)
 		}
-		if e := mt.get(t, id); e.State != EmailFailed || e.Failure != tt.want {
-			t.Errorf("email = %+v, want failed as %v", e, tt.want)
+		if e := mt.get(t, id); e.State != EmailFailed || e.Failure != tt.want || e.Attempts != tt.attempts {
+			t.Errorf("email = %+v, want failed as %v after %d attempts", e, tt.want, tt.attempts)
 		}
 	}
 }
