@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shutthegoatup/herald/internal/dbsqlc"
+	"github.com/shutthegoatup/herald/internal/engine"
 )
 
 // EmailLookup asks the relay's provider what came of an email, for one whose events
@@ -41,16 +42,11 @@ func DefaultLookupAfter() []time.Duration {
 	return []time.Duration{time.Hour, 6 * time.Hour, 24 * time.Hour, 72 * time.Hour}
 }
 
+// The lookup's lease and retries, as the engine has them.
 const (
-	// lookupLease is how long a Sweep holds the email it is asking about: past three
-	// requests of a provider client's usual timeout.
-	lookupLease = 5 * time.Minute
-	// lookupRetry is when a lookup that failed is first tried again, uncounted; each
-	// failure in a row doubles it.
-	lookupRetry = 5 * time.Minute
-	// maxLookupFailures is how many lookups in a row may fail before the last counts, as
-	// a provider that won't answer of an email is as one that has nothing.
-	maxLookupFailures = 5
+	lookupLease       = engine.LookupLease
+	lookupRetry       = engine.LookupRetry
+	maxLookupFailures = engine.MaxLookupFailures
 )
 
 // ErrNoLookup is a Sweep on a Mailer with no MailerConfig.Lookup.
@@ -91,96 +87,70 @@ func (m *Mailer) Sweep(ctx context.Context, limit int) (Swept, error) {
 	if err != nil {
 		return Swept{}, err
 	}
-	var (
-		swept Swept
-		errs  []error
-	)
-	for range limit {
-		if ctx.Err() != nil {
-			break
-		}
-		row, err := m.queries.ClaimEmailLookup(ctx, m.conn(), dbsqlc.ClaimEmailLookupParams{Lease: lookupLease, Now: m.clock()})
-		if errors.Is(err, pgx.ErrNoRows) {
-			break
-		}
-		if err != nil {
-			errs = append(errs, err)
-			break
-		}
-		swept.LookedUp++
-		if err := m.sweepOne(ctx, row, &swept); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return swept, errors.Join(errs...)
+	swept, err := engine.Sweep(ctx, mailLookups{m}, m.lookupAfter, limit)
+	return Swept(swept), err
 }
 
-func (m *Mailer) sweepOne(ctx context.Context, row dbsqlc.ClaimEmailLookupRow, swept *Swept) error {
-	end := dbsqlc.EndEmailLookupParams{ID: row.ID, Lookups: row.Lookups, LeasedUntil: row.LeasedUntil}
-	// failed ends a lookup the provider failed, or ctx ended: it is tried again sooner,
-	// uncounted, unless it has failed too often in a row.
-	failed := func() error {
-		swept.Failed++
-		if row.LookupFailures+1 >= maxLookupFailures {
-			end.Counted, end.LookupAt = true, m.lookupAt(row.Now, int(row.Lookups)+1)
-		} else {
-			t := row.Now.Add(lookupRetry << row.LookupFailures)
-			end.Failures, end.LookupAt = row.LookupFailures+1, &t
-		}
-		return m.queries.EndEmailLookup(context.WithoutCancel(ctx), m.conn(), end)
+// mailLookups is the Mailer's lookups of the relay's provider, to the engine.
+type mailLookups struct{ m *Mailer }
+
+var _ engine.Lookups[SentEmail, EmailEvent] = mailLookups{}
+
+func (l mailLookups) Claim(ctx context.Context) (engine.Claim[SentEmail], bool, error) {
+	m := l.m
+	row, err := m.queries.ClaimEmailLookup(ctx, m.conn(), dbsqlc.ClaimEmailLookupParams{Lease: lookupLease, Now: m.clock()})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return engine.Claim[SentEmail]{}, false, nil
 	}
-	// giveBack ends a lookup whose answer couldn't be stored: it is tried again shortly,
-	// as it was.
-	giveBack := func(cause error) error {
-		t := row.Now.Add(lookupRetry)
-		end.Failures, end.LookupAt = row.LookupFailures, &t
-		return errors.Join(cause, m.queries.EndEmailLookup(context.WithoutCancel(ctx), m.conn(), end))
-	}
-	got, err := m.lookup.LookupEmail(ctx, SentEmail{ID: EmailID(row.ID), Recipient: row.Recipient, SentAt: row.SentAt})
 	if err != nil {
-		if ctx.Err() == nil {
-			m.logger.WarnContext(ctx, "herald: looking an email up failed, and is tried again", "email", row.ID, "failures", row.LookupFailures+1, "error", err)
-		}
-		return failed()
+		return engine.Claim[SentEmail]{}, false, err
 	}
-	for _, ev := range got.Events {
-		if ev.Email == (EmailID{}) {
-			ev.Email = EmailID(row.ID)
-		}
-		stored, err := m.RecordEvent(ctx, ev)
-		if errors.Is(err, ErrInvalidEvent) {
-			m.logger.ErrorContext(ctx, "herald: the provider's lookup gave an invalid event", "email", row.ID, "error", err)
-			return errors.Join(err, failed())
-		}
-		if err != nil {
-			return giveBack(fmt.Errorf("herald: recording what the provider has of email %s: %w", row.ID, err))
-		}
-		if stored {
-			swept.Events++
-		}
+	return engine.Claim[SentEmail]{
+		ID: row.ID, Lookups: row.Lookups, Failures: row.LookupFailures, LeasedUntil: row.LeasedUntil,
+		Now: row.Now, Unknown: row.State == dbsqlc.EmailStateUnknown,
+		Of: SentEmail{ID: EmailID(row.ID), Recipient: row.Recipient, SentAt: row.SentAt},
+	}, true, nil
+}
+
+func (l mailLookups) Look(ctx context.Context, c engine.Claim[SentEmail]) (bool, []EmailEvent, error) {
+	got, err := l.m.lookup.LookupEmail(ctx, c.Of)
+	return got.Found, got.Events, err
+}
+
+func (l mailLookups) LookFailed(ctx context.Context, c engine.Claim[SentEmail], err error) {
+	l.m.logger.WarnContext(ctx, "herald: looking an email up failed, and is tried again", "email", c.ID, "failures", c.Failures+1, "error", err)
+}
+
+func (l mailLookups) Store(ctx context.Context, c engine.Claim[SentEmail], ev EmailEvent) (bool, error, error) {
+	if ev.Email == (EmailID{}) {
+		ev.Email = c.Of.ID
 	}
-	if got.Found && row.State == dbsqlc.EmailStateUnknown {
-		n, err := m.queries.AcceptUnknownEmail(ctx, m.conn(), dbsqlc.AcceptUnknownEmailParams{ID: row.ID, Now: row.Now})
-		if err != nil {
-			return giveBack(err)
-		}
-		swept.Accepted += int(n)
+	stored, err := l.m.RecordEvent(ctx, ev)
+	if errors.Is(err, ErrInvalidEvent) {
+		l.m.logger.ErrorContext(ctx, "herald: the provider's lookup gave an invalid event", "email", c.ID, "error", err)
+		return false, err, nil
 	}
-	end.Counted, end.LookupAt = true, m.lookupAt(row.Now, int(row.Lookups)+1)
-	if err := m.queries.EndEmailLookup(ctx, m.conn(), end); err != nil {
-		end.Counted = false
-		return giveBack(err)
+	if err != nil {
+		return false, nil, fmt.Errorf("herald: recording what the provider has of email %s: %w", c.ID, err)
 	}
-	return nil
+	return stored, nil, nil
+}
+
+func (l mailLookups) AcceptUnknown(ctx context.Context, c engine.Claim[SentEmail]) (bool, error) {
+	n, err := l.m.queries.AcceptUnknownEmail(ctx, l.m.conn(), dbsqlc.AcceptUnknownEmailParams{ID: c.ID, Now: c.Now})
+	return n > 0, err
+}
+
+func (l mailLookups) End(ctx context.Context, c engine.Claim[SentEmail], end engine.End) error {
+	return l.m.queries.EndEmailLookup(ctx, l.m.conn(), dbsqlc.EndEmailLookupParams{
+		ID: c.ID, Lookups: c.Lookups, LeasedUntil: c.LeasedUntil,
+		Counted: end.Counted, Failures: end.Failures, LookupAt: end.LookupAt,
+	})
 }
 
 // lookupAt is when an email looked up lookups times is next, or nil once it is done.
 func (m *Mailer) lookupAt(now time.Time, lookups int) *time.Time {
-	if lookups >= len(m.lookupAfter) {
-		return nil
-	}
-	t := now.Add(m.lookupAfter[lookups])
-	return &t
+	return engine.LookupAt(m.lookupAfter, now, lookups)
 }
 
 // settleEmail records a send's outcome, scheduling an email accepted or unknown to be looked up.
