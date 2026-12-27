@@ -89,7 +89,7 @@ const maxAnswer = 8 << 20
 const maxListed = 1000
 
 // LookupText asks Twilio for the text: by its SID if herald has it, and otherwise among the
-// messages Twilio sent its number since, as the one with its body made within minutes of
+// messages Twilio sent its number since shortly before SentAt, as the one with its body made within minutes of
 // SentAt, if there is exactly one. It returns the message's status as its status callback
 // would have told it, with the same key. A message Twilio hasn't sent yet is found only on
 // a later lookup, and one it failed without sending, or whose body a Messaging Service's
@@ -114,8 +114,10 @@ func (a *API) LookupText(ctx context.Context, t herald.SentText) (herald.LookedU
 // find is the one message Twilio made of the unknown text, if it is one.
 func (a *API) find(ctx context.Context, t herald.SentText) (message, bool, error) {
 	q := url.Values{
-		"To": {t.Recipient}, "DateSent>": {t.SentAt.Add(-matchWindow).UTC().Format(time.DateOnly)},
-		"PageSize": {strconv.Itoa(maxListed)},
+		"To": {t.Recipient},
+		// An RFC 3339 time, as twilio-go sends it.
+		"DateSent>": {t.SentAt.Add(-matchWindow).UTC().Format(time.RFC3339)},
+		"PageSize":  {strconv.Itoa(maxListed)},
 	}
 	var p page
 	listed, err := a.get(ctx, a.messages+".json?"+q.Encode(), &p)
