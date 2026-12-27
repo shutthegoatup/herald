@@ -290,6 +290,9 @@ func TestTheProvidersFaultHoldsEveryTextUncounted(t *testing.T) {
 	if x := tt.get(t, first); x.State != TextQueued || x.Attempts != 0 || x.Sending {
 		t.Errorf("held text = %+v, want queued, uncounted", x)
 	}
+	if p, err := tt.Provider(t.Context()); err != nil || p.HeldUntil.IsZero() || p.Holds != 1 || p.Err != "bad credentials" {
+		t.Errorf("Provider while held = %+v, %v", p, err)
+	}
 	_, second := tt.send(t, "+447700900456", time.Time{})
 	if next := tt.attempt(t, t.Context(), second); next.Kind != NextWait || len(tt.sender.sends()) != 1 {
 		t.Errorf("a text while held: %+v after %d sends, want a wait, unsent", next, len(tt.sender.sends()))
@@ -298,6 +301,9 @@ func TestTheProvidersFaultHoldsEveryTextUncounted(t *testing.T) {
 	tt.attempt(t, t.Context(), run)
 	if x := tt.get(t, first); x.State != TextAccepted || x.Attempts != 1 {
 		t.Errorf("after the hold: %+v, want accepted on its first counted attempt", x)
+	}
+	if p, err := tt.Provider(t.Context()); err != nil || !p.HeldUntil.IsZero() || p.Holds != 0 {
+		t.Errorf("Provider after recovering = %+v, %v; want no hold", p, err)
 	}
 	if _, _, held, recovered := tt.log.counts(); held != 1 || recovered != 1 {
 		t.Errorf("held told %d, recovered %d; want once each", held, recovered)
