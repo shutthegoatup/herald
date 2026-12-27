@@ -466,6 +466,240 @@ func (ns NullEndpointState) Value() (driver.Value, error) {
 	return string(ns.EndpointState), nil
 }
 
+type SmsEventKind string
+
+const (
+	SmsEventKindSent          SmsEventKind = "sent"
+	SmsEventKindDelivered     SmsEventKind = "delivered"
+	SmsEventKindUndeliverable SmsEventKind = "undeliverable"
+	SmsEventKindUnreachable   SmsEventKind = "unreachable"
+	SmsEventKindSuspectNumber SmsEventKind = "suspect_number"
+	SmsEventKindFiltered      SmsEventKind = "filtered"
+	SmsEventKindOptedOut      SmsEventKind = "opted_out"
+	SmsEventKindOptedIn       SmsEventKind = "opted_in"
+	SmsEventKindFailed        SmsEventKind = "failed"
+	SmsEventKindOther         SmsEventKind = "other"
+)
+
+func (e *SmsEventKind) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = SmsEventKind(s)
+	case string:
+		*e = SmsEventKind(s)
+	default:
+		return fmt.Errorf("unsupported scan type for SmsEventKind: %T", src)
+	}
+	return nil
+}
+
+type NullSmsEventKind struct {
+	SmsEventKind SmsEventKind
+	Valid        bool // Valid is true if SmsEventKind is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullSmsEventKind) Scan(value interface{}) error {
+	if value == nil {
+		ns.SmsEventKind, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.SmsEventKind.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullSmsEventKind) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.SmsEventKind), nil
+}
+
+type SmsEventResult string
+
+const (
+	SmsEventResultApplied    SmsEventResult = "applied"
+	SmsEventResultUnmatched  SmsEventResult = "unmatched"
+	SmsEventResultMismatched SmsEventResult = "mismatched"
+	SmsEventResultUnsent     SmsEventResult = "unsent"
+	SmsEventResultIgnored    SmsEventResult = "ignored"
+	SmsEventResultAbandoned  SmsEventResult = "abandoned"
+)
+
+func (e *SmsEventResult) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = SmsEventResult(s)
+	case string:
+		*e = SmsEventResult(s)
+	default:
+		return fmt.Errorf("unsupported scan type for SmsEventResult: %T", src)
+	}
+	return nil
+}
+
+type NullSmsEventResult struct {
+	SmsEventResult SmsEventResult
+	Valid          bool // Valid is true if SmsEventResult is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullSmsEventResult) Scan(value interface{}) error {
+	if value == nil {
+		ns.SmsEventResult, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.SmsEventResult.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullSmsEventResult) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.SmsEventResult), nil
+}
+
+type SmsFailure string
+
+const (
+	SmsFailureRefused    SmsFailure = "refused"
+	SmsFailureRejected   SmsFailure = "rejected"
+	SmsFailureSuppressed SmsFailure = "suppressed"
+	SmsFailureExpired    SmsFailure = "expired"
+	SmsFailureExhausted  SmsFailure = "exhausted"
+	SmsFailureInvalid    SmsFailure = "invalid"
+	SmsFailureAbandoned  SmsFailure = "abandoned"
+)
+
+func (e *SmsFailure) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = SmsFailure(s)
+	case string:
+		*e = SmsFailure(s)
+	default:
+		return fmt.Errorf("unsupported scan type for SmsFailure: %T", src)
+	}
+	return nil
+}
+
+type NullSmsFailure struct {
+	SmsFailure SmsFailure
+	Valid      bool // Valid is true if SmsFailure is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullSmsFailure) Scan(value interface{}) error {
+	if value == nil {
+		ns.SmsFailure, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.SmsFailure.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullSmsFailure) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.SmsFailure), nil
+}
+
+type SmsState string
+
+const (
+	SmsStateQueued      SmsState = "queued"
+	SmsStateAccepted    SmsState = "accepted"
+	SmsStateSent        SmsState = "sent"
+	SmsStateDelivered   SmsState = "delivered"
+	SmsStateUndelivered SmsState = "undelivered"
+	SmsStateFailed      SmsState = "failed"
+	SmsStateUnknown     SmsState = "unknown"
+)
+
+func (e *SmsState) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = SmsState(s)
+	case string:
+		*e = SmsState(s)
+	default:
+		return fmt.Errorf("unsupported scan type for SmsState: %T", src)
+	}
+	return nil
+}
+
+type NullSmsState struct {
+	SmsState SmsState
+	Valid    bool // Valid is true if SmsState is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullSmsState) Scan(value interface{}) error {
+	if value == nil {
+		ns.SmsState, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.SmsState.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullSmsState) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.SmsState), nil
+}
+
+type SmsSuppressionReason string
+
+const (
+	SmsSuppressionReasonOptedOut      SmsSuppressionReason = "opted_out"
+	SmsSuppressionReasonUndeliverable SmsSuppressionReason = "undeliverable"
+	SmsSuppressionReasonSuspectNumber SmsSuppressionReason = "suspect_number"
+	SmsSuppressionReasonManual        SmsSuppressionReason = "manual"
+)
+
+func (e *SmsSuppressionReason) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = SmsSuppressionReason(s)
+	case string:
+		*e = SmsSuppressionReason(s)
+	default:
+		return fmt.Errorf("unsupported scan type for SmsSuppressionReason: %T", src)
+	}
+	return nil
+}
+
+type NullSmsSuppressionReason struct {
+	SmsSuppressionReason SmsSuppressionReason
+	Valid                bool // Valid is true if SmsSuppressionReason is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullSmsSuppressionReason) Scan(value interface{}) error {
+	if value == nil {
+		ns.SmsSuppressionReason, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.SmsSuppressionReason.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullSmsSuppressionReason) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.SmsSuppressionReason), nil
+}
+
 type Attempt struct {
 	DeliveryID uuid.UUID
 	N          int32
@@ -596,6 +830,68 @@ type Message struct {
 	Body      []byte
 	CreatedAt time.Time
 	Test      bool
+}
+
+type Sm struct {
+	ID             uuid.UUID
+	Tenant         string
+	Recipient      string
+	Body           string
+	State          SmsState
+	Failure        *SmsFailure
+	Undelivered    *SmsEventKind
+	RunID          uuid.UUID
+	Attempts       int32
+	NextAttemptAt  time.Time
+	SendingAt      *time.Time
+	Answer         []byte
+	NotAfter       *time.Time
+	ProviderID     *string
+	Status         *int32
+	Code           *int32
+	Error          *string
+	Lookups        int32
+	LookupFailures int32
+	LookupAt       *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	AcceptedAt     *time.Time
+}
+
+type SmsEvent struct {
+	ID         uuid.UUID
+	Provider   string
+	Key        string
+	Kind       SmsEventKind
+	SmsID      *uuid.UUID
+	Recipient  string
+	ProviderID *string
+	Status     string
+	Code       *int32
+	Detail     string
+	OccurredAt *time.Time
+	Payload    []byte
+	RunID      uuid.UUID
+	ReceivedAt time.Time
+	AppliedAt  *time.Time
+	Result     *SmsEventResult
+	Counts     bool
+}
+
+type SmsProvider struct {
+	ID        bool
+	HeldUntil *time.Time
+	Holds     int32
+	HeldSince *time.Time
+	LastError string
+}
+
+type SmsSuppression struct {
+	Number    string
+	Reason    SmsSuppressionReason
+	SmsID     *uuid.UUID
+	Detail    string
+	CreatedAt time.Time
 }
 
 type TicketKey struct {

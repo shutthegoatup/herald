@@ -3,7 +3,8 @@ package sms
 import "fmt"
 
 // A result's names are its text form, as in JSON, so a stored or logged result reads as
-// what it says and not as a number.
+// what it says and not as a number. herald stores them, in a send's kept answer: never
+// rename one.
 
 func (o Outcome) MarshalText() ([]byte, error) {
 	if o < Accepted || o > Invalid {
