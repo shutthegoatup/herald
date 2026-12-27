@@ -53,12 +53,19 @@ const defaultTimeout = 2 * time.Minute
 // client is leader. A worker that dies mid-attempt leaves its delivery waiting this long,
 // where River's default is an hour; any shorter, and River would rescue attempts still
 // being made. River refuses one shorter than the client's JobTimeout: set the larger of the
-// two, and with a Mailer's queue too, the larger of this and EmailRescueAfter.
+// two, and with a Mailer's or a Texter's queue too, the larger of this and EmailRescueAfter or
+// TextRescueAfter.
 func (c Config) RescueAfter() time.Duration { return rescueAfter(c.Timeout, defaultTimeout) }
 
 // EmailRescueAfter is RescueAfter for NewEmail's queue of this Config, whose Timeout
 // defaults longer.
 func (c Config) EmailRescueAfter() time.Duration {
+	return rescueAfter(c.Timeout, defaultEmailTimeout)
+}
+
+// TextRescueAfter is RescueAfter for NewText's queue of this Config, whose Timeout
+// defaults as NewEmail's.
+func (c Config) TextRescueAfter() time.Duration {
 	return rescueAfter(c.Timeout, defaultEmailTimeout)
 }
 
@@ -95,6 +102,8 @@ const (
 	attempts    kind = iota // a Client's attempts
 	emails                  // a Mailer's sends
 	emailEvents             // a Mailer's events
+	texts                   // a Texter's sends
+	textEvents              // a Texter's events
 )
 
 // New returns a Queue on the River client, which must be on herald's database and have a
@@ -116,8 +125,8 @@ func New(client *river.Client[pgx.Tx], cfg Config) *Queue {
 }
 
 // RescueAfter is the least RescueStuckJobsAfter for a River client that works the queue:
-// see Config.RescueAfter. For a client that works a Client's queue and a Mailer's, set the
-// larger.
+// see Config.RescueAfter. For a client that works a Client's queue and a Mailer's or a
+// Texter's, set the largest.
 func (q *Queue) RescueAfter() time.Duration { return rescueAfter(q.timeout, defaultTimeout) }
 
 // defaultEmailTimeout outlasts a Mailer's default SendLimit and ShutdownGrace, and its
@@ -150,6 +159,34 @@ func NewEmailEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	}
 	q := New(client, cfg)
 	q.kind = emailEvents
+	return q
+}
+
+// NewText returns a Queue for a herald.Texter's sends, as NewEmail does for a Mailer's:
+// its jobs are herald.text.attempt and herald.text.sweep, its queue defaults to
+// "herald_text", and its Timeout to 3 minutes, which must outlast the Texter's SendLimit and
+// ShutdownGrace and the record of a send.
+func NewText(client *river.Client[pgx.Tx], cfg Config) *Queue {
+	if cfg.Queue == "" {
+		cfg.Queue = "herald_text"
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultEmailTimeout
+	}
+	q := New(client, cfg)
+	q.kind = texts
+	return q
+}
+
+// NewTextEvents returns a Queue for a herald.Texter's events, its TexterConfig.EventQueue,
+// whose workers are registered with Texter.EventApplier. Its jobs are herald.text.event and
+// herald.text.event.sweep, and its queue defaults to "herald_text_events".
+func NewTextEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
+	if cfg.Queue == "" {
+		cfg.Queue = "herald_text_events"
+	}
+	q := New(client, cfg)
+	q.kind = textEvents
 	return q
 }
 
@@ -199,12 +236,42 @@ type emailEventSweepArgs struct{}
 
 func (emailEventSweepArgs) Kind() string { return "herald.email.event.sweep" }
 
+// textArgs is a Texter's run's payload.
+type textArgs struct {
+	Run herald.RunID `json:"run"`
+}
+
+func (textArgs) Kind() string { return "herald.text.attempt" }
+
+func (a textArgs) run() herald.RunID { return a.Run }
+
+type textSweepArgs struct{}
+
+func (textSweepArgs) Kind() string { return "herald.text.sweep" }
+
+// textEventArgs is a Texter's event's run's payload.
+type textEventArgs struct {
+	Run herald.RunID `json:"run"`
+}
+
+func (textEventArgs) Kind() string { return "herald.text.event" }
+
+func (a textEventArgs) run() herald.RunID { return a.Run }
+
+type textEventSweepArgs struct{}
+
+func (textEventSweepArgs) Kind() string { return "herald.text.event.sweep" }
+
 func (q *Queue) args(r herald.RunID) river.JobArgs {
 	switch q.kind {
 	case emails:
 		return emailArgs{Run: r}
 	case emailEvents:
 		return emailEventArgs{Run: r}
+	case texts:
+		return textArgs{Run: r}
+	case textEvents:
+		return textEventArgs{Run: r}
 	default:
 		return attemptArgs{Run: r}
 	}
@@ -216,6 +283,10 @@ func (q *Queue) sweepArgs() river.JobArgs {
 		return emailSweepArgs{}
 	case emailEvents:
 		return emailEventSweepArgs{}
+	case texts:
+		return textSweepArgs{}
+	case textEvents:
+		return textEventSweepArgs{}
 	default:
 		return sweepArgs{}
 	}
@@ -235,8 +306,8 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error
 }
 
 // Register adds the workers that run d's attempts and the sweep. d is what the queue was
-// made for: a *herald.Client, or herald.Via one in another process; a *herald.Mailer; or
-// its EventApplier. Every River client that is started on herald's database must have them,
+// made for: a *herald.Client, or herald.Via one in another process; a *herald.Mailer or a
+// *herald.Texter; or the EventApplier of either. Every River client that is started on herald's database must have them,
 // and SweepJob among its periodic jobs: River's rescuer and periodic jobs run on whichever
 // client is elected leader, and its rescuer discards a stuck job whose kind the leader
 // can't work.
@@ -246,6 +317,10 @@ func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
 		return register[emailArgs, emailSweepArgs](q, workers, d)
 	case emailEvents:
 		return register[emailEventArgs, emailEventSweepArgs](q, workers, d)
+	case texts:
+		return register[textArgs, textSweepArgs](q, workers, d)
+	case textEvents:
+		return register[textEventArgs, textEventSweepArgs](q, workers, d)
 	default:
 		return register[attemptArgs, sweepArgs](q, workers, d)
 	}

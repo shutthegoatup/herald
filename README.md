@@ -66,8 +66,9 @@ Status: v0.x. The API may change in a minor release until v1.
   suppressed, and a provider fault of the account's holds every text, uncounted. Its events
   move a text on and never back, settle an unknown one under the provider's id, and suppress
   a number that opted out, can't take texts, or was suspect three times in a week; an
-  opt-out is cleared only by the recipient's opt-in, as no provider API lifts one. Its
-  sweep is still to come.
+  opt-out is cleared only by the recipient's opt-in, as no provider API lifts one. It runs on
+  drover and River, as `heralddrover.NewText` and `heraldriver.NewText`, each with its
+  events' queue; both pass the same conformance suite. Its sweep is still to come.
 
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.

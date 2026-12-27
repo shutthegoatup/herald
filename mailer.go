@@ -137,7 +137,8 @@ type SettledEmail struct {
 
 // Relay is the state of the relay every email goes through.
 type Relay struct {
-	// HeldUntil is until when no email is sent; zero when it isn't held.
+	// HeldUntil is until when no email is sent: zero if the relay hasn't been held since it
+	// last accepted one, and past once a hold is over and before it next accepts one.
 	HeldUntil time.Time
 	// HeldSince is when the spell began; zero when there is none.
 	HeldSince time.Time

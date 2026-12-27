@@ -99,7 +99,8 @@ type SettledText struct {
 
 // ProviderHold is the hold on the provider every text goes through.
 type ProviderHold struct {
-	// HeldUntil is until when no text is sent; zero when it isn't held.
+	// HeldUntil is until when no text is sent: zero if the provider hasn't been held since
+	// it last accepted one, and past once a hold is over and before it next accepts one.
 	HeldUntil time.Time
 	// HeldSince is when the spell began; zero when there is none.
 	HeldSince time.Time
@@ -294,3 +295,16 @@ const (
 	// TextFailureAbandoned is a text its queue gave up on before sending it.
 	TextFailureAbandoned TextFailure = "abandoned"
 )
+
+// Provider returns the provider's hold, as a health check would read it.
+func (t *Texter) Provider(ctx context.Context) (ProviderHold, error) {
+	row, err := t.queries.SMSProviderState(ctx, t.conn())
+	if err != nil {
+		return ProviderHold{}, err
+	}
+	p := ProviderHold{Holds: int(row.Holds), Err: row.LastError}
+	if row.HeldUntil != nil && row.HeldSince != nil {
+		p.HeldUntil, p.HeldSince = *row.HeldUntil, *row.HeldSince
+	}
+	return p, nil
+}
