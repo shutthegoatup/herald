@@ -53,6 +53,14 @@ Status: v0.x. The API may change in a minor release until v1.
   unknown and less often for four days: an unknown one the provider has is accepted, never
   sent again, and each settles by the events the provider holds.
 
+- `sms` is what SMS providers have in common: the message, what an answer to a send means,
+  and what a provider's events say came of it. `herald/twilio` sends through Twilio's
+  Messages API, telling a request that reached nothing, sent again safely, from one that
+  may have been taken, which is unknown: Twilio takes no idempotency key. It checks
+  callbacks against their configured public URL and reads message statuses and STOP and
+  START texts. It is built from Twilio's documentation, not yet its live callbacks; herald
+  doesn't store or send texts yet.
+
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.
 
