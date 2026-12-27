@@ -35,8 +35,8 @@ func NewCallbacks(key, publicURL string) (*Callbacks, error) {
 		return nil, errors.New("twilio: a callback key is required")
 	}
 	u, err := url.Parse(publicURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, errors.New("twilio: a callback URL must be an https URL")
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Fragment != "" {
+		return nil, errors.New("twilio: a callback URL must be an https URL without a fragment")
 	}
 	u.RawQuery = ""
 	return &Callbacks{validator: client.NewRequestValidator(key), public: u}, nil
@@ -109,8 +109,8 @@ func (s Status) Kind() sms.EventKind {
 		return sms.EventSent
 	case "delivered":
 		return sms.EventDelivered
-	case "undelivered", "failed":
-	default:
+	}
+	if s.State != "undelivered" && s.State != "failed" {
 		return sms.EventOther
 	}
 	switch s.ErrorCode {
@@ -118,9 +118,10 @@ func (s Status) Kind() sms.EventKind {
 		return sms.EventOptedOut
 	case 30003: // the handset is off or out of coverage
 		return sms.EventUnreachable
-	case 30005: // the carrier doesn't know the number
-		return sms.EventUnknownNumber
-	case 21211, 21614, 30006: // not a valid number; not a mobile; a landline or an unreachable carrier
+	// The carrier doesn't know the number; a landline, or a carrier the sender can't reach.
+	case 30005, 30006:
+		return sms.EventSuspectNumber
+	case 21211, 21614: // not a valid number; not a mobile
 		return sms.EventUndeliverable
 	case 30007, 30032, 30034: // carrier filtering; toll-free unverified; 10DLC unregistered
 		return sms.EventFiltered

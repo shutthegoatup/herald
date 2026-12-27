@@ -74,11 +74,12 @@ func TestAMessagingServicePicksTheNumber(t *testing.T) {
 		_ = r.ParseForm()
 		got = r.PostForm
 		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"sid": "SM2"}`))
 	}, func(c *Config) { c.From, c.MessagingServiceSID = "", "MG1" })
 	m := text()
 	m.NotAfter = time.Now().Add(30 * 24 * time.Hour)
-	if res := s.Send(t.Context(), m); res.Outcome != sms.Accepted || res.ID != "" {
-		t.Fatalf("Send = %+v, want accepted however unreadable the answer", res)
+	if res := s.Send(t.Context(), m); res.Outcome != sms.Accepted || res.ID != "SM2" {
+		t.Fatalf("Send = %+v", res)
 	}
 	if got.Get("MessagingServiceSid") != "MG1" || got.Has("From") || got.Get("ValidityPeriod") != "36000" {
 		t.Errorf("sent %v, want the service, and Twilio's longest validity", got)
@@ -100,12 +101,20 @@ func TestTwiliosErrorsSayWhatTheyMean(t *testing.T) {
 		{401, 20003, sms.Refused, true, sms.CauseUnknown},
 		{403, 0, sms.Refused, true, sms.CauseUnknown},
 		{400, 21212, sms.Refused, true, sms.CauseUnknown},
-		{400, 21659, sms.Refused, false, sms.CauseUnknown},
+		{400, 21659, sms.Refused, true, sms.CauseUnknown},
+		{400, 21606, sms.Refused, true, sms.CauseUnknown},
+		{400, 21705, sms.Refused, true, sms.CauseUnknown},
+		{404, 20404, sms.Refused, true, sms.CauseUnknown},
+		{404, 0, sms.Refused, true, sms.CauseUnknown},
+		{400, 21611, sms.Deferred, true, sms.CauseUnknown},
 		{400, 21408, sms.Refused, false, sms.CauseUnknown},
 		{429, 20429, sms.Deferred, true, sms.CauseUnknown},
 		{400, 14107, sms.Deferred, false, sms.CauseUnknown},
 		{503, 0, sms.Deferred, true, sms.CauseUnknown},
+		{502, 0, sms.Unknown, false, sms.CauseUnknown},
+		{504, 0, sms.Unknown, false, sms.CauseUnknown},
 		{500, 0, sms.Unknown, false, sms.CauseUnknown},
+		{302, 0, sms.Refused, true, sms.CauseUnknown},
 		{400, 99999, sms.Refused, false, sms.CauseUnknown},
 	} {
 		s := newSender(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -119,6 +128,37 @@ func TestTwiliosErrorsSayWhatTheyMean(t *testing.T) {
 		if res.Outcome != tc.want || res.Provider != tc.provider || res.Cause != tc.cause || res.Code != tc.code || !errors.As(res.Err, &apiErr) {
 			t.Errorf("%d %d: %+v, want %v provider %t %v", tc.status, tc.code, res, tc.want, tc.provider, tc.cause)
 		}
+	}
+}
+
+func TestASuccessThatNamesNoMessageIsUnknown(t *testing.T) {
+	t.Parallel()
+	for name, h := range map[string]http.HandlerFunc{
+		"200": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"sid": "SM1"}`)) },
+		"201 without a sid": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`<html>`))
+		},
+	} {
+		if res := newSender(t, h).Send(t.Context(), text()); res.Outcome != sms.Unknown {
+			t.Errorf("%s: %+v, want unknown", name, res)
+		}
+	}
+}
+
+func TestARedirectIsntFollowed(t *testing.T) {
+	t.Parallel()
+	var gets int
+	s := newSender(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			gets++
+			_, _ = w.Write([]byte(`{"messages": []}`))
+			return
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	})
+	if res := s.Send(t.Context(), text()); res.Outcome != sms.Refused || !res.Provider || gets != 0 {
+		t.Errorf("Send = %+v after %d GETs, want refused, the provider's, unfollowed", res, gets)
 	}
 }
 
@@ -196,6 +236,8 @@ func TestNewSenderRefusesAnIncompleteAccount(t *testing.T) {
 		func(c *Config) { c.MessagingServiceSID = "MG1" },
 		func(c *Config) { c.From = "" },
 		func(c *Config) { c.StatusCallback = "http://app.example/s" },
+		func(c *Config) { c.StatusCallback = "https://app.example/s#f" },
+		func(c *Config) { c.StatusCallback = "https://app.example/s?message=x" },
 	} {
 		cfg := ok
 		change(&cfg)

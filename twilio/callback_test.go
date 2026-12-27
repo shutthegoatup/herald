@@ -54,7 +54,7 @@ func TestACallbackIsCheckedAgainstItsPublicURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s != (Status{Message: "m1", SID: "SM1", To: "+447700900123", State: "undelivered", ErrorCode: 30006}) || s.Kind() != sms.EventUndeliverable {
+	if s != (Status{Message: "m1", SID: "SM1", To: "+447700900123", State: "undelivered", ErrorCode: 30006}) || s.Kind() != sms.EventSuspectNumber {
 		t.Errorf("ParseStatus = %+v, %v", s, s.Kind())
 	}
 }
@@ -98,8 +98,9 @@ func TestAStatusSaysWhatCameOfTheMessage(t *testing.T) {
 		{"sent", 0, sms.EventSent},
 		{"delivered", 0, sms.EventDelivered},
 		{"undelivered", 30003, sms.EventUnreachable},
-		{"undelivered", 30005, sms.EventUnknownNumber},
-		{"undelivered", 30006, sms.EventUndeliverable},
+		{"undelivered", 30005, sms.EventSuspectNumber},
+		{"undelivered", 30006, sms.EventSuspectNumber},
+		{"failed", 21614, sms.EventUndeliverable},
 		{"failed", 21610, sms.EventOptedOut},
 		{"undelivered", 30007, sms.EventFiltered},
 		{"undelivered", 30008, sms.EventFailed},
@@ -163,7 +164,7 @@ func TestAnInboundTextOptsOutOrIn(t *testing.T) {
 
 func TestNewCallbacksNeedsAKeyAndAnHTTPSURL(t *testing.T) {
 	t.Parallel()
-	for _, tc := range [][2]string{{"", "https://app.example/s"}, {"k", "http://app.example/s"}, {"k", "/s"}} {
+	for _, tc := range [][2]string{{"", "https://app.example/s"}, {"k", "http://app.example/s"}, {"k", "/s"}, {"k", "https://app.example/s#f"}} {
 		if _, err := NewCallbacks(tc[0], tc[1]); err == nil {
 			t.Errorf("NewCallbacks(%q, %q): nil error", tc[0], tc[1])
 		}

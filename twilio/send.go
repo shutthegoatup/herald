@@ -34,8 +34,8 @@ type Config struct {
 	StatusCallback string
 	// URL is the API's base URL. Default https://api.twilio.com.
 	URL string
-	// Client makes the requests. Default a client with no timeout of its own: the send's
-	// context bounds it.
+	// Client makes the requests, following no redirect. Default a client with no timeout
+	// of its own: the send's context bounds it.
 	Client *http.Client
 }
 
@@ -58,21 +58,32 @@ func NewSender(cfg Config) (*Sender, error) {
 		return nil, errors.New("twilio: one of Config.From and MessagingServiceSID is required")
 	}
 	callback, err := url.Parse(cfg.StatusCallback)
-	if err != nil || callback.Scheme != "https" || callback.Host == "" {
-		return nil, errors.New("twilio: Config.StatusCallback must be an https URL")
+	if err != nil || callback.Scheme != "https" || callback.Host == "" || callback.Fragment != "" {
+		return nil, errors.New("twilio: Config.StatusCallback must be an https URL without a fragment")
+	}
+	if callback.Query().Has(messageParam) {
+		return nil, fmt.Errorf("twilio: Config.StatusCallback's query parameter %q is the message's", messageParam)
 	}
 	if cfg.URL == "" {
 		cfg.URL = "https://api.twilio.com"
 	}
-	client := cfg.Client
-	if client == nil {
-		client = &http.Client{}
+	var client http.Client
+	if cfg.Client != nil {
+		client = *cfg.Client
+	} else {
+		// Idle connections are dropped well before Twilio's front end would close them
+		// under a send, which would leave it unknown.
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.IdleConnTimeout = 30 * time.Second
+		client.Transport = t
 	}
+	// A redirect would resend the message, or turn it into a GET that sends nothing.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Sender{
 		cfg:      cfg,
 		endpoint: strings.TrimSuffix(cfg.URL, "/") + "/2010-04-01/Accounts/" + url.PathEscape(cfg.AccountSID) + "/Messages.json",
 		callback: callback,
-		client:   client,
+		client:   &client,
 	}, nil
 }
 
@@ -105,12 +116,16 @@ func (s *Sender) send(ctx context.Context, m sms.Message) sms.Result {
 		}
 		form.Set("ValidityPeriod", strconv.Itoa(min(left, maxValidity)))
 	}
+	// The body read whole may already be on the wire, before WroteRequest says so.
 	var wrote atomic.Bool
 	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, s.endpoint, strings.NewReader(form.Encode()))
+	body := &readMarker{r: strings.NewReader(form.Encode()), done: &wrote}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, s.endpoint, body)
 	if err != nil {
 		return sms.Result{Outcome: sms.Invalid, Err: fmt.Errorf("%w: %w", sms.ErrMessage, err)}
 	}
+	req.ContentLength = int64(body.r.Len())
+	req.GetBody = nil
 	req.SetBasicAuth(s.cfg.Username, s.cfg.Password)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -127,13 +142,15 @@ func (s *Sender) send(ctx context.Context, m sms.Message) sms.Result {
 		}
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK {
-		// The status says Twilio took it, whatever became of the body.
+	answer, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var created struct {
 			SID string `json:"sid"`
 		}
-		_ = json.Unmarshal(body, &created)
+		_ = json.Unmarshal(answer, &created)
+		if resp.StatusCode != http.StatusCreated || !strings.HasPrefix(created.SID, "SM") && !strings.HasPrefix(created.SID, "MM") {
+			return sms.Result{Outcome: sms.Unknown, Status: resp.StatusCode, Err: fmt.Errorf("twilio: a %d answer that names no message created", resp.StatusCode)}
+		}
 		return sms.Result{Outcome: sms.Accepted, ID: created.SID, Status: resp.StatusCode}
 	}
 	var apiErr struct {
@@ -141,12 +158,26 @@ func (s *Sender) send(ctx context.Context, m sms.Message) sms.Result {
 		Message string `json:"message"`
 	}
 	if readErr == nil {
-		_ = json.Unmarshal(body, &apiErr)
+		_ = json.Unmarshal(answer, &apiErr)
 	}
 	res := classify(resp.StatusCode, apiErr.Code)
 	res.Status, res.Code = resp.StatusCode, apiErr.Code
 	res.Err = &Error{Status: resp.StatusCode, Code: apiErr.Code, Message: apiErr.Message}
 	return res
+}
+
+// readMarker marks done once the request's body has been read to its end.
+type readMarker struct {
+	r    *strings.Reader
+	done *atomic.Bool
+}
+
+func (m *readMarker) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	if err == io.EOF {
+		m.done.Store(true)
+	}
+	return n, err
 }
 
 // callbackFor is the status callback URL for a message.
@@ -172,24 +203,27 @@ func classify(status, code int) sms.Result {
 		return sms.Result{Outcome: sms.Rejected, Cause: sms.CauseNumber}
 	case 21602, 21617, 21619: // no body; too long; nothing to send
 		return sms.Result{Outcome: sms.Invalid}
-	case 20003, 20005, 21212: // credentials; an account not active; a From that isn't a number
+	// Credentials; an account not active; a From that isn't the account's number; a
+	// Messaging Service that can't send.
+	case 20003, 20005, 20404, 21212, 21606, 21659, 21703, 21704, 21705:
 		return sms.Result{Outcome: sms.Refused, Provider: true}
-	case 20429: // the account's concurrency, refused before it was processed
+	case 20429, 21611: // the account's concurrency; the From number's queue is full
 		return sms.Result{Outcome: sms.Deferred, Provider: true}
 	case 14107: // more than 30 texts between the two numbers in 30 seconds
 		return sms.Result{Outcome: sms.Deferred}
 	}
 	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+	case status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound:
+		// The account, or the URL it is reached at.
 		return sms.Result{Outcome: sms.Refused, Provider: true}
-	case status == http.StatusTooManyRequests:
-		return sms.Result{Outcome: sms.Deferred, Provider: true}
-	case status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout:
-		// In front of Twilio's application, which hasn't seen the request.
+	case status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable:
 		return sms.Result{Outcome: sms.Deferred, Provider: true}
 	case status >= 500:
-		// Its own error, which doesn't say the message wasn't made.
+		// Including a gateway's 502 and 504, given after it passed the request on: none
+		// says the message wasn't made.
 		return sms.Result{Outcome: sms.Unknown}
+	case status >= 300 && status < 400:
+		return sms.Result{Outcome: sms.Refused, Provider: true}
 	}
 	return sms.Result{Outcome: sms.Refused}
 }

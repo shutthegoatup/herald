@@ -9,15 +9,16 @@ const (
 	EventSent EventKind = "sent"
 	// EventDelivered is a message the carrier says reached the handset.
 	EventDelivered EventKind = "delivered"
-	// EventUndeliverable is a message the number can't take: one that doesn't exist, isn't
-	// in service, or is a landline. The number is suppressed.
+	// EventUndeliverable is a message to a number that can't take texts: one that isn't
+	// valid, or isn't a mobile. The number is suppressed.
 	EventUndeliverable EventKind = "undeliverable"
 	// EventUnreachable is a message the handset couldn't be reached for, as when it is off
 	// or out of coverage, and which the carrier gave up on: the number may take the next.
 	EventUnreachable EventKind = "unreachable"
-	// EventUnknownNumber is a message whose number the carrier didn't know, which may be
-	// passing: three to the number within a week, with none delivered since, suppress it.
-	EventUnknownNumber EventKind = "unknown_number"
+	// EventSuspectNumber is a message whose number may not take texts: the carrier didn't
+	// know it, or couldn't be reached, as for a landline, which may be passing or the
+	// sender's. Three to the number within a week, with none delivered since, suppress it.
+	EventSuspectNumber EventKind = "suspect_number"
 	// EventFiltered is a message the carrier blocked as spam or for the sender's
 	// registration: the sender's problem, not the number's.
 	EventFiltered EventKind = "filtered"
