@@ -67,7 +67,7 @@ type Found struct {
 
 // ErrProviderBusy is a lookup the provider refused for its rate: the sweep stops, giving
 // the message back uncounted, rather than ask of the rest.
-var ErrProviderBusy = errors.New("herald: the provider is limiting the lookups' rate")
+var ErrProviderBusy = errors.New("herald: the provider is busy")
 
 // Swept is what a sweep did.
 type Swept struct {

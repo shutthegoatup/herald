@@ -294,3 +294,19 @@ func TestAnUnclassifiedBounceHasItsWebhooksKey(t *testing.T) {
 		t.Errorf("bounce %s %s, want the webhook's %s %s", ev.Kind, ev.Key, webhook[0].Kind, webhook[0].Key)
 	}
 }
+
+func TestALookupWhenSmtp2goLimitsTheRateIsProviderBusy(t *testing.T) {
+	t.Parallel()
+	for status, busy := range map[int]bool{http.StatusTooManyRequests: true, http.StatusBadRequest: false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		t.Cleanup(srv.Close)
+		a, err := NewAPI(APIConfig{Key: "k", URL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = a.LookupEmail(t.Context(), herald.SentEmail{Recipient: "a@example.org", SentAt: time.Now()})
+		if err == nil || errors.Is(err, herald.ErrProviderBusy) != busy {
+			t.Errorf("a %d: %v, want busy %v", status, err, busy)
+		}
+	}
+}
