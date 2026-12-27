@@ -12,6 +12,8 @@ import (
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
+	"github.com/shutthegoatup/herald/sms"
 )
 
 func TestTextConformance(t *testing.T) { heraldtest.RunText(t, textHarness{}) }
@@ -27,17 +29,17 @@ func (q textQueue) Events() herald.Queue { return q.events }
 
 func (textHarness) TextQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.TextQueue {
 	t.Helper()
-	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Logger: heraldtest.Logger(t)})
+	d, err := drover.New(pool, drover.Config{Schema: storetest.Schema(t, "herald_drover"), Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return textQueue{NewText(d, Config{Logger: heraldtest.Logger(t)}), NewTextEvents(d, Config{Logger: heraldtest.Logger(t)})}
+	return textQueue{NewText(d, Config{Logger: storetest.Logger(t)}), NewTextEvents(d, Config{Logger: storetest.Logger(t)})}
 }
 
-func (q textQueue) Prepare(t testing.TB, m *herald.Texter) {
+func (q textQueue) Prepare(t testing.TB, m *sms.Texter) {
 	t.Helper()
 	if err := q.DeclareText(t.Context(), m, 100, time.Second); err != nil {
 		t.Fatal(err)
@@ -47,13 +49,13 @@ func (q textQueue) Prepare(t testing.TB, m *herald.Texter) {
 	}
 }
 
-func (q textQueue) Work(t testing.TB, m *herald.Texter, concurrency int) func() {
+func (q textQueue) Work(t testing.TB, m *sms.Texter, concurrency int) func() {
 	t.Helper()
 	w := drover.NewWorker(q.drover, drover.WorkerConfig{
 		PollInterval:    2 * time.Millisecond,
 		PollIntervalMax: 5 * time.Millisecond,
 		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
-		Logger:          heraldtest.Logger(t),
+		Logger:          storetest.Logger(t),
 		// Shorter than a send, so a shutdown cancels it, and the Texter's grace carries it.
 		ShutdownTimeout: 50 * time.Millisecond,
 	})

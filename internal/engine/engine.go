@@ -14,6 +14,21 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/herald"
+)
+
+const (
+	// DefaultSendLimit and DefaultShutdownGrace are a channel's, unless it is configured.
+	DefaultSendLimit     = 2 * time.Minute
+	DefaultShutdownGrace = 5 * time.Second
+	// SendSlack is how much longer than its SendLimit and ShutdownGrace a send may seem to
+	// take, for the time to record it and clocks that differ, before it is taken to be lost.
+	SendSlack = 30 * time.Second
+	// HoldBase is a provider's first hold, doubling for each since it last accepted a message,
+	// to at most MaxHold.
+	HoldBase = 30 * time.Second
+	MaxHold  = time.Hour
 )
 
 // Verdict is what a provider's answer means for the run.
@@ -51,22 +66,6 @@ const (
 	// Refused is a Failed verdict: the channel reads the answer for its own reason.
 	Refused
 )
-
-// NextKind is what the run does next.
-type NextKind int
-
-const (
-	Done NextKind = iota + 1
-	RetryLater
-	Wait
-)
-
-// Next is what the run does next, and after how long.
-type Next struct {
-	Kind  NextKind
-	After time.Duration
-	Err   error
-}
 
 // Pending is a message locked to be sent, with what the engine decides by.
 type Pending[M, O any] struct {
@@ -156,12 +155,12 @@ func New[M, O, R any](ch Channel[M, O, R], cfg Config) *Engine[M, O, R] {
 // Attempt makes run's send, if its message is due, its recipient isn't suppressed and the
 // provider isn't held, and records what came of it. The mark commits before the provider
 // is asked.
-func (e *Engine[M, O, R]) Attempt(ctx context.Context, run uuid.UUID) (Next, error) {
+func (e *Engine[M, O, R]) Attempt(ctx context.Context, run uuid.UUID) (herald.Next, error) {
 	if ctx.Err() != nil {
-		return Next{Kind: Wait}, nil
+		return herald.Next{Kind: herald.NextWait}, nil
 	}
 	var (
-		next = Next{Kind: Done}
+		next = herald.Next{Kind: herald.NextDone}
 		send *Pending[M, O]
 	)
 	// The mark commits whether or not ctx ends meanwhile: a mark cancelled half-way could be
@@ -186,21 +185,21 @@ func (e *Engine[M, O, R]) Attempt(ctx context.Context, run uuid.UUID) (Next, err
 }
 
 // prepare decides, holding the message, whether it is sent now: if it is, it marks the send.
-func (e *Engine[M, O, R]) prepare(ctx context.Context, tx pgx.Tx, p Pending[M, O]) (Next, *Pending[M, O], error) {
+func (e *Engine[M, O, R]) prepare(ctx context.Context, tx pgx.Tx, p Pending[M, O]) (herald.Next, *Pending[M, O], error) {
 	now := p.Now
 	switch {
 	case p.SendingAt != nil && p.Answer != nil:
 		res, err := e.ch.ReadAnswer(p.Answer)
 		if err != nil {
-			return Next{}, nil, err
+			return herald.Next{}, nil, err
 		}
 		next, err := e.record(ctx, tx, Sent[O]{ID: p.ID, Attempts: p.Attempts, Now: now, Of: p.Of}, res)
 		return next, nil, err
 	case p.SendingAt != nil:
 		if since := now.Sub(*p.SendingAt); since < e.cfg.LostAfter {
-			return Next{Kind: Wait, After: e.cfg.LostAfter - since}, nil, nil
+			return herald.Next{Kind: herald.NextWait, After: e.cfg.LostAfter - since}, nil, nil
 		}
-		return Next{Kind: Done}, nil, e.ch.SettleUnknown(ctx, tx, p.Of, p.ID, p.Attempts, now, e.ch.Lost())
+		return herald.Next{Kind: herald.NextDone}, nil, e.ch.SettleUnknown(ctx, tx, p.Of, p.ID, p.Attempts, now, e.ch.Lost())
 	case p.NotAfter != nil && !now.Before(*p.NotAfter):
 		next, err := e.fail(ctx, tx, p.Of, p.ID, p.Attempts, now, Expired, nil)
 		return next, nil, err
@@ -208,17 +207,17 @@ func (e *Engine[M, O, R]) prepare(ctx context.Context, tx pgx.Tx, p Pending[M, O
 		next, err := e.fail(ctx, tx, p.Of, p.ID, p.Attempts, now, Suppressed, nil)
 		return next, nil, err
 	case now.Before(p.NextAttemptAt):
-		return Next{Kind: Wait, After: until(p.NextAttemptAt.Sub(now), now, p.NotAfter)}, nil, nil
+		return herald.Next{Kind: herald.NextWait, After: until(p.NextAttemptAt.Sub(now), now, p.NotAfter)}, nil, nil
 	case p.HeldUntil != nil && now.Before(*p.HeldUntil):
 		held := p.HeldUntil.Sub(now)
 		// Spread over as long again, so a backlog doesn't come back at once.
-		return Next{Kind: Wait, After: until(held+rand.N(held), now, p.NotAfter)}, nil, nil
+		return herald.Next{Kind: herald.NextWait, After: until(held+rand.N(held), now, p.NotAfter)}, nil, nil
 	}
 	if err := e.ch.MarkSending(ctx, tx, p.ID, now); err != nil {
-		return Next{}, nil, err
+		return herald.Next{}, nil, err
 	}
 	p.SendingAt = &now
-	return Next{}, &p, nil
+	return herald.Next{}, &p, nil
 }
 
 // until is wait, or less if the message expires sooner, so it fails as expired on time.
@@ -254,7 +253,7 @@ func (e *Engine[M, O, R]) sendOnce(ctx context.Context, m M) R {
 // settle records what came of the send marked at send.SendingAt. A record that fails, as on
 // a hook's error, is tried again; one that keeps failing leaves the answer with the mark,
 // for the next run to record, and is herald's fault.
-func (e *Engine[M, O, R]) settle(ctx context.Context, send Pending[M, O], res R) (Next, error) {
+func (e *Engine[M, O, R]) settle(ctx context.Context, send Pending[M, O], res R) (herald.Next, error) {
 	for try := 1; ; try++ {
 		next, err := e.settleOnce(ctx, send, res)
 		if err == nil {
@@ -262,7 +261,7 @@ func (e *Engine[M, O, R]) settle(ctx context.Context, send Pending[M, O], res R)
 		}
 		if try == e.cfg.RecordTries || ctx.Err() != nil {
 			e.ch.KeepAnswer(ctx, send.ID, *send.SendingAt, res)
-			return Next{}, err
+			return herald.Next{}, err
 		}
 		select {
 		case <-ctx.Done():
@@ -271,8 +270,8 @@ func (e *Engine[M, O, R]) settle(ctx context.Context, send Pending[M, O], res R)
 	}
 }
 
-func (e *Engine[M, O, R]) settleOnce(ctx context.Context, send Pending[M, O], res R) (Next, error) {
-	next := Next{Kind: Done}
+func (e *Engine[M, O, R]) settleOnce(ctx context.Context, send Pending[M, O], res R) (herald.Next, error) {
+	next := herald.Next{Kind: herald.NextDone}
 	err := e.cfg.InTx(ctx, func(tx pgx.Tx) error {
 		s, ok, err := e.ch.LockSent(ctx, tx, send.ID, *send.SendingAt)
 		if err != nil || !ok {
@@ -282,61 +281,61 @@ func (e *Engine[M, O, R]) settleOnce(ctx context.Context, send Pending[M, O], re
 		return err
 	})
 	if err != nil {
-		return Next{}, err
+		return herald.Next{}, err
 	}
 	return next, nil
 }
 
-func (e *Engine[M, O, R]) record(ctx context.Context, tx pgx.Tx, s Sent[O], res R) (Next, error) {
+func (e *Engine[M, O, R]) record(ctx context.Context, tx pgx.Tx, s Sent[O], res R) (herald.Next, error) {
 	now := s.Now
 	v := e.ch.Verdict(res)
 	// A late answer that settles the message replaces the guess; one that would send it
 	// again can't, as it was given up on.
 	if s.Unknown && !v.settles() {
-		return Next{Kind: Done}, nil
+		return herald.Next{Kind: herald.NextDone}, nil
 	}
 	answered := s.Attempts + 1
 	switch v {
 	case Accepted:
 		if err := e.ch.Accept(ctx, tx, s, answered, res); err != nil {
-			return Next{}, err
+			return herald.Next{}, err
 		}
-		return Next{Kind: Done}, nil
+		return herald.Next{Kind: herald.NextDone}, nil
 	case Cancelled:
-		return Next{Kind: Wait}, e.ch.Clear(ctx, tx, s.ID, now, now, res)
+		return herald.Next{Kind: herald.NextWait}, e.ch.Clear(ctx, tx, s.ID, now, now, res)
 	case Invalid:
 		return e.fail(ctx, tx, s.Of, s.ID, s.Attempts, now, BadMessage, &res)
 	case Hold:
 		until, err := e.ch.HoldProvider(ctx, tx, s.ID, now, res)
 		if err != nil {
-			return Next{}, err
+			return herald.Next{}, err
 		}
 		held := until.Sub(now)
-		return Next{Kind: Wait, After: held + rand.N(held)}, nil
+		return herald.Next{Kind: herald.NextWait, After: held + rand.N(held)}, nil
 	case Retry:
 		if int(answered) > len(e.cfg.Retry) {
 			return e.fail(ctx, tx, s.Of, s.ID, answered, now, Exhausted, &res)
 		}
 		wait := e.cfg.Retry[answered-1]
 		if err := e.ch.Requeue(ctx, tx, s, answered, now.Add(wait), res); err != nil {
-			return Next{}, err
+			return herald.Next{}, err
 		}
-		return Next{Kind: RetryLater, After: wait, Err: e.ch.Err(res)}, nil
+		return herald.Next{Kind: herald.NextRetry, After: wait, Err: e.ch.Err(res)}, nil
 	case Failed:
 		return e.fail(ctx, tx, s.Of, s.ID, answered, now, Refused, &res)
 	case Unknown:
 		if err := e.ch.SettleUnknown(ctx, tx, s.Of, s.ID, answered, now, res); err != nil {
-			return Next{}, err
+			return herald.Next{}, err
 		}
-		return Next{Kind: Done}, nil
+		return herald.Next{Kind: herald.NextDone}, nil
 	}
-	return Next{}, errors.New("herald: a send's answer has no verdict")
+	return herald.Next{}, errors.New("herald: a send's answer has no verdict")
 }
 
-func (e *Engine[M, O, R]) fail(ctx context.Context, tx pgx.Tx, of O, id uuid.UUID, attempts int32, now time.Time, why Why, r *R) (Next, error) {
+func (e *Engine[M, O, R]) fail(ctx context.Context, tx pgx.Tx, of O, id uuid.UUID, attempts int32, now time.Time, why Why, r *R) (herald.Next, error) {
 	runErr, err := e.ch.Fail(ctx, tx, of, id, attempts, now, why, r)
 	if err != nil {
-		return Next{}, err
+		return herald.Next{}, err
 	}
-	return Next{Kind: Done, Err: runErr}, nil
+	return herald.Next{Kind: herald.NextDone, Err: runErr}, nil
 }

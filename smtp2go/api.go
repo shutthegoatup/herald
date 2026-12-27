@@ -33,7 +33,7 @@ type APIConfig struct {
 }
 
 // API is smtp2go's API: it clears smtp2go's suppressions with herald's, as a
-// herald.ProviderSuppressions, and looks up what came of an email, as a herald.EmailLookup.
+// email.ProviderSuppressions, and looks up what came of an email, as an email.Lookup.
 // It is built from smtp2go's API reference, and not yet proven against its live API.
 type API struct {
 	key, url string
@@ -189,7 +189,7 @@ const (
 // sent, and returns those of the email, by the Message-ID herald set, as the webhooks
 // would have told them. smtp2go keeps activity for 5 days on its free plan and 30 on paid
 // ones: an email older isn't found.
-func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.LookedUp, error) {
+func (a *API) LookupEmail(ctx context.Context, e email.SentMessage) (email.LookedUp, error) {
 	req := activitySearch{
 		StartDate: e.SentAt.Add(-lookupBefore).UTC().Format(time.RFC3339),
 		// end_date is exclusive.
@@ -199,11 +199,11 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 		CustomHeaders: []string{"Message-ID"},
 		Limit:         1000,
 	}
-	var got herald.LookedUp
+	var got email.LookedUp
 	for range maxPages {
 		var page activity
 		if err := a.do(ctx, "/activity/search", req, &page); err != nil {
-			return herald.LookedUp{}, fmt.Errorf("smtp2go: searching for email %s: %w", e.ID, err)
+			return email.LookedUp{}, fmt.Errorf("smtp2go: searching for email %s: %w", e.ID, err)
 		}
 		for _, raw := range page.Data.Events {
 			// The recipient's other emails' events are skipped, unread.
@@ -215,7 +215,7 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 			}
 			var ae activityEvent
 			if err := json.Unmarshal(raw, &ae, lenient...); err != nil {
-				return herald.LookedUp{}, fmt.Errorf("smtp2go: reading an event of email %s: %w", e.ID, err)
+				return email.LookedUp{}, fmt.Errorf("smtp2go: reading an event of email %s: %w", e.ID, err)
 			}
 			got.Found = true
 			if ev, ok := ae.event(); ok {
@@ -232,47 +232,47 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 	if got.Found {
 		return got, nil
 	}
-	return herald.LookedUp{}, fmt.Errorf("smtp2go: searching for email %s: not in %d pages of the recipient's events", e.ID, maxPages)
+	return email.LookedUp{}, fmt.Errorf("smtp2go: searching for email %s: not in %d pages of the recipient's events", e.ID, maxPages)
 }
 
 // lenient reads what smtp2go sends as it comes.
 var lenient = []json.Options{jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)}
 
-// messageID is herald's EmailID of the Message-ID among the headers, however its name is
+// messageID is herald's email.ID of the Message-ID among the headers, however its name is
 // cased: zero if it is none, or not a string.
-func messageID(headers map[string]jsontext.Value) herald.EmailID {
+func messageID(headers map[string]jsontext.Value) email.ID {
 	for k, v := range headers {
 		var id string
 		if strings.EqualFold(k, "Message-ID") && json.Unmarshal(v, &id) == nil {
 			return emailID(id)
 		}
 	}
-	return herald.EmailID{}
+	return email.ID{}
 }
 
 // event is the activity event as its webhook would have told it, and whether herald acts
 // on its type.
-func (ae activityEvent) event() (herald.EmailEvent, bool) {
+func (ae activityEvent) event() (email.Event, bool) {
 	detail := ae.SMTPResponse
 	if detail == "" {
 		detail = ae.Reason
 	}
-	ev := herald.EmailEvent{Provider: Provider, Recipient: ae.Recipient, Detail: detail, OccurredAt: parseTime(ae.Date)}
+	ev := email.Event{Provider: Provider, Recipient: ae.Recipient, Detail: detail, OccurredAt: parseTime(ae.Date)}
 	switch ae.Event {
 	case "delivered":
-		ev.Kind = herald.EventDelivered
+		ev.Kind = email.EventDelivered
 	case "hard-bounced":
-		ev.Kind = herald.EventHardBounce
+		ev.Kind = email.EventHardBounce
 	case "soft-bounced":
-		ev.Kind = herald.EventSoftBounce
+		ev.Kind = email.EventSoftBounce
 	case "spam":
-		ev.Kind = herald.EventComplaint
+		ev.Kind = email.EventComplaint
 	case "rejected":
-		ev.Kind = herald.EventRejected
+		ev.Kind = email.EventRejected
 	case "unsubscribed":
-		ev.Kind = herald.EventUnsubscribed
+		ev.Kind = email.EventUnsubscribed
 	default:
-		return herald.EmailEvent{}, false
+		return email.Event{}, false
 	}
 	ev.Status, _ = email.ReplyStatus(ev.Detail)
 	ev.Kind = classify(ev.Kind, ev.Status)

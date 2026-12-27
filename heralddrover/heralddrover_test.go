@@ -13,6 +13,8 @@ import (
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
+	"github.com/shutthegoatup/herald/publisher"
 	"github.com/shutthegoatup/herald/webhooks"
 )
 
@@ -34,30 +36,30 @@ type testQueue struct {
 
 func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
 	t.Helper()
-	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Now: now, Logger: heraldtest.Logger(t)})
+	d, err := drover.New(pool, drover.Config{Schema: storetest.Schema(t, "herald_drover"), Now: now, Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return &testQueue{Queue: New(d, Config{Logger: heraldtest.Logger(t)}), pool: pool, now: now, remote: h.remote}
+	return &testQueue{Queue: New(d, Config{Logger: storetest.Logger(t)}), pool: pool, now: now, remote: h.remote}
 }
 
-func (q *testQueue) Prepare(t testing.TB, c *herald.Client) {
+func (q *testQueue) Prepare(t testing.TB, c *publisher.Client) {
 	t.Helper()
 	if err := q.Declare(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
+func (q *testQueue) Work(t testing.TB, c *publisher.Client, concurrency int) {
 	t.Helper()
 	w := drover.NewWorker(q.drover, drover.WorkerConfig{
 		PollInterval:    2 * time.Millisecond,
 		PollIntervalMax: 5 * time.Millisecond,
 		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
-		Logger:          heraldtest.Logger(t),
+		Logger:          storetest.Logger(t),
 	})
 	var d herald.Deliverer = c
 	if q.remote {
@@ -134,18 +136,18 @@ func (q *testQueue) Lose(t testing.TB, r herald.RunID) {
 	}
 }
 
-func newQueue(t *testing.T, cfg herald.Config) (*testQueue, *herald.Client) {
+func newQueue(t *testing.T, cfg publisher.Config) (*testQueue, *publisher.Client) {
 	t.Helper()
-	clock := heraldtest.NewClock()
-	q := harness{}.Queue(t, heraldtest.Pool(t), clock.Now).(*testQueue)
-	cfg.Schema = heraldtest.Schema(t, "herald_test")
+	clock := storetest.NewClock()
+	q := harness{}.Queue(t, storetest.Pool(t), clock.Now).(*testQueue)
+	cfg.Schema = storetest.Schema(t, "herald_test")
 	cfg.Queue = q
 	cfg.Now = clock.Now
 	if cfg.Sealer == nil {
 		cfg.Sealer = heraldtest.Sealer{}
 	}
-	cfg.Logger = heraldtest.Quiet
-	c, err := herald.New(heraldtest.Pool(t), cfg)
+	cfg.Logger = storetest.Quiet
+	c, err := publisher.New(storetest.Pool(t), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +160,7 @@ func newQueue(t *testing.T, cfg herald.Config) (*testQueue, *herald.Client) {
 
 func TestDeclareLeavesHeraldTheSchedule(t *testing.T) {
 	t.Parallel()
-	q, _ := newQueue(t, herald.Config{Retry: &webhooks.Retry{Schedule: []time.Duration{time.Minute}}})
+	q, _ := newQueue(t, publisher.Config{Retry: &webhooks.Retry{Schedule: []time.Duration{time.Minute}}})
 	info, err := q.drover.Queue(t.Context(), q.name)
 	if err != nil {
 		t.Fatal(err)
@@ -171,18 +173,18 @@ func TestDeclareLeavesHeraldTheSchedule(t *testing.T) {
 // One delivery whose runs herald can't finish, and its job.
 func faulting(t *testing.T) (runner, *drover.Job[job]) {
 	t.Helper()
-	q, c := newQueue(t, herald.Config{Sealer: heraldtest.Sealer{FailOpen: errors.New("key ring unavailable")}})
-	if _, _, err := c.CreateEndpoint(t.Context(), "t", herald.EndpointInput{URL: "https://example.com/a", EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
+	q, c := newQueue(t, publisher.Config{Sealer: heraldtest.Sealer{FailOpen: errors.New("key ring unavailable")}})
+	if _, _, err := c.CreateEndpoint(t.Context(), "t", publisher.EndpointInput{URL: "https://example.com/a", EventTypes: []publisher.EventType{publisher.AllEvents}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }, publisher.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var d herald.RunID
 	if err := q.pool.QueryRow(t.Context(), "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
-	return runner{client: c, logger: heraldtest.Logger(t)}, &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
+	return runner{client: c, logger: storetest.Logger(t)}, &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
 }
 
 // herald's own faults are waited out, counting nothing however long they last: herald
@@ -201,7 +203,7 @@ func TestHeraldsFaultsNeverCount(t *testing.T) {
 
 func TestShutdownDoesntCount(t *testing.T) {
 	t.Parallel()
-	q, c := newQueue(t, herald.Config{Sender: webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true})})
+	q, c := newQueue(t, publisher.Config{Sender: webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true})})
 	var cancel context.CancelCauseFunc
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = r.Body.Read(make([]byte, 1<<16))
@@ -209,17 +211,17 @@ func TestShutdownDoesntCount(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	t.Cleanup(slow.Close)
-	if _, _, err := c.CreateEndpoint(t.Context(), "t", herald.EndpointInput{URL: slow.URL, EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
+	if _, _, err := c.CreateEndpoint(t.Context(), "t", publisher.EndpointInput{URL: slow.URL, EventTypes: []publisher.EventType{publisher.AllEvents}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
+	if _, err := c.Publish(t.Context(), "t", "a", func() (any, error) { return nil, nil }, publisher.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var d herald.RunID
 	if err := q.pool.QueryRow(t.Context(), "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
-	r := runner{client: c, logger: heraldtest.Logger(t)}
+	r := runner{client: c, logger: storetest.Logger(t)}
 	j := &drover.Job[job]{Data: job{Run: d}, Attempt: 1}
 	for _, tt := range []struct {
 		cause error
@@ -245,10 +247,10 @@ func TestResultRefusesAnUnsetNext(t *testing.T) {
 // cut a slow endpoint short as herald's fault, never counted against it.
 func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 	t.Parallel()
-	pool := heraldtest.Pool(t)
+	pool := storetest.Pool(t)
 	d, err := drover.New(pool, drover.Config{
-		Schema: heraldtest.Schema(t, "herald_drover"),
-		Logger: heraldtest.Logger(t),
+		Schema: storetest.Schema(t, "herald_drover"),
+		Logger: storetest.Logger(t),
 		QueueDefaults: drover.QueueConfig{
 			TimeLimit: 300 * time.Millisecond, MaxAttempts: 1, Lease: time.Hour, RetryDelay: -1,
 			Backoff: drover.Exponential, RetryDelayMax: -1, MaxRunning: 1, RateLimit: 1, RatePeriod: time.Hour,
@@ -260,7 +262,7 @@ func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	c, err := herald.New(pool, herald.Config{Schema: heraldtest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: New(d, Config{}), Logger: heraldtest.Logger(t)})
+	c, err := publisher.New(pool, publisher.Config{Schema: storetest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: New(d, Config{}), Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

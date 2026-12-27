@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shutthegoatup/herald"
-	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
 	"github.com/shutthegoatup/herald/sms"
 )
 
@@ -50,7 +50,7 @@ func (q *runs) last() herald.RunID {
 // URL the Sender gave settles the text, and a STOP stops the next.
 func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 	t.Parallel()
-	pool := heraldtest.Pool(t)
+	pool := storetest.Pool(t)
 	var mu sync.Mutex
 	var callback string
 	sender := newSender(t, func(w http.ResponseWriter, r *http.Request) {
@@ -64,8 +64,8 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 		fmt.Fprint(w, `{"sid":"SM77","status":"queued"}`)
 	}, func(c *Config) { c.StatusCallback = statusURL })
 	sends, events := &runs{}, &runs{}
-	texter, err := herald.NewTexter(pool, herald.TexterConfig{
-		Schema: heraldtest.Schema(t, "herald_twilio"), Queue: sends, EventQueue: events, Sender: sender, Logger: quiet,
+	texter, err := sms.NewTexter(pool, sms.TexterConfig{
+		Schema: storetest.Schema(t, "herald_twilio"), Queue: sends, EventQueue: events, Sender: sender, Logger: quiet,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 	}
 	const to = "+447700900123"
 
-	id, err := texter.Send(t.Context(), "acme", sms.Message{To: to, Body: "Your code is 123456"}, herald.TextOptions{})
+	id, err := texter.Send(t.Context(), "acme", sms.Message{To: to, Body: "Your code is 123456"}, sms.SendOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 		t.Fatalf("status answered %d", w.Code)
 	}
 	apply()
-	if x, _ := texter.Get(t.Context(), "acme", id); x.State != herald.TextSent {
+	if x, _ := texter.Get(t.Context(), "acme", id); x.State != sms.StateSent {
 		t.Fatalf("a status naming only the SID left %s, want sent", x.State)
 	}
 	form := url.Values{"MessageSid": {"SM77"}, "MessageStatus": {"delivered"}, "To": {to}}
@@ -121,7 +121,7 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 	}
 	apply()
 	x, err := texter.Get(t.Context(), "acme", id)
-	if err != nil || x.State != herald.TextDelivered || x.ProviderID != "SM77" {
+	if err != nil || x.State != sms.StateDelivered || x.ProviderID != "SM77" {
 		t.Fatalf("text = %+v, %v; want delivered as SM77", x, err)
 	}
 
@@ -131,17 +131,17 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 	}
 	apply()
 	ss, err := texter.Suppressions(t.Context(), to)
-	if err != nil || !slices.ContainsFunc(ss, func(s herald.TextSuppression) bool { return s.Reason == herald.TextSuppressedOptedOut }) {
+	if err != nil || !slices.ContainsFunc(ss, func(s sms.Suppression) bool { return s.Reason == sms.SuppressedOptedOut }) {
 		t.Fatalf("Suppressions = %+v, %v; want the opt-out", ss, err)
 	}
-	next, err := texter.Send(t.Context(), "acme", sms.Message{To: to, Body: "Another code"}, herald.TextOptions{})
+	next, err := texter.Send(t.Context(), "acme", sms.Message{To: to, Body: "Another code"}, sms.SendOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := texter.Attempt(t.Context(), sends.last()); err != nil {
 		t.Fatal(err)
 	}
-	if x, _ := texter.Get(t.Context(), "acme", next); x.State != herald.TextFailed || x.Failure != herald.TextFailureSuppressed {
+	if x, _ := texter.Get(t.Context(), "acme", next); x.State != sms.StateFailed || x.Failure != sms.FailureSuppressed {
 		t.Errorf("a text after STOP = %+v, want suppressed unsent", x)
 	}
 }
@@ -151,7 +151,7 @@ func TestTwilioCallbacksSettleTextsAndNumbers(t *testing.T) {
 // accepted as Twilio's and settled by its status.
 func TestTwilioLookupSettlesATextWhoseAnswerWasLost(t *testing.T) {
 	t.Parallel()
-	pool := heraldtest.Pool(t)
+	pool := storetest.Pool(t)
 	var mu sync.Mutex
 	now := time.Now().UTC().Truncate(time.Second)
 	clock := func() time.Time {
@@ -178,8 +178,8 @@ func TestTwilioLookupSettlesATextWhoseAnswerWasLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	sends, events := &runs{}, &runs{}
-	texter, err := herald.NewTexter(pool, herald.TexterConfig{
-		Schema: heraldtest.Schema(t, "herald_twilio"), Queue: sends, EventQueue: events, Sender: sender, Lookup: api,
+	texter, err := sms.NewTexter(pool, sms.TexterConfig{
+		Schema: storetest.Schema(t, "herald_twilio"), Queue: sends, EventQueue: events, Sender: sender, Lookup: api,
 		LookupAfter: []time.Duration{time.Hour}, Logger: quiet, Now: clock,
 	})
 	if err != nil {
@@ -188,14 +188,14 @@ func TestTwilioLookupSettlesATextWhoseAnswerWasLost(t *testing.T) {
 	if err := texter.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	id, err := texter.Send(t.Context(), "acme", sms.Message{To: to, Body: body}, herald.TextOptions{})
+	id, err := texter.Send(t.Context(), "acme", sms.Message{To: to, Body: body}, sms.SendOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := texter.Attempt(t.Context(), sends.last()); err != nil {
 		t.Fatal(err)
 	}
-	if x, _ := texter.Get(t.Context(), "acme", id); x.State != herald.TextUnknown {
+	if x, _ := texter.Get(t.Context(), "acme", id); x.State != sms.StateUnknown {
 		t.Fatalf("a send answered 502 = %s, want unknown", x.State)
 	}
 	mu.Lock()
@@ -208,7 +208,7 @@ func TestTwilioLookupSettlesATextWhoseAnswerWasLost(t *testing.T) {
 	if _, err := texter.EventApplier().Attempt(t.Context(), events.last()); err != nil {
 		t.Fatal(err)
 	}
-	if x, _ := texter.Get(t.Context(), "acme", id); x.State != herald.TextDelivered || x.ProviderID != "SM42" || len(sends.ids) != 1 {
+	if x, _ := texter.Get(t.Context(), "acme", id); x.State != sms.StateDelivered || x.ProviderID != "SM42" || len(sends.ids) != 1 {
 		t.Errorf("text = %+v after %d sends; want delivered as SM42, sent once", x, len(sends.ids))
 	}
 }

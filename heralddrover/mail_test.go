@@ -11,7 +11,9 @@ import (
 	"github.com/shutthegoatup/drover"
 
 	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
 )
 
 func TestMailConformance(t *testing.T) { heraldtest.RunMail(t, mailHarness{}) }
@@ -27,17 +29,17 @@ func (q mailQueue) Events() herald.Queue { return q.events }
 
 func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQueue {
 	t.Helper()
-	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Logger: heraldtest.Logger(t)})
+	d, err := drover.New(pool, drover.Config{Schema: storetest.Schema(t, "herald_drover"), Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return mailQueue{NewEmail(d, Config{Logger: heraldtest.Logger(t)}), NewEmailEvents(d, Config{Logger: heraldtest.Logger(t)})}
+	return mailQueue{NewEmail(d, Config{Logger: storetest.Logger(t)}), NewEmailEvents(d, Config{Logger: storetest.Logger(t)})}
 }
 
-func (q mailQueue) Prepare(t testing.TB, m *herald.Mailer) {
+func (q mailQueue) Prepare(t testing.TB, m *email.Mailer) {
 	t.Helper()
 	if err := q.DeclareEmail(t.Context(), m, 100, time.Second); err != nil {
 		t.Fatal(err)
@@ -47,13 +49,13 @@ func (q mailQueue) Prepare(t testing.TB, m *herald.Mailer) {
 	}
 }
 
-func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() {
+func (q mailQueue) Work(t testing.TB, m *email.Mailer, concurrency int) func() {
 	t.Helper()
 	w := drover.NewWorker(q.drover, drover.WorkerConfig{
 		PollInterval:    2 * time.Millisecond,
 		PollIntervalMax: 5 * time.Millisecond,
 		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
-		Logger:          heraldtest.Logger(t),
+		Logger:          storetest.Logger(t),
 		// Shorter than a send, so a shutdown cancels it, and the Mailer's grace carries it.
 		ShutdownTimeout: 50 * time.Millisecond,
 	})

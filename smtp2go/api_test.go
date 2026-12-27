@@ -16,8 +16,8 @@ import (
 )
 
 var (
-	_ herald.ProviderSuppressions = (*API)(nil)
-	_ herald.EmailLookup          = (*API)(nil)
+	_ email.ProviderSuppressions = (*API)(nil)
+	_ email.Lookup               = (*API)(nil)
 )
 
 // fakeAPI answers each path with the answers given for it in turn, recording the bodies
@@ -172,14 +172,14 @@ func fakeEvent(event, messageID, response string) string {
 
 func TestALookupReadsTheEmailsActivity(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	other := "01890a5d-ac96-774b-bcce-b302099a8057"
 	a, f := newAPI(t, map[string][]string{"/v3/activity/search": {
 		activityEvents("page2", fakeEvent("processed", id, ""), fakeEvent("delivered", other, "250 OK")),
 		activityEvents("", fakeEvent("hard-bounced", id, "550 5.1.1 <ada@example.org>: Recipient address rejected: User unknown"), fakeEvent("opened", id, "")),
 	}})
 	sent := time.Date(2030, 1, 1, 11, 59, 58, 0, time.UTC)
-	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org", SentAt: sent})
+	got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "ada@example.org", SentAt: sent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestALookupReadsTheEmailsActivity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev.Kind != herald.EventHardBounce || ev.Key != webhook[0].Key || ev.Message != emailID || ev.Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) ||
+	if ev.Kind != email.EventHardBounce || ev.Key != webhook[0].Key || ev.Message != emailID || ev.Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) ||
 		!ev.OccurredAt.Equal(webhook[0].OccurredAt) || !strings.Contains(string(ev.Payload), "hard-bounced") {
 		t.Errorf("bounce %+v, want the webhook's %+v", ev, webhook[0])
 	}
@@ -208,22 +208,22 @@ func TestALookupReadsTheEmailsActivity(t *testing.T) {
 
 func TestALookupOfAnEmailSmtp2goDoesntHaveFindsNothing(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": {activityEvents("", fakeEvent("delivered", "01890a5d-ac96-774b-bcce-b302099a8057", "250 OK"))}})
-	if got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"}); err != nil || got.Found {
+	if got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "ada@example.org"}); err != nil || got.Found {
 		t.Errorf("looked up %+v, %v; want nothing found", got, err)
 	}
 }
 
 func TestALookupGivesUpOnEndlessPages(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	var pages []string
 	for range maxPages + 1 {
 		pages = append(pages, activityEvents("more"))
 	}
 	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": pages})
-	if _, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"}); err == nil {
+	if _, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "ada@example.org"}); err == nil {
 		t.Error("endless pages: nil error")
 	}
 }
@@ -249,7 +249,7 @@ func TestUnsuppressLeavesADomainsSuppression(t *testing.T) {
 
 func TestALookupSkipsTheEventsOfOtherEmailsItCantRead(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	odd := []string{
 		`{"event":"delivered","recipient":"ada@example.org","custom_headers":{"Message-ID":["<a@example.com>","<b@example.com>"]}}`,
 		`{"event":"delivered","event":"opened","recipient":"ada@example.org","custom_headers":{"Message-ID":"<01890a5d-ac96-774b-bcce-b302099a8057@example.com>"}}`,
@@ -258,31 +258,31 @@ func TestALookupSkipsTheEventsOfOtherEmailsItCantRead(t *testing.T) {
 	// Its own event names a field twice, as smtp2go may.
 	own := strings.Replace(fakeEvent("delivered", id, "250 OK"), `"host":"mx.example.org"`, `"host":"mx.example.org","host":"mx2.example.org"`, 1)
 	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": {activityEvents("", append(odd, own)...)}})
-	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"})
-	if err != nil || !got.Found || len(got.Events) != 1 || got.Events[0].Kind != herald.EventDelivered {
+	got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "ada@example.org"})
+	if err != nil || !got.Found || len(got.Events) != 1 || got.Events[0].Kind != email.EventDelivered {
 		t.Errorf("looked up %+v, %v; want the delivery, the others skipped", got, err)
 	}
 }
 
 func TestALookupPastItsPagesKeepsWhatItFound(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	pages := []string{activityEvents("more", fakeEvent("delivered", id, "250 OK"))}
 	for range maxPages {
 		pages = append(pages, activityEvents("more"))
 	}
 	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": pages})
-	if got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"}); err != nil || !got.Found || len(got.Events) != 1 {
+	if got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "ada@example.org"}); err != nil || !got.Found || len(got.Events) != 1 {
 		t.Errorf("looked up %+v, %v; want the delivery found on the first page", got, err)
 	}
 }
 
 func TestAnUnclassifiedBounceHasItsWebhooksKey(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	response := "550 5.1.1 <ada@example.org>: Recipient address rejected: User unknown"
 	a, _ := newAPI(t, map[string][]string{"/v3/activity/search": {activityEvents("", fakeEvent("soft-bounced", id, response))}})
-	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "ada@example.org"})
+	got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "ada@example.org"})
 	if err != nil || len(got.Events) != 1 {
 		t.Fatalf("looked up %+v, %v", got, err)
 	}
@@ -290,7 +290,7 @@ func TestAnUnclassifiedBounceHasItsWebhooksKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev := got.Events[0]; ev.Kind != herald.EventHardBounce || ev.Key != webhook[0].Key {
+	if ev := got.Events[0]; ev.Kind != email.EventHardBounce || ev.Key != webhook[0].Key {
 		t.Errorf("bounce %s %s, want the webhook's %s %s", ev.Kind, ev.Key, webhook[0].Kind, webhook[0].Key)
 	}
 }
@@ -304,7 +304,7 @@ func TestALookupWhenSmtp2goLimitsTheRateIsProviderBusy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = a.LookupEmail(t.Context(), herald.SentEmail{Recipient: "a@example.org", SentAt: time.Now()})
+		_, err = a.LookupEmail(t.Context(), email.SentMessage{Recipient: "a@example.org", SentAt: time.Now()})
 		if err == nil || errors.Is(err, herald.ErrProviderBusy) != busy {
 			t.Errorf("a %d: %v, want busy %v", status, err, busy)
 		}

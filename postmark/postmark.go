@@ -36,9 +36,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
-	"github.com/shutthegoatup/herald/internal/callback"
+	"github.com/shutthegoatup/herald/internal/emailcallback"
 )
 
 // Provider is the provider events from Postmark are stored under.
@@ -51,9 +50,9 @@ const MetadataKey = "herald-email"
 // Sender sends through s, setting each message's MetadataKey to its email's ID, as the
 // X-PM-Metadata- header Postmark reads and doesn't send on. Postmark keeps ten metadata
 // fields of a message: leave room for this one.
-func Sender(s herald.EmailSender) herald.EmailSender { return sender{next: s} }
+func Sender(s email.Relay) email.Relay { return sender{next: s} }
 
-type sender struct{ next herald.EmailSender }
+type sender struct{ next email.Relay }
 
 func (s sender) Send(ctx context.Context, m email.Message) email.Result {
 	h := maps.Clone(m.Header)
@@ -65,9 +64,9 @@ func (s sender) Send(ctx context.Context, m email.Message) email.Result {
 	return s.next.Send(ctx, m)
 }
 
-// Recorder stores email events: a *herald.Mailer.
+// Recorder stores email events: an *email.Mailer.
 type Recorder interface {
-	RecordEvent(ctx context.Context, ev herald.EmailEvent) (bool, error)
+	RecordEvent(ctx context.Context, ev email.Event) (bool, error)
 }
 
 // Config configures a Handler.
@@ -95,12 +94,12 @@ func Handler(r Recorder, cfg Config) (http.Handler, error) {
 		cfg.Logger = slog.Default()
 	}
 	secret := []byte(cfg.Secret)
-	return callback.Handler{
+	return emailcallback.Handler{
 		Provider: Provider, Recorder: r, Parse: Parse, Logger: cfg.Logger,
 		Challenge: `Basic realm="herald"`,
 		Authorized: func(r *http.Request) bool {
-			scheme, presented, ok := callback.Credentials(r)
-			return ok && scheme == "basic" && callback.Equal(presented, secret)
+			scheme, presented, ok := emailcallback.Credentials(r)
+			return ok && scheme == "basic" && emailcallback.Equal(presented, secret)
 		},
 	}, nil
 }
@@ -129,7 +128,7 @@ type webhook struct {
 
 // Parse reads a webhook's body into the events herald acts on: one, or none for a record
 // type such as an open. The event's Payload is the body.
-func Parse(body []byte) ([]herald.EmailEvent, error) {
+func Parse(body []byte) ([]email.Event, error) {
 	var w webhook
 	if err := json.Unmarshal(body, &w); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPayload, err)
@@ -139,15 +138,15 @@ func Parse(body []byte) ([]herald.EmailEvent, error) {
 		return nil, err
 	}
 	ev.Payload = body
-	return []herald.EmailEvent{ev}, nil
+	return []email.Event{ev}, nil
 }
 
 // policy is the status of a refusal Postmark attributes to the sender's reputation or
 // authentication, when its reply gives none of that cause.
 var policy = email.Status{Class: 5, Subject: 7, Detail: 1}
 
-func (w webhook) event() (herald.EmailEvent, bool, error) {
-	ev := herald.EmailEvent{Provider: Provider, Detail: w.Details}
+func (w webhook) event() (email.Event, bool, error) {
+	ev := email.Event{Provider: Provider, Detail: w.Details}
 	if ev.Detail == "" {
 		ev.Detail = w.Description
 	}
@@ -155,11 +154,11 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 	var at string
 	switch w.RecordType {
 	case "":
-		return herald.EmailEvent{}, false, fmt.Errorf("%w: no RecordType", ErrPayload)
+		return email.Event{}, false, fmt.Errorf("%w: no RecordType", ErrPayload)
 	case "Open", "Click", "Inbound":
-		return herald.EmailEvent{}, false, nil
+		return email.Event{}, false, nil
 	case "Delivery":
-		ev.Kind, ev.Recipient, at = herald.EventDelivered, w.Recipient, w.DeliveredAt
+		ev.Kind, ev.Recipient, at = email.EventDelivered, w.Recipient, w.DeliveredAt
 	case "Bounce", "SpamComplaint":
 		ev.Recipient, at = w.Email, w.BouncedAt
 		ev.Kind = bounceKind(w.Type)
@@ -170,9 +169,9 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 			// the email fails, and its recipient is no worse an address for it.
 			ev.Status = policy
 		}
-		ev.ProviderSuppressed = (w.Inactive || refused) && ev.Kind != herald.EventUnsubscribed
+		ev.ProviderSuppressed = (w.Inactive || refused) && ev.Kind != email.EventUnsubscribed
 		if w.RecordType == "SpamComplaint" {
-			ev.Kind = herald.EventComplaint
+			ev.Kind = email.EventComplaint
 		}
 		if (w.Type == "Blocked" || w.Type == "DMARCPolicy") && ev.Status.Cause() != email.CausePolicy {
 			ev.Status = policy
@@ -184,17 +183,17 @@ func (w webhook) event() (herald.EmailEvent, bool, error) {
 		// recipient's unsubscribing is news.
 		switch {
 		case !w.SuppressSending:
-			ev.Kind = herald.EventReactivated
+			ev.Kind = email.EventReactivated
 		case w.Origin == "Recipient" && w.SuppressionReason == "ManualSuppression":
-			ev.Kind = herald.EventUnsubscribed
+			ev.Kind = email.EventUnsubscribed
 		default:
-			ev.Kind = herald.EventOther
+			ev.Kind = email.EventOther
 		}
 	default:
-		ev.Kind, ev.Recipient = herald.EventOther, cmp.Or(w.Recipient, w.Email)
+		ev.Kind, ev.Recipient = email.EventOther, cmp.Or(w.Recipient, w.Email)
 	}
 	if ev.Recipient == "" {
-		return herald.EmailEvent{}, false, fmt.Errorf("%w: no recipient", ErrPayload)
+		return email.Event{}, false, fmt.Errorf("%w: no recipient", ErrPayload)
 	}
 	ev.Message = w.emailID()
 	ev.OccurredAt = parseTime(at)
@@ -215,28 +214,28 @@ func (w webhook) namesInactiveRecipient() bool {
 var inactiveCode = regexp.MustCompile(`\b406\b`)
 
 // bounceKind is what a bounce's Type, of Postmark's bounce types, means for its email.
-func bounceKind(typ string) herald.EmailEventKind {
+func bounceKind(typ string) email.EventKind {
 	switch typ {
 	case "HardBounce", "BadEmailAddress", "Blocked", "DMARCPolicy":
-		return herald.EventHardBounce
+		return email.EventHardBounce
 	case "SoftBounce", "DnsError":
-		return herald.EventSoftBounce
+		return email.EventSoftBounce
 	case "SpamComplaint":
-		return herald.EventComplaint
+		return email.EventComplaint
 	case "ManuallyDeactivated", "SMTPApiError":
-		return herald.EventRejected
+		return email.EventRejected
 	case "Unsubscribe":
-		return herald.EventUnsubscribed
+		return email.EventUnsubscribed
 	default:
 		// Transient is a delay Postmark goes on trying through; the rest, as auto-replies
 		// and challenges, say nothing of whether the email was delivered.
-		return herald.EventOther
+		return email.EventOther
 	}
 }
 
 // emailID reads the email's ID from the metadata Sender set, under its key as set or, if
 // that is missing, in another case; zero if it is missing or isn't one.
-func (w webhook) emailID() herald.EmailID {
+func (w webhook) emailID() email.ID {
 	v, ok := w.Metadata[MetadataKey]
 	if !ok {
 		keys := slices.Sorted(maps.Keys(w.Metadata))
@@ -245,9 +244,9 @@ func (w webhook) emailID() herald.EmailID {
 		}
 	}
 	s, _ := v.(string)
-	id, err := herald.ParseEmailID(strings.TrimSpace(s))
+	id, err := email.ParseID(strings.TrimSpace(s))
 	if err != nil {
-		return herald.EmailID{}
+		return email.ID{}
 	}
 	return id
 }

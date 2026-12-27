@@ -133,7 +133,7 @@ func (q *Queue) RescueAfter() time.Duration { return rescueAfter(q.timeout, defa
 // record.
 const defaultEmailTimeout = 3 * time.Minute
 
-// NewEmail returns a Queue for a herald.Mailer's sends, as New does for a Client's
+// NewEmail returns a Queue for an email.Mailer's sends, as New does for a Client's
 // attempts: its jobs are of their own kinds, herald.email.attempt and herald.email.sweep,
 // so both can be registered on one River client. Its queue defaults to "herald_email", and
 // its Timeout to 3 minutes, which must outlast the Mailer's SendLimit and ShutdownGrace and
@@ -150,7 +150,7 @@ func NewEmail(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	return q
 }
 
-// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.EventQueue,
+// NewEmailEvents returns a Queue for an email.Mailer's events, its MailerConfig.EventQueue,
 // whose workers are registered with Mailer.EventApplier. Its jobs are herald.email.event and
 // herald.email.event.sweep, and its queue defaults to "herald_email_events".
 func NewEmailEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
@@ -162,7 +162,7 @@ func NewEmailEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	return q
 }
 
-// NewText returns a Queue for a herald.Texter's sends, as NewEmail does for a Mailer's:
+// NewText returns a Queue for an sms.Texter's sends, as NewEmail does for a Mailer's:
 // its jobs are herald.text.attempt and herald.text.sweep, its queue defaults to
 // "herald_text", and its Timeout to 3 minutes, which must outlast the Texter's SendLimit and
 // ShutdownGrace and the record of a send.
@@ -178,7 +178,7 @@ func NewText(client *river.Client[pgx.Tx], cfg Config) *Queue {
 	return q
 }
 
-// NewTextEvents returns a Queue for a herald.Texter's events, its TexterConfig.EventQueue,
+// NewTextEvents returns a Queue for an sms.Texter's events, its TexterConfig.EventQueue,
 // whose workers are registered with Texter.EventApplier. Its jobs are herald.text.event and
 // herald.text.event.sweep, and its queue defaults to "herald_text_events".
 func NewTextEvents(client *river.Client[pgx.Tx], cfg Config) *Queue {
@@ -306,8 +306,8 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error
 }
 
 // Register adds the workers that run d's attempts and the sweep. d is what the queue was
-// made for: a *herald.Client, or herald.Via one in another process; a *herald.Mailer or a
-// *herald.Texter; or the EventApplier of either. Every River client that is started on herald's database must have them,
+// made for: a *publisher.Client, or publisher.Via one in another process; an *email.Mailer or a
+// *sms.Texter; or the EventApplier of either. Every River client that is started on herald's database must have them,
 // and SweepJob among its periodic jobs: River's rescuer and periodic jobs run on whichever
 // client is elected leader, and its rescuer discards a stuck job whose kind the leader
 // can't work.

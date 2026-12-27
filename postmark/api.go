@@ -36,8 +36,8 @@ type APIConfig struct {
 }
 
 // API is Postmark's API for a server's message stream: it clears Postmark's suppressions
-// with herald's, as a herald.ProviderSuppressions, and looks up what came of an email, as a
-// herald.EmailLookup.
+// with herald's, as an email.ProviderSuppressions, and looks up what came of an email, as a
+// email.Lookup.
 type API struct {
 	token, url, stream string
 	client             *http.Client
@@ -204,33 +204,33 @@ func (b *bounceID) UnmarshalJSON(data []byte) error {
 // LookupEmail asks Postmark for the email, by the metadata Sender set, and returns its
 // deliveries and bounces as the webhooks would have told them, with the same keys. An
 // email sent other than through Sender isn't found.
-func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.LookedUp, error) {
+func (a *API) LookupEmail(ctx context.Context, e email.SentMessage) (email.LookedUp, error) {
 	q := url.Values{
 		"count": {"1"}, "offset": {"0"}, "messagestream": {a.stream},
 		"metadata_" + MetadataKey: {e.ID.String()},
 	}
 	var found outbound
 	if err := a.do(ctx, http.MethodGet, "/messages/outbound?"+q.Encode(), nil, &found); err != nil {
-		return herald.LookedUp{}, fmt.Errorf("postmark: searching for email %s: %w", e.ID, err)
+		return email.LookedUp{}, fmt.Errorf("postmark: searching for email %s: %w", e.ID, err)
 	}
 	if len(found.Messages) == 0 {
-		return herald.LookedUp{}, nil
+		return email.LookedUp{}, nil
 	}
 	msg := found.Messages[0].MessageID
 	var d details
 	if err := a.do(ctx, http.MethodGet, "/messages/outbound/"+url.PathEscape(msg)+"/details", nil, &d); err != nil {
-		return herald.LookedUp{}, fmt.Errorf("postmark: reading message %s: %w", msg, err)
+		return email.LookedUp{}, fmt.Errorf("postmark: reading message %s: %w", msg, err)
 	}
-	got := herald.LookedUp{Found: true}
+	got := email.LookedUp{Found: true}
 	for _, me := range d.MessageEvents {
 		switch me.Type {
 		case "Delivered":
 			payload, err := json.Marshal(me)
 			if err != nil {
-				return herald.LookedUp{}, err
+				return email.LookedUp{}, err
 			}
-			ev := herald.EmailEvent{
-				Provider: Provider, Key: deliveryKey(msg, me.Recipient), Kind: herald.EventDelivered, Message: e.ID,
+			ev := email.Event{
+				Provider: Provider, Key: deliveryKey(msg, me.Recipient), Kind: email.EventDelivered, Message: e.ID,
 				Recipient: me.Recipient, Detail: me.Details.DeliveryMessage, OccurredAt: parseTime(me.ReceivedAt), Payload: payload,
 			}
 			ev.Status, _ = email.ReplyStatus(me.Details.DeliveryMessage)
@@ -241,7 +241,7 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 			}
 			ev, ok, err := a.bounce(ctx, string(me.Details.BounceID))
 			if err != nil {
-				return herald.LookedUp{}, err
+				return email.LookedUp{}, err
 			}
 			if ok {
 				ev.Message = e.ID
@@ -254,18 +254,18 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 
 // bounce reads one of Postmark's bounces, or spam complaints, as its webhook would have
 // told it.
-func (a *API) bounce(ctx context.Context, id string) (herald.EmailEvent, bool, error) {
+func (a *API) bounce(ctx context.Context, id string) (email.Event, bool, error) {
 	var w webhook
 	raw, err := a.doRaw(ctx, http.MethodGet, "/bounces/"+url.PathEscape(id), nil, &w)
 	if err != nil {
-		return herald.EmailEvent{}, false, fmt.Errorf("postmark: reading bounce %s: %w", id, err)
+		return email.Event{}, false, fmt.Errorf("postmark: reading bounce %s: %w", id, err)
 	}
 	if w.RecordType == "" {
 		w.RecordType = "Bounce"
 	}
 	ev, ok, err := w.event()
 	if err != nil || !ok {
-		return herald.EmailEvent{}, false, err
+		return email.Event{}, false, err
 	}
 	ev.Payload = raw
 	return ev, true, nil

@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/heralddrover"
 	"github.com/shutthegoatup/herald/smtp2go"
@@ -45,7 +44,7 @@ func Example_mailer() {
 	}
 	queue := heralddrover.NewEmail(d, heralddrover.Config{})
 	events := heralddrover.NewEmailEvents(d, heralddrover.Config{})
-	m, err := herald.NewMailer(pool, herald.MailerConfig{Queue: queue, EventQueue: events, Sender: sender})
+	m, err := email.NewMailer(pool, email.MailerConfig{Queue: queue, EventQueue: events, Sender: sender})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -76,7 +75,7 @@ func Example_mailer() {
 
 	if _, err := m.Send(ctx, "acme", email.Message{
 		From: "Alerts <alerts@example.com>", To: "ada@example.org", Subject: "Disk full", Text: "The disk is full.",
-	}, herald.SendOptions{}); err != nil {
+	}, email.SendOptions{}); err != nil {
 		log.Fatal(err)
 	}
 

@@ -17,6 +17,9 @@ import (
 	"github.com/shutthegoatup/drover"
 
 	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/email"
+	"github.com/shutthegoatup/herald/publisher"
+	"github.com/shutthegoatup/herald/sms"
 )
 
 // Config configures a Queue.
@@ -90,14 +93,14 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error
 
 // Declare creates the queue and its dead-letter queue, or updates them, for the client's
 // schedule. Run it after migrating drover, and again when the schedule changes.
-func (q *Queue) Declare(ctx context.Context, c *herald.Client) error {
+func (q *Queue) Declare(ctx context.Context, c *publisher.Client) error {
 	if q.kind != attempts {
 		return errors.New("heralddrover: Declare is for a Queue from New")
 	}
 	return q.declare(ctx, c.MaxAttempts(), -1, 0)
 }
 
-// NewEmail returns a Queue for a herald.Mailer's sends, as New does for a Client's
+// NewEmail returns a Queue for an email.Mailer's sends, as New does for a Client's
 // attempts. Its queue defaults to "herald_email": a Client's and a Mailer's runs can't
 // share one, since each finds nothing of the other's.
 func NewEmail(d *drover.Client, cfg Config) *Queue {
@@ -109,7 +112,7 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 	return q
 }
 
-// NewEmailEvents returns a Queue for a herald.Mailer's events, its MailerConfig.EventQueue,
+// NewEmailEvents returns a Queue for an email.Mailer's events, its MailerConfig.EventQueue,
 // whose workers are registered with Mailer.EventApplier. Its queue defaults to
 // "herald_email_events".
 func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
@@ -135,7 +138,7 @@ func (q *Queue) DeclareEmailEvents(ctx context.Context) error {
 // sends, as Declare does for a Client's attempts, on a Queue from NewEmail. rateLimit and ratePeriod
 // bound the sends that start across every worker, as the relay's own limit asks, such as
 // 10 a second; rateLimit 0 is no limit. A held relay's waits count as starts.
-func (q *Queue) DeclareEmail(ctx context.Context, m *herald.Mailer, rateLimit int, ratePeriod time.Duration) error {
+func (q *Queue) DeclareEmail(ctx context.Context, m *email.Mailer, rateLimit int, ratePeriod time.Duration) error {
 	if q.kind != emails {
 		return errors.New("heralddrover: DeclareEmail is for a Queue from NewEmail")
 	}
@@ -145,7 +148,7 @@ func (q *Queue) DeclareEmail(ctx context.Context, m *herald.Mailer, rateLimit in
 	return q.declare(ctx, m.MaxAttempts(), rateLimit, ratePeriod)
 }
 
-// NewText returns a Queue for a herald.Texter's sends, as NewEmail does for a Mailer's.
+// NewText returns a Queue for an sms.Texter's sends, as NewEmail does for a Mailer's.
 // Its queue defaults to "herald_text".
 func NewText(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
@@ -156,7 +159,7 @@ func NewText(d *drover.Client, cfg Config) *Queue {
 	return q
 }
 
-// NewTextEvents returns a Queue for a herald.Texter's events, its TexterConfig.EventQueue,
+// NewTextEvents returns a Queue for an sms.Texter's events, its TexterConfig.EventQueue,
 // whose workers are registered with Texter.EventApplier. Its queue defaults to
 // "herald_text_events".
 func NewTextEvents(d *drover.Client, cfg Config) *Queue {
@@ -172,7 +175,7 @@ func NewTextEvents(d *drover.Client, cfg Config) *Queue {
 // as DeclareEmail does for a Mailer's, on a Queue from NewText. rateLimit and ratePeriod
 // bound the sends that start across every worker, as the provider's own limit asks;
 // rateLimit 0 is no limit. A held provider's waits count as starts.
-func (q *Queue) DeclareText(ctx context.Context, t *herald.Texter, rateLimit int, ratePeriod time.Duration) error {
+func (q *Queue) DeclareText(ctx context.Context, t *sms.Texter, rateLimit int, ratePeriod time.Duration) error {
 	if q.kind != texts {
 		return errors.New("heralddrover: DeclareText is for a Queue from NewText")
 	}
@@ -216,9 +219,9 @@ func (q *Queue) declare(ctx context.Context, maxAttempts, rateLimit int, ratePer
 }
 
 // Register has the worker run d's attempts and abandon what drover gives up on. d is what
-// the queue was declared for: a *herald.Client, whose attempts need the worker on herald's
-// database, or herald.Via one in another process, for a worker that has no database, such
-// as one on drover's HTTP transport; a *herald.Mailer or a *herald.Texter; or the
+// the queue was declared for: a *publisher.Client, whose attempts need the worker on herald's
+// database, or publisher.Via one in another process, for a worker that has no database, such
+// as one on drover's HTTP transport; an *email.Mailer or an *sms.Texter; or the
 // EventApplier of either.
 func (q *Queue) Register(w *drover.Worker, d herald.Deliverer, opts ...drover.WorkOption) {
 	r := runner{client: d, logger: q.logger}

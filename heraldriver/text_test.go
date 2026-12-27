@@ -13,6 +13,8 @@ import (
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
+	"github.com/shutthegoatup/herald/sms"
 )
 
 func TestTextConformance(t *testing.T) { heraldtest.RunText(t, textHarness{}) }
@@ -30,31 +32,31 @@ func (q textQueue) Events() herald.Queue { return q.events }
 
 func (textHarness) TextQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.TextQueue {
 	t.Helper()
-	schema := heraldtest.Schema(t, "herald_river")
+	schema := storetest.Schema(t, "herald_river")
 	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
-	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: heraldtest.Logger(t)})
+	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Migrate(t.Context(), rivermigrate.DirectionUp, nil); err != nil {
 		t.Fatal(err)
 	}
-	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Schema: schema, Logger: heraldtest.Logger(t)})
+	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Schema: schema, Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return textQueue{
-		Queue:  NewText(rc, Config{Logger: heraldtest.Logger(t), SweepInterval: 50 * time.Millisecond}),
-		events: NewTextEvents(rc, Config{Logger: heraldtest.Logger(t), SweepInterval: 50 * time.Millisecond}),
+		Queue:  NewText(rc, Config{Logger: storetest.Logger(t), SweepInterval: 50 * time.Millisecond}),
+		events: NewTextEvents(rc, Config{Logger: storetest.Logger(t), SweepInterval: 50 * time.Millisecond}),
 		pool:   pool, schema: schema,
 	}
 }
 
-func (textQueue) Prepare(testing.TB, *herald.Texter) {}
+func (textQueue) Prepare(testing.TB, *sms.Texter) {}
 
-func (q textQueue) Work(t testing.TB, m *herald.Texter, concurrency int) func() {
+func (q textQueue) Work(t testing.TB, m *sms.Texter, concurrency int) func() {
 	t.Helper()
 	workers := river.NewWorkers()
 	if err := q.Register(workers, m); err != nil {
@@ -65,7 +67,7 @@ func (q textQueue) Work(t testing.TB, m *herald.Texter, concurrency int) func() 
 	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{
 		Schema:               q.schema,
-		Logger:               heraldtest.Logger(t),
+		Logger:               storetest.Logger(t),
 		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}, q.events.queue: {MaxWorkers: concurrency}},
 		Workers:              workers,
 		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob(), q.events.SweepJob()},

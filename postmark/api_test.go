@@ -14,8 +14,8 @@ import (
 )
 
 var (
-	_ herald.ProviderSuppressions = (*API)(nil)
-	_ herald.EmailLookup          = (*API)(nil)
+	_ email.ProviderSuppressions = (*API)(nil)
+	_ email.Lookup               = (*API)(nil)
 )
 
 // api answers each request to clear a suppression with status and body, recording it.
@@ -123,7 +123,7 @@ func postmarkAPI(t *testing.T, routes map[string]string) (*API, *[]string) {
 
 func TestALookupReadsTheMessagesDeliveriesAndBounces(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	// Postmark's bounces API may not give the message's metadata: the email is the one asked about.
 	bounce := strings.Replace(string(fixture(t, "bounce")), `"herald-email": "`+id+`"`, `"other": "x"`, 1)
 	a, seen := postmarkAPI(t, map[string]string{
@@ -134,7 +134,7 @@ func TestALookupReadsTheMessagesDeliveriesAndBounces(t *testing.T) {
 			{"Recipient":"margareth@nasa.com","Type":"Bounced","ReceivedAt":"2026-11-05T12:00:00-05:00","Details":{"Summary":"smtp;550 5.1.1","BounceID":"692560173"}}]}`,
 		"/bounces/692560173": bounce,
 	})
-	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "margareth@nasa.com"})
+	got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "margareth@nasa.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,12 +143,12 @@ func TestALookupReadsTheMessagesDeliveriesAndBounces(t *testing.T) {
 	}
 	d, b := got.Events[0], got.Events[1]
 	webhook := parseOne(t, string(fixture(t, "delivery")))
-	if d.Kind != herald.EventDelivered || d.Key != webhook.Key || d.Message != emailID || d.Recipient != "margareth@nasa.com" ||
+	if d.Kind != email.EventDelivered || d.Key != webhook.Key || d.Message != emailID || d.Recipient != "margareth@nasa.com" ||
 		d.Status != (email.Status{Class: 2}) || !d.OccurredAt.Equal(webhook.OccurredAt) {
 		t.Errorf("delivery %+v, want the webhook's %+v", d, webhook)
 	}
 	wb := parseOne(t, bounce)
-	if b.Kind != herald.EventHardBounce || b.Key != wb.Key || b.Message != emailID || !b.ProviderSuppressed || string(b.Payload) != bounce {
+	if b.Kind != email.EventHardBounce || b.Key != wb.Key || b.Message != emailID || !b.ProviderSuppressed || string(b.Payload) != bounce {
 		t.Errorf("bounce %+v, want the webhook's %+v", b, wb)
 	}
 	if q := (*seen)[0]; !strings.Contains(q, "metadata_herald-email="+id) || !strings.Contains(q, "messagestream=outbound") {
@@ -158,9 +158,9 @@ func TestALookupReadsTheMessagesDeliveriesAndBounces(t *testing.T) {
 
 func TestALookupOfAMessagePostmarkDoesntHaveFindsNothing(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	a, seen := postmarkAPI(t, map[string]string{"/messages/outbound": `{"TotalCount":0,"Messages":[]}`})
-	if got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID}); err != nil || got.Found || len(got.Events) != 0 {
+	if got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID}); err != nil || got.Found || len(got.Events) != 0 {
 		t.Errorf("looked up %+v, %v; want nothing found", got, err)
 	}
 	if len(*seen) != 1 {
@@ -170,19 +170,19 @@ func TestALookupOfAMessagePostmarkDoesntHaveFindsNothing(t *testing.T) {
 
 func TestALookupSaysWhatFailed(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	a, _ := postmarkAPI(t, map[string]string{
 		"/messages/outbound":            `{"TotalCount":1,"Messages":[{"MessageID":"m1","Status":"Sent"}]}`,
 		"/messages/outbound/m1/details": `{"MessageEvents":[{"Type":"Bounced","Details":{"BounceID":"9"}}]}`,
 	})
-	if _, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID}); err == nil || !strings.Contains(err.Error(), "bounce 9") {
+	if _, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID}); err == nil || !strings.Contains(err.Error(), "bounce 9") {
 		t.Errorf("a bounce Postmark can't read: %v, want an error naming it", err)
 	}
 }
 
 func TestALookupReadsABounceIDGivenAsANumber(t *testing.T) {
 	t.Parallel()
-	emailID, _ := herald.ParseEmailID(id)
+	emailID, _ := email.ParseID(id)
 	a, _ := postmarkAPI(t, map[string]string{
 		"/messages/outbound": `{"TotalCount":1,"Messages":[{"MessageID":"m1","Status":"Sent"}]}`,
 		"/messages/outbound/m1/details": `{"MessageID":"m1","Status":"Sent","MessageEvents":[
@@ -190,8 +190,8 @@ func TestALookupReadsABounceIDGivenAsANumber(t *testing.T) {
 			{"Recipient":"margareth@nasa.com","Type":"Bounced","ReceivedAt":"2026-11-05T12:00:00-05:00","Details":{"BounceID":null}}]}`,
 		"/bounces/692560173": string(fixture(t, "bounce")),
 	})
-	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "margareth@nasa.com"})
-	if err != nil || len(got.Events) != 1 || got.Events[0].Kind != herald.EventHardBounce {
+	got, err := a.LookupEmail(t.Context(), email.SentMessage{ID: emailID, Recipient: "margareth@nasa.com"})
+	if err != nil || len(got.Events) != 1 || got.Events[0].Kind != email.EventHardBounce {
 		t.Errorf("LookupEmail = %+v, %v; want the numbered bounce", got, err)
 	}
 }
@@ -208,7 +208,7 @@ func TestALookupWhenPostmarkIsBusyIsProviderBusy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = a.LookupEmail(t.Context(), herald.SentEmail{Recipient: "a@example.org"})
+		_, err = a.LookupEmail(t.Context(), email.SentMessage{Recipient: "a@example.org"})
 		if err == nil || errors.Is(err, herald.ErrProviderBusy) != busy {
 			t.Errorf("a %d: %v, want busy %v", status, err, busy)
 		}

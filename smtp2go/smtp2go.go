@@ -9,9 +9,9 @@
 // for an event: this package reads them as documented, and is not yet proven against
 // smtp2go's own. Each event is kept as it came, for when it isn't read as it should be.
 //
-// API clears smtp2go's suppressions with herald's (herald.MailerConfig.ProviderSuppressions),
-// and looks emails up in smtp2go's activity for herald.Mailer.Sweep
-// (herald.MailerConfig.Lookup), by the recipient and the Message-ID herald sets. An event
+// API clears smtp2go's suppressions with herald's (email.MailerConfig.ProviderSuppressions),
+// and looks emails up in smtp2go's activity for email.Mailer.Sweep
+// (email.MailerConfig.Lookup), by the recipient and the Message-ID herald sets. An event
 // looked up and its webhook are stored once if smtp2go gives them the same time. Both rest
 // on smtp2go's API reference alone: that its activity gives the Message-ID as a custom
 // header, and that the reasons its suppressions are listed with are those it removes, are
@@ -33,17 +33,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
-	"github.com/shutthegoatup/herald/internal/callback"
+	"github.com/shutthegoatup/herald/internal/emailcallback"
 )
 
 // Provider is the provider events from smtp2go are stored under.
 const Provider = "smtp2go"
 
-// Recorder stores email events: a *herald.Mailer.
+// Recorder stores email events: an *email.Mailer.
 type Recorder interface {
-	RecordEvent(ctx context.Context, ev herald.EmailEvent) (bool, error)
+	RecordEvent(ctx context.Context, ev email.Event) (bool, error)
 }
 
 // Config configures a Handler.
@@ -72,12 +71,12 @@ func Handler(r Recorder, cfg Config) (http.Handler, error) {
 		cfg.Logger = slog.Default()
 	}
 	secret := []byte(cfg.Secret)
-	return callback.Handler{
+	return emailcallback.Handler{
 		Provider: Provider, Recorder: r, Parse: Parse, Logger: cfg.Logger,
 		Challenge: `Bearer, Basic realm="herald"`,
 		Authorized: func(r *http.Request) bool {
-			_, presented, ok := callback.Credentials(r)
-			return ok && callback.Equal(presented, secret)
+			_, presented, ok := emailcallback.Credentials(r)
+			return ok && emailcallback.Equal(presented, secret)
 		},
 	}, nil
 }
@@ -89,7 +88,7 @@ var ErrPayload = errors.New("smtp2go: unreadable webhook")
 // for an event such as an open. A JSON body may hold one event or an array of them; the
 // events of an array that can be read are returned with an error naming those that can't,
 // and each event's Payload is its own.
-func Parse(body []byte) ([]herald.EmailEvent, error) {
+func Parse(body []byte) ([]email.Event, error) {
 	var payloads []payload
 	switch trimmed := strings.TrimSpace(string(body)); {
 	case strings.HasPrefix(trimmed, "{"):
@@ -130,9 +129,9 @@ func Parse(body []byte) ([]herald.EmailEvent, error) {
 
 // read reads each payload into the event herald acts on, if it is one, joining the errors
 // of those that can't be read.
-func read(payloads []payload) ([]herald.EmailEvent, error) {
+func read(payloads []payload) ([]email.Event, error) {
 	var (
-		events []herald.EmailEvent
+		events []email.Event
 		errs   []error
 	)
 	for _, p := range payloads {
@@ -178,31 +177,31 @@ func jsonFields(b []byte) (fields, error) {
 }
 
 // event is the event the fields describe, and whether herald acts on its type.
-func (f fields) event() (herald.EmailEvent, bool, error) {
-	ev := herald.EmailEvent{Provider: Provider, Recipient: f["rcpt"], Detail: f["message"]}
+func (f fields) event() (email.Event, bool, error) {
+	ev := email.Event{Provider: Provider, Recipient: f["rcpt"], Detail: f["message"]}
 	switch strings.ToLower(f["event"]) {
 	case "":
-		return herald.EmailEvent{}, false, fmt.Errorf("%w: no event", ErrPayload)
+		return email.Event{}, false, fmt.Errorf("%w: no event", ErrPayload)
 	case "processed", "open", "click", "resubscribe":
-		return herald.EmailEvent{}, false, nil
+		return email.Event{}, false, nil
 	case "delivered":
-		ev.Kind = herald.EventDelivered
+		ev.Kind = email.EventDelivered
 	case "bounce":
-		ev.Kind = herald.EventSoftBounce
+		ev.Kind = email.EventSoftBounce
 		if strings.EqualFold(f["bounce"], "hard") {
-			ev.Kind = herald.EventHardBounce
+			ev.Kind = email.EventHardBounce
 		}
 	case "spam":
-		ev.Kind = herald.EventComplaint
+		ev.Kind = email.EventComplaint
 	case "reject":
-		ev.Kind = herald.EventRejected
+		ev.Kind = email.EventRejected
 	case "unsubscribe":
-		ev.Kind = herald.EventUnsubscribed
+		ev.Kind = email.EventUnsubscribed
 	default:
-		ev.Kind = herald.EventOther
+		ev.Kind = email.EventOther
 	}
 	if ev.Recipient == "" {
-		return herald.EmailEvent{}, false, fmt.Errorf("%w: no rcpt", ErrPayload)
+		return email.Event{}, false, fmt.Errorf("%w: no rcpt", ErrPayload)
 	}
 	ev.Status, _ = email.ReplyStatus(ev.Detail)
 	if f["bounce"] == "" {
@@ -216,23 +215,23 @@ func (f fields) event() (herald.EmailEvent, bool, error) {
 
 // classify reads a soft bounce smtp2go hasn't called hard from its status: a permanent one
 // is hard. The webhooks and the activity read the same bounce alike, so it has one key.
-func classify(kind herald.EmailEventKind, status email.Status) herald.EmailEventKind {
-	if kind == herald.EventSoftBounce && status.Permanent() {
-		return herald.EventHardBounce
+func classify(kind email.EventKind, status email.Status) email.EventKind {
+	if kind == email.EventSoftBounce && status.Permanent() {
+		return email.EventHardBounce
 	}
 	return kind
 }
 
-// emailID reads herald's EmailID from a Message-ID herald set: the ID, then "@" and the
+// emailID reads herald's email.ID from a Message-ID herald set: the ID, then "@" and the
 // sender's domain, perhaps in angle brackets. A Message-ID herald didn't set gives zero.
-func emailID(messageID string) herald.EmailID {
+func emailID(messageID string) email.ID {
 	local, _, ok := strings.Cut(strings.Trim(strings.TrimSpace(messageID), "<>"), "@")
 	if !ok {
-		return herald.EmailID{}
+		return email.ID{}
 	}
-	id, err := herald.ParseEmailID(local)
+	id, err := email.ParseID(local)
 	if err != nil {
-		return herald.EmailID{}
+		return email.ID{}
 	}
 	return id
 }
@@ -259,7 +258,7 @@ func parseTime(s string) time.Time {
 // smtp2go's ID of the email, the recipient and the second it happened, however herald heard
 // of it, so one sent again, or looked up, is stored once. at is the time as smtp2go gave
 // it, for one that can't be read.
-func key(ev herald.EmailEvent, smtp2goID, at string) string {
+func key(ev email.Event, smtp2goID, at string) string {
 	if !ev.OccurredAt.IsZero() {
 		at = strconv.FormatInt(ev.OccurredAt.Unix(), 10)
 	}

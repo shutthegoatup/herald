@@ -11,15 +11,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/heralddrover"
+	"github.com/shutthegoatup/herald/publisher"
 )
 
 // An application seals secrets with its own key ring.
 type keyRing struct{}
 
-func (keyRing) Seal(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
-func (keyRing) Open(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
+func (keyRing) Seal(context.Context, publisher.SecretOwner, string) (string, error) { return "", nil }
+func (keyRing) Open(context.Context, publisher.SecretOwner, string) (string, error) { return "", nil }
 
 func Example() {
 	// Workers stop on SIGINT or SIGTERM, letting running attempts finish for drover's
@@ -39,7 +39,7 @@ func Example() {
 		log.Fatal(err)
 	}
 	queue := heralddrover.New(d, heralddrover.Config{})
-	c, err := herald.New(pool, herald.Config{Sealer: keyRing{}, Queue: queue})
+	c, err := publisher.New(pool, publisher.Config{Sealer: keyRing{}, Queue: queue})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -59,9 +59,9 @@ func Example() {
 		}
 	}()
 
-	endpoint, secret, err := c.CreateEndpoint(ctx, "acme", herald.EndpointInput{
+	endpoint, secret, err := c.CreateEndpoint(ctx, "acme", publisher.EndpointInput{
 		URL:        "https://example.com/webhooks",
-		EventTypes: []herald.EventType{"invoice.paid"},
+		EventTypes: []publisher.EventType{"invoice.paid"},
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -79,7 +79,7 @@ func Example() {
 	// ... the application's own writes ...
 	if _, err := c.With(tx).Publish(ctx, "acme", "invoice.paid", func() (any, error) {
 		return map[string]string{"invoice": "in_1"}, nil
-	}, herald.PublishOptions{}); err != nil {
+	}, publisher.PublishOptions{}); err != nil {
 		log.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

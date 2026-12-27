@@ -7,17 +7,18 @@ import (
 	"testing"
 
 	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/publisher"
 	"github.com/shutthegoatup/herald/webhooks"
 )
 
-// Remote makes c's attempts as a worker in another process would, through herald.Via with
+// Remote makes c's attempts as a worker in another process would, through publisher.Via with
 // the Sender c has, and everything that crosses between the two sent through JSON.
-func Remote(t testing.TB, c *herald.Client) herald.Deliverer {
+func Remote(t testing.TB, c *publisher.Client) herald.Deliverer {
 	s, ok := senders.Load(c)
 	if !ok {
 		t.Fatal("heraldtest: Remote of a client the suite didn't make")
 	}
-	return herald.Via(wire{t: t, c: c}, s.(*webhooks.Sender))
+	return publisher.Via(wire{t: t, c: c}, s.(*webhooks.Sender))
 }
 
 // senders holds the Sender each suite's client was made with.
@@ -25,19 +26,19 @@ var senders sync.Map
 
 type wire struct {
 	t testing.TB
-	c *herald.Client
+	c *publisher.Client
 }
 
-func (w wire) Prepare(ctx context.Context, run herald.RunID) (herald.Prepared, error) {
+func (w wire) Prepare(ctx context.Context, run herald.RunID) (publisher.Prepared, error) {
 	p, err := w.c.Prepare(ctx, cross(w.t, run))
 	if err != nil {
-		return herald.Prepared{}, err
+		return publisher.Prepared{}, err
 	}
 	return cross(w.t, p), nil
 }
 
 // Record fails on a context that has ended, as a call to another process would.
-func (w wire) Record(ctx context.Context, t herald.Ticket, res webhooks.Result) (herald.Next, error) {
+func (w wire) Record(ctx context.Context, t publisher.Ticket, res webhooks.Result) (herald.Next, error) {
 	if err := ctx.Err(); err != nil {
 		return herald.Next{}, err
 	}

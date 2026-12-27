@@ -7,16 +7,15 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/sms"
 )
 
 // Provider names Twilio in the events herald stores.
 const Provider = "twilio"
 
-// Recorder stores text events: a *herald.Texter.
+// Recorder stores text events: an *sms.Texter.
 type Recorder interface {
-	RecordEvent(ctx context.Context, ev herald.TextEvent) (bool, error)
+	RecordEvent(ctx context.Context, ev sms.Event) (bool, error)
 }
 
 // HandlerConfig configures a StatusHandler or an InboundHandler.
@@ -37,17 +36,17 @@ type HandlerConfig struct {
 // one it can't read, and 503 when storing fails. A status of a number herald can't text,
 // such as a WhatsApp one, is answered 204 and not stored.
 func StatusHandler(r Recorder, cfg HandlerConfig) (http.Handler, error) {
-	return newHandler(r, cfg, http.StatusNoContent, nil, statusFields, func(form, query url.Values) (herald.TextEvent, bool, error) {
+	return newHandler(r, cfg, http.StatusNoContent, nil, statusFields, func(form, query url.Values) (sms.Event, bool, error) {
 		s, err := ParseStatus(form, query)
 		if err != nil {
-			return herald.TextEvent{}, false, err
+			return sms.Event{}, false, err
 		}
-		ev := herald.TextEvent{
+		ev := sms.Event{
 			Provider: Provider, Key: s.Key(), Kind: s.Kind(), ProviderID: s.SID, Number: s.To,
 			ProviderStatus: s.State, Code: s.ErrorCode,
 		}
 		// A message herald didn't send names none, or names it as herald wouldn't.
-		ev.Message, _ = herald.ParseTextID(s.Message)
+		ev.Message, _ = sms.ParseID(s.Message)
 		return ev, sms.ValidNumber(s.To), nil
 	})
 }
@@ -61,13 +60,13 @@ const emptyResponse = `<?xml version="1.0" encoding="UTF-8"?><Response/>`
 // number, though Twilio's stops only the one it was sent to: the safer of the two. It answers 403 to a request Twilio didn't sign, 400 to
 // one it can't read, and 503 when storing fails.
 func InboundHandler(r Recorder, cfg HandlerConfig) (http.Handler, error) {
-	return newHandler(r, cfg, http.StatusOK, []byte(emptyResponse), inboundFields, func(form, _ url.Values) (herald.TextEvent, bool, error) {
+	return newHandler(r, cfg, http.StatusOK, []byte(emptyResponse), inboundFields, func(form, _ url.Values) (sms.Event, bool, error) {
 		in, err := ParseInbound(form)
 		if err != nil {
-			return herald.TextEvent{}, false, err
+			return sms.Event{}, false, err
 		}
 		kind := in.Kind()
-		ev := herald.TextEvent{
+		ev := sms.Event{
 			Provider: Provider, Key: in.SID, Kind: kind, Number: in.From, ProviderStatus: "received",
 			Detail: in.OptOutType,
 		}
@@ -90,10 +89,10 @@ type handler struct {
 	ok        int
 	body      []byte
 	kept      []string
-	read      func(form, query url.Values) (ev herald.TextEvent, keep bool, err error)
+	read      func(form, query url.Values) (ev sms.Event, keep bool, err error)
 }
 
-func newHandler(r Recorder, cfg HandlerConfig, ok int, body []byte, kept []string, read func(form, query url.Values) (herald.TextEvent, bool, error)) (http.Handler, error) {
+func newHandler(r Recorder, cfg HandlerConfig, ok int, body []byte, kept []string, read func(form, query url.Values) (sms.Event, bool, error)) (http.Handler, error) {
 	if r == nil {
 		return nil, errors.New("twilio: nil Recorder")
 	}

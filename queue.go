@@ -2,6 +2,8 @@ package herald
 
 import (
 	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"time"
 	"uuid"
@@ -56,27 +58,11 @@ func (id *RunID) UnmarshalText(b []byte) error {
 	return nil
 }
 
-// DeliveryID identifies a delivery: one message to one endpoint. Its text form is a UUID.
-type DeliveryID uuid.UUID
-
-// ParseDeliveryID parses the text form of a DeliveryID.
-func ParseDeliveryID(s string) (DeliveryID, error) {
-	id, err := uuid.Parse(s)
-	if err != nil {
-		return DeliveryID{}, fmt.Errorf("%w: %w", ErrInvalidID, err)
-	}
-	return DeliveryID(id), nil
-}
-
-func (id DeliveryID) String() string { return uuid.UUID(id).String() }
-
-func (id DeliveryID) MarshalText() ([]byte, error) { return uuid.UUID(id).MarshalText() }
-
-func (id *DeliveryID) UnmarshalText(b []byte) error {
-	if err := (*uuid.UUID)(id).UnmarshalText(b); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidID, err)
-	}
-	return nil
+// Deliverer makes and abandons runs' attempts, for a queue's workers: a *Client, what Via
+// returns, a *Mailer, or its *EventApplier.
+type Deliverer interface {
+	Attempt(ctx context.Context, run RunID) (Next, error)
+	Abandon(ctx context.Context, runs ...RunID) error
 }
 
 // Next is what a queue does with a run once its Deliverer's Attempt returns.
@@ -116,6 +102,57 @@ func (k NextKind) String() string {
 	default:
 		return fmt.Sprintf("NextKind(%d)", int(k))
 	}
+}
+
+func (k NextKind) MarshalText() ([]byte, error) {
+	if k != NextDone && k != NextRetry && k != NextWait {
+		return nil, fmt.Errorf("herald: no text for %v", k)
+	}
+	return []byte(k.String()), nil
+}
+
+func (k *NextKind) UnmarshalText(text []byte) error {
+	switch string(text) {
+	case "done":
+		*k = NextDone
+	case "retry":
+		*k = NextRetry
+	case "wait":
+		*k = NextWait
+	default:
+		return fmt.Errorf("herald: unknown next kind %q", text)
+	}
+	return nil
+}
+
+// nextJSON is Next's JSON form: After in nanoseconds, and an error as its text.
+type nextJSON struct {
+	Kind  NextKind `json:"kind"`
+	After int64    `json:"after_ns,omitzero"`
+	Error string   `json:"error,omitzero"`
+}
+
+func (n Next) MarshalJSON() ([]byte, error) {
+	w := nextJSON{Kind: n.Kind, After: n.After.Nanoseconds()}
+	if n.Err != nil {
+		w.Error = n.Err.Error()
+	}
+	return json.Marshal(w)
+}
+
+func (n *Next) UnmarshalJSON(b []byte) error {
+	var w nextJSON
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	if w.Kind == 0 {
+		return errors.New("herald: a next of no kind")
+	}
+	*n = Next{Kind: w.Kind, After: time.Duration(w.After)}
+	if w.Error != "" {
+		n.Err = errors.New(w.Error)
+	}
+	return nil
 }
 
 // FaultWait is how long a queue waits to run a run again after an error from its

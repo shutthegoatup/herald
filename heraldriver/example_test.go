@@ -12,15 +12,15 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/heraldriver"
+	"github.com/shutthegoatup/herald/publisher"
 )
 
 // An application seals secrets with its own key ring.
 type keyRing struct{}
 
-func (keyRing) Seal(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
-func (keyRing) Open(context.Context, herald.SecretOwner, string) (string, error) { return "", nil }
+func (keyRing) Seal(context.Context, publisher.SecretOwner, string) (string, error) { return "", nil }
+func (keyRing) Open(context.Context, publisher.SecretOwner, string) (string, error) { return "", nil }
 
 func Example() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -46,7 +46,7 @@ func Example() {
 		log.Fatal(err)
 	}
 	queue := heraldriver.New(rc, cfg)
-	c, err := herald.New(pool, herald.Config{Sealer: keyRing{}, Queue: queue})
+	c, err := publisher.New(pool, publisher.Config{Sealer: keyRing{}, Queue: queue})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func Example() {
 	defer tx.Rollback(ctx) // a no-op once committed
 	if _, err := c.With(tx).Publish(ctx, "acme", "invoice.paid", func() (any, error) {
 		return map[string]string{"invoice": "in_1"}, nil
-	}, herald.PublishOptions{}); err != nil {
+	}, publisher.PublishOptions{}); err != nil {
 		log.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

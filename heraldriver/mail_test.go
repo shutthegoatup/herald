@@ -12,7 +12,9 @@ import (
 	"github.com/riverqueue/river/rivermigrate"
 
 	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
 )
 
 func TestMailConformance(t *testing.T) { heraldtest.RunMail(t, mailHarness{}) }
@@ -30,31 +32,31 @@ func (q mailQueue) Events() herald.Queue { return q.events }
 
 func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQueue {
 	t.Helper()
-	schema := heraldtest.Schema(t, "herald_river")
+	schema := storetest.Schema(t, "herald_river")
 	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
-	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: heraldtest.Logger(t)})
+	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Migrate(t.Context(), rivermigrate.DirectionUp, nil); err != nil {
 		t.Fatal(err)
 	}
-	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Schema: schema, Logger: heraldtest.Logger(t)})
+	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Schema: schema, Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return mailQueue{
-		Queue:  NewEmail(rc, Config{Logger: heraldtest.Logger(t), SweepInterval: 50 * time.Millisecond}),
-		events: NewEmailEvents(rc, Config{Logger: heraldtest.Logger(t), SweepInterval: 50 * time.Millisecond}),
+		Queue:  NewEmail(rc, Config{Logger: storetest.Logger(t), SweepInterval: 50 * time.Millisecond}),
+		events: NewEmailEvents(rc, Config{Logger: storetest.Logger(t), SweepInterval: 50 * time.Millisecond}),
 		pool:   pool, schema: schema,
 	}
 }
 
-func (mailQueue) Prepare(testing.TB, *herald.Mailer) {}
+func (mailQueue) Prepare(testing.TB, *email.Mailer) {}
 
-func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() {
+func (q mailQueue) Work(t testing.TB, m *email.Mailer, concurrency int) func() {
 	t.Helper()
 	workers := river.NewWorkers()
 	if err := q.Register(workers, m); err != nil {
@@ -65,7 +67,7 @@ func (q mailQueue) Work(t testing.TB, m *herald.Mailer, concurrency int) func() 
 	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{
 		Schema:               q.schema,
-		Logger:               heraldtest.Logger(t),
+		Logger:               storetest.Logger(t),
 		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}, q.events.queue: {MaxWorkers: concurrency}},
 		Workers:              workers,
 		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob(), q.events.SweepJob()},

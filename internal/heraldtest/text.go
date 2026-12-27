@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/internal/storetest"
 	"github.com/shutthegoatup/herald/sms"
 )
 
@@ -25,10 +26,10 @@ type TextQueue interface {
 	// Events is the queue for the Texter's events.
 	Events() herald.Queue
 	// Prepare readies both queues for x's runs, as declaring them.
-	Prepare(t testing.TB, x *herald.Texter)
+	Prepare(t testing.TB, x *sms.Texter)
 	// Work starts workers for x's sends and events, and returns stop, which shuts them
 	// down as a signal would and returns once they have.
-	Work(t testing.TB, x *herald.Texter, concurrency int) (stop func())
+	Work(t testing.TB, x *sms.Texter, concurrency int) (stop func())
 }
 
 // RunText runs the Texter's conformance suite on the harness's queue, on the database's
@@ -83,7 +84,7 @@ func (s *countingTexts) Send(ctx context.Context, m sms.Message) sms.Result {
 	}
 }
 
-func (s *countingTexts) count(id herald.TextID) int {
+func (s *countingTexts) count(id sms.ID) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sends[id.String()]
@@ -91,17 +92,17 @@ func (s *countingTexts) count(id herald.TextID) int {
 
 type textSuite struct {
 	t      *testing.T
-	x      *herald.Texter
+	x      *sms.Texter
 	queue  TextQueue
 	sender *countingTexts
 }
 
 func newTextSuite(t *testing.T, h TextHarness, sender *countingTexts) *textSuite {
 	t.Helper()
-	p := Pool(t)
+	p := storetest.Pool(t)
 	q := h.TextQueue(t, p)
-	x, err := herald.NewTexter(p, herald.TexterConfig{
-		Schema: Schema(t, "herald_text"), Queue: q, EventQueue: q.Events(), Sender: sender, Logger: Quiet,
+	x, err := sms.NewTexter(p, sms.TexterConfig{
+		Schema: storetest.Schema(t, "herald_text"), Queue: q, EventQueue: q.Events(), Sender: sender, Logger: storetest.Quiet,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -113,18 +114,18 @@ func newTextSuite(t *testing.T, h TextHarness, sender *countingTexts) *textSuite
 	return &textSuite{t: t, x: x, queue: q, sender: sender}
 }
 
-func (s *textSuite) send(to string) herald.TextID {
+func (s *textSuite) send(to string) sms.ID {
 	s.t.Helper()
-	id, err := s.x.Send(s.t.Context(), "acme", sms.Message{To: to, Body: "Your code is 123456"}, herald.TextOptions{})
+	id, err := s.x.Send(s.t.Context(), "acme", sms.Message{To: to, Body: "Your code is 123456"}, sms.SendOptions{})
 	if err != nil {
 		s.t.Fatal(err)
 	}
 	return id
 }
 
-func (s *textSuite) waitFor(id herald.TextID, want herald.TextState) herald.Text {
+func (s *textSuite) waitFor(id sms.ID, want sms.State) sms.StoredMessage {
 	s.t.Helper()
-	var x herald.Text
+	var x sms.StoredMessage
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		var err error
 		if x, err = s.x.Get(s.t.Context(), "acme", id); err != nil {
@@ -138,7 +139,7 @@ func (s *textSuite) waitFor(id herald.TextID, want herald.TextState) herald.Text
 	return x
 }
 
-func (s *textSuite) record(ev herald.TextEvent) {
+func (s *textSuite) record(ev sms.Event) {
 	s.t.Helper()
 	ev.Provider = "test"
 	if stored, err := s.x.RecordEvent(s.t.Context(), ev); err != nil || !stored {
@@ -149,12 +150,12 @@ func (s *textSuite) record(ev herald.TextEvent) {
 func textsAreSentOnceEach(t *testing.T, h TextHarness) {
 	s := newTextSuite(t, h, &countingTexts{delay: time.Millisecond})
 	s.queue.Work(t, s.x, 4)
-	ids := make([]herald.TextID, 20)
+	ids := make([]sms.ID, 20)
 	for i := range ids {
 		ids[i] = s.send(fmt.Sprintf("+4477009%05d", i))
 	}
 	for _, id := range ids {
-		if x := s.waitFor(id, herald.TextAccepted); x.ProviderID == "" {
+		if x := s.waitFor(id, sms.StateAccepted); x.ProviderID == "" {
 			t.Errorf("text %v was accepted under no id", id)
 		}
 		if n := s.sender.count(id); n != 1 {
@@ -172,7 +173,7 @@ func aShutdownMidSendRecordsTheText(t *testing.T, h TextHarness) {
 	id := s.send("+447700900123")
 	<-started
 	stop()
-	x := s.waitFor(id, herald.TextAccepted)
+	x := s.waitFor(id, sms.StateAccepted)
 	if n := s.sender.count(id); n != 1 || x.Sending {
 		t.Errorf("text = %+v, sent %d times; want accepted once", x, n)
 	}
@@ -185,13 +186,13 @@ func eventsSettleTextsAndStopNumbers(t *testing.T, h TextHarness) {
 	s := newTextSuite(t, h, &countingTexts{delay: time.Millisecond})
 	s.queue.Work(t, s.x, 2)
 	delivered, byID := s.send("+447700900123"), s.send("+447700900456")
-	s.waitFor(delivered, herald.TextAccepted)
-	sid := s.waitFor(byID, herald.TextAccepted).ProviderID
-	s.record(herald.TextEvent{Key: "d", Kind: sms.EventDelivered, Message: delivered, Number: "+447700900123"})
-	s.record(herald.TextEvent{Key: "u", Kind: sms.EventUndeliverable, ProviderID: sid, Number: "+447700900456"})
-	s.record(herald.TextEvent{Key: "stop", Kind: sms.EventOptedOut, Number: "+447700900789"})
-	s.waitFor(delivered, herald.TextDelivered)
-	s.waitFor(byID, herald.TextUndelivered)
+	s.waitFor(delivered, sms.StateAccepted)
+	sid := s.waitFor(byID, sms.StateAccepted).ProviderID
+	s.record(sms.Event{Key: "d", Kind: sms.EventDelivered, Message: delivered, Number: "+447700900123"})
+	s.record(sms.Event{Key: "u", Kind: sms.EventUndeliverable, ProviderID: sid, Number: "+447700900456"})
+	s.record(sms.Event{Key: "stop", Kind: sms.EventOptedOut, Number: "+447700900789"})
+	s.waitFor(delivered, sms.StateDelivered)
+	s.waitFor(byID, sms.StateUndelivered)
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		ss, err := s.x.Suppressions(t.Context(), "+447700900789")
 		if err != nil {
@@ -205,7 +206,7 @@ func eventsSettleTextsAndStopNumbers(t *testing.T, h TextHarness) {
 		}
 	}
 	stopped := s.send("+447700900789")
-	if x := s.waitFor(stopped, herald.TextFailed); x.Failure != herald.TextFailureSuppressed || s.sender.count(stopped) != 0 {
+	if x := s.waitFor(stopped, sms.StateFailed); x.Failure != sms.FailureSuppressed || s.sender.count(stopped) != 0 {
 		t.Errorf("a text to an opted-out number: %+v, sent %d times; want suppressed unsent", x, s.sender.count(stopped))
 	}
 }
@@ -228,7 +229,7 @@ func aHeldProviderHoldsTextsUncounted(t *testing.T, h TextHarness) {
 			t.Fatal("the provider was never held")
 		}
 	}
-	if x, err := s.x.Get(t.Context(), "acme", id); err != nil || x.State != herald.TextQueued || x.Attempts != 0 {
+	if x, err := s.x.Get(t.Context(), "acme", id); err != nil || x.State != sms.StateQueued || x.Attempts != 0 {
 		t.Errorf("a held text = %+v, %v; want queued, uncounted", x, err)
 	}
 }
