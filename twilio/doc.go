@@ -16,5 +16,5 @@
 //
 // Twilio's status callbacks carry no time, and Twilio sends each once, or again only on a
 // connection failure: a callback that is lost is lost, and only asking Twilio for the
-// message says what it would have.
+// message says what it would have. API does that, as a Texter's Lookup, for Texter.Sweep.
 package twilio
