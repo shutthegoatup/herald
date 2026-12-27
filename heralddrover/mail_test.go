@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverpg"
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
@@ -29,13 +30,7 @@ func (q mailQueue) Events() herald.Queue { return q.events }
 
 func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQueue {
 	t.Helper()
-	d, err := drover.New(pool, drover.Config{Schema: storetest.Schema(t, "herald_drover"), Logger: storetest.Logger(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	d := newDrover(t, pool, droverpg.Config{})
 	return mailQueue{NewEmail(d, Config{Logger: storetest.Logger(t)}), NewEmailEvents(d, Config{Logger: storetest.Logger(t)})}
 }
 
@@ -54,7 +49,6 @@ func (q mailQueue) Work(t testing.TB, m *email.Mailer, concurrency int) func() {
 	w := drover.NewWorker(q.drover, drover.WorkerConfig{
 		PollInterval:    2 * time.Millisecond,
 		PollIntervalMax: 5 * time.Millisecond,
-		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
 		Logger:          storetest.Logger(t),
 		// Shorter than a send, so a shutdown cancels it, and the Mailer's grace carries it.
 		ShutdownTimeout: 50 * time.Millisecond,

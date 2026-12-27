@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
+	"github.com/shutthegoatup/drover/droverpg"
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
@@ -28,6 +30,26 @@ func TestConformanceRemote(t *testing.T) { heraldtest.Run(t, harness{remote: tru
 // that reaches herald's halves of each attempt through JSON.
 type harness struct{ remote bool }
 
+// newDrover returns a client on a migrated schema of its own, whose workers' supervisor
+// passes often enough for a test.
+func newDrover(t testing.TB, pool *pgxpool.Pool, cfg droverpg.Config) *droverpg.Client {
+	t.Helper()
+	cfg.Schema, cfg.Logger = storetest.Schema(t, "herald_drover"), storetest.Logger(t)
+	cfg.Supervisor.Interval = 5 * time.Millisecond
+	m, err := drovermigrate.New(pool, drovermigrate.Config{Schema: cfg.Schema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	d, err := droverpg.New(pool, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 // testQueue is a Queue on its own drover schema.
 type testQueue struct {
 	*Queue
@@ -38,13 +60,7 @@ type testQueue struct {
 
 func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
 	t.Helper()
-	d, err := drover.New(pool, drover.Config{Schema: storetest.Schema(t, "herald_drover"), Now: now, Logger: storetest.Logger(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	d := newDrover(t, pool, droverpg.Config{Now: now})
 	return &testQueue{Queue: New(d, Config{Logger: storetest.Logger(t)}), pool: pool, now: now, remote: h.remote}
 }
 
@@ -60,7 +76,6 @@ func (q *testQueue) Work(t testing.TB, c *publisher.Client, concurrency int) {
 	w := drover.NewWorker(q.drover, drover.WorkerConfig{
 		PollInterval:    2 * time.Millisecond,
 		PollIntervalMax: 5 * time.Millisecond,
-		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
 		Logger:          storetest.Logger(t),
 	})
 	var d herald.Deliverer = c
@@ -250,20 +265,12 @@ func TestResultRefusesAnUnsetNext(t *testing.T) {
 func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 	t.Parallel()
 	pool := storetest.Pool(t)
-	d, err := drover.New(pool, drover.Config{
-		Schema: storetest.Schema(t, "herald_drover"),
-		Logger: storetest.Logger(t),
-		QueueDefaults: drover.QueueConfig{
+	d := newDrover(t, pool, droverpg.Config{
+		QueueDefaults: droverpg.QueueConfig{
 			TimeLimit: 300 * time.Millisecond, MaxAttempts: 1, Lease: time.Hour, RetryDelay: -1,
-			Backoff: drover.Exponential, RetryDelayMax: -1, MaxRunning: 1, RateLimit: 1, RatePeriod: time.Hour,
+			Backoff: droverpg.Exponential, RetryDelayMax: -1, MaxRunning: 1, RateLimit: 1, RatePeriod: time.Hour,
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
 	c, err := publisher.New(pool, publisher.Config{Schema: storetest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: New(d, Config{}), Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
@@ -282,7 +289,7 @@ func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 		}
 		got := info.Config
 		if got.TimeLimit > 0 || got.MaxAttempts != attempts || got.Lease != time.Minute || got.RetryDelay != herald.FaultWait ||
-			got.Backoff != drover.Constant || got.MaxRunning > 0 || got.RateLimit > 0 {
+			got.Backoff != droverpg.Constant || got.MaxRunning > 0 || got.RateLimit > 0 {
 			t.Errorf("%s = %+v; want herald's settings, %d attempts", name, got, attempts)
 		}
 	}

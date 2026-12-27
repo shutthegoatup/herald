@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverpg"
 
 	"github.com/shutthegoatup/herald"
 )
@@ -40,14 +41,14 @@ const crashAllowance = 10
 
 // Queue runs herald's attempts as drover jobs. It is a herald.Queue.
 type Queue struct {
-	drover *drover.Client
+	drover *droverpg.Client
 	name   string
 	kind   herald.RunKind
 	logger *slog.Logger
 }
 
 // New returns a Queue on the drover client, which must be on herald's database.
-func New(d *drover.Client, cfg Config) *Queue {
+func New(d *droverpg.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_webhooks"
 	}
@@ -80,7 +81,7 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error
 // NewEmail returns a Queue for an email.Mailer's sends, as New does for a Client's
 // attempts. Its queue defaults to "herald_email": a Client's and a Mailer's runs can't
 // share one, since each finds nothing of the other's.
-func NewEmail(d *drover.Client, cfg Config) *Queue {
+func NewEmail(d *droverpg.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_email"
 	}
@@ -90,7 +91,7 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 // NewEmailEvents returns a Queue for an email.Mailer's events, its MailerConfig.EventQueue,
 // whose workers are registered with Mailer.EventApplier. Its queue defaults to
 // "herald_email_events".
-func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
+func NewEmailEvents(d *droverpg.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_email_events"
 	}
@@ -99,7 +100,7 @@ func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
 
 // NewText returns a Queue for an sms.Texter's sends, as NewEmail does for a Mailer's.
 // Its queue defaults to "herald_text".
-func NewText(d *drover.Client, cfg Config) *Queue {
+func NewText(d *droverpg.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_text"
 	}
@@ -109,14 +110,14 @@ func NewText(d *drover.Client, cfg Config) *Queue {
 // NewTextEvents returns a Queue for an sms.Texter's events, its TexterConfig.EventQueue,
 // whose workers are registered with Texter.EventApplier. Its queue defaults to
 // "herald_text_events".
-func NewTextEvents(d *drover.Client, cfg Config) *Queue {
+func NewTextEvents(d *droverpg.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_text_events"
 	}
 	return newKind(d, cfg, herald.RunTextEvent)
 }
 
-func newKind(d *drover.Client, cfg Config, kind herald.RunKind) *Queue {
+func newKind(d *droverpg.Client, cfg Config, kind herald.RunKind) *Queue {
 	q := New(d, cfg)
 	q.kind = kind
 	return q
@@ -154,9 +155,9 @@ func (q *Queue) Declare(ctx context.Context, d Scheduled, opts DeclareOptions) e
 	// lease or retry delay would leave a dead worker's delivery for as long; a limit on what
 	// runs would hold every tenant's deliveries behind one slow endpoint. The abandon queue
 	// still takes the application's DeadLetter, which drover can't unset.
-	pinned := func(cfg drover.QueueConfig) drover.QueueConfig {
+	pinned := func(cfg droverpg.QueueConfig) droverpg.QueueConfig {
 		cfg.RetryDelay = herald.FaultWait
-		cfg.Backoff = drover.Constant
+		cfg.Backoff = droverpg.Constant
 		cfg.RetryDelayMax = herald.FaultWait
 		cfg.Lease = lease
 		cfg.TimeLimit = -1
@@ -164,10 +165,10 @@ func (q *Queue) Declare(ctx context.Context, d Scheduled, opts DeclareOptions) e
 		cfg.RateLimit = -1
 		return cfg
 	}
-	if err := q.drover.DeclareQueue(ctx, q.abandoned(), pinned(drover.QueueConfig{MaxAttempts: crashAllowance})); err != nil {
+	if err := q.drover.DeclareQueue(ctx, q.abandoned(), pinned(droverpg.QueueConfig{MaxAttempts: crashAllowance})); err != nil {
 		return err
 	}
-	cfg := pinned(drover.QueueConfig{MaxAttempts: d.MaxAttempts() + crashAllowance, DeadLetter: q.abandoned()})
+	cfg := pinned(droverpg.QueueConfig{MaxAttempts: d.MaxAttempts() + crashAllowance, DeadLetter: q.abandoned()})
 	cfg.RateLimit, cfg.RatePeriod = opts.RateLimit, opts.RatePeriod
 	return q.drover.DeclareQueue(ctx, q.name, cfg)
 }

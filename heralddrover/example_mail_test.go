@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
+	"github.com/shutthegoatup/drover/droverpg"
 
 	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/heralddrover"
@@ -29,11 +31,15 @@ func Example_mailer() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	d, err := drover.New(pool, drover.Config{})
+	d, err := droverpg.New(pool, droverpg.Config{})
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := d.Migrate(ctx); err != nil {
+	dm, err := drovermigrate.New(pool, drovermigrate.Config{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := dm.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
 	sender, err := email.NewSender(email.Options{
