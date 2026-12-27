@@ -141,3 +141,128 @@ UPDATE /* TEMPLATE: schema */sms SET
     updated_at = coalesce(sqlc.narg('now')::timestamptz, statement_timestamp())
 WHERE run_id = @run_id AND state = 'queued'
 RETURNING id, tenant, recipient, state;
+
+-- name: UnsuppressSMSNumber :one
+-- Clears the number's suppressions, unless one is its opt-out: then none is cleared.
+WITH s AS (
+    SELECT o.reason FROM /* TEMPLATE: schema */sms_suppression AS o WHERE o.number = @number
+), d AS (
+    DELETE FROM /* TEMPLATE: schema */sms_suppression AS x
+    WHERE x.number = @number AND NOT EXISTS (SELECT 1 FROM s WHERE s.reason = 'opted_out')
+    RETURNING x.reason
+)
+SELECT
+    EXISTS (SELECT 1 FROM s WHERE s.reason = 'opted_out') AS opted_out,
+    EXISTS (SELECT 1 FROM d) AS cleared;
+
+-- name: ClearSMSSuppression :execrows
+DELETE FROM /* TEMPLATE: schema */sms_suppression WHERE number = @number AND reason = @reason;
+
+-- name: SMSSuppressions :many
+SELECT number, reason, sms_id, detail, created_at
+FROM /* TEMPLATE: schema */sms_suppression
+WHERE number = @number
+ORDER BY created_at, reason;
+
+-- name: InsertSMSEvent :one
+-- Stores the event, unless the provider sent it before. Returns whether it is new.
+WITH i AS (
+    INSERT INTO /* TEMPLATE: schema */sms_event
+        (id, provider, key, kind, sms_id, recipient, provider_id, status, code, detail, occurred_at, payload, run_id, received_at)
+    VALUES (@id, @provider, @key, @kind, sqlc.narg('sms_id'), @recipient, sqlc.narg('provider_id'), @status,
+        sqlc.narg('code'), @detail, sqlc.narg('occurred_at'), @payload, @run_id,
+        coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()))
+    ON CONFLICT (provider, key) DO NOTHING
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM i)::boolean AS stored;
+
+-- name: LockSMSEvent :one
+SELECT id, provider, kind, sms_id, recipient, provider_id, status, code, detail, received_at,
+    coalesce(sqlc.narg('now')::timestamptz, statement_timestamp())::timestamptz AS now
+FROM /* TEMPLATE: schema */sms_event
+WHERE run_id = @run_id AND applied_at IS NULL
+FOR UPDATE;
+
+-- name: LockSMSForEvent :one
+SELECT id, tenant, recipient, state, sending_at, accepted_at, provider_id
+FROM /* TEMPLATE: schema */sms
+WHERE id = @id
+FOR UPDATE;
+
+-- name: LockSMSByProviderID :one
+SELECT id, tenant, recipient, state, sending_at, accepted_at, provider_id
+FROM /* TEMPLATE: schema */sms
+WHERE provider_id = @provider_id
+FOR UPDATE;
+
+-- name: SettleSMSByEvent :exec
+UPDATE /* TEMPLATE: schema */sms SET
+    state = @state::/* TEMPLATE: schema */sms_state,
+    undelivered = sqlc.narg('undelivered'),
+    -- An unknown text the provider has news of was accepted, under the id it names.
+    provider_id = coalesce(provider_id, sqlc.narg('provider_id')),
+    sending_at = NULL,
+    answer = NULL,
+    accepted_at = coalesce(accepted_at, @now),
+    -- A final word ends the lookups; one that isn't keeps them.
+    lookup_at = CASE WHEN @state::/* TEMPLATE: schema */sms_state IN ('delivered', 'undelivered') THEN NULL
+        ELSE lookup_at END,
+    updated_at = @now
+WHERE id = @id;
+
+-- name: ApplySMSEvent :exec
+UPDATE /* TEMPLATE: schema */sms_event
+SET sms_id = coalesce(sms_id, sqlc.narg('sms_id')), counts = @counts, applied_at = @now::timestamptz,
+    result = @result::/* TEMPLATE: schema */sms_event_result
+WHERE id = @id;
+
+-- name: SuspectSMSNumbers :one
+-- How many texts to the number, other than this one, were suspect in the window, since it
+-- last had one delivered.
+SELECT count(DISTINCT e.sms_id)::integer
+FROM /* TEMPLATE: schema */sms_event AS e
+WHERE e.recipient = @recipient AND e.kind = 'suspect_number' AND e.counts AND e.sms_id <> @sms_id
+    AND e.received_at > @since
+    AND e.received_at > coalesce((
+        SELECT max(l.received_at) FROM /* TEMPLATE: schema */sms_event AS l
+        WHERE l.recipient = @recipient AND l.kind = 'delivered' AND l.result = 'applied'
+    ), '-infinity');
+
+-- name: NewerSMSOpt :one
+-- Whether the number opted the other way after this event came: opt-outs and opt-ins carry
+-- no time of their own, so the order they came in stands.
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */sms_event AS v
+    WHERE v.recipient = @recipient AND v.result = 'applied' AND v.kind = @kind
+        AND v.received_at > @received_at
+)::boolean AS newer;
+
+-- name: QueuedSMSEventRuns :many
+SELECT run_id FROM /* TEMPLATE: schema */sms_event
+WHERE run_id = ANY(@runs::uuid[]) AND applied_at IS NULL;
+
+-- name: AbandonSMSEvent :exec
+UPDATE /* TEMPLATE: schema */sms_event
+SET applied_at = coalesce(sqlc.narg('now')::timestamptz, statement_timestamp()), result = 'abandoned'
+WHERE run_id = @run_id AND applied_at IS NULL;
+
+-- name: LockSMSNumber :exec
+-- Holds the number for the transaction, so the events of its texts count and suppress it
+-- one at a time.
+SELECT pg_advisory_xact_lock(hashtextextended('herald.sms_number:' || @number::text, 0));
+
+-- name: ListSMSEvents :many
+-- The tenant's text's events, in the order they came.
+SELECT v.id, v.provider, v.kind, v.recipient, v.provider_id, v.status, v.code, v.detail, v.occurred_at,
+    v.payload, v.received_at, v.applied_at, v.result
+FROM /* TEMPLATE: schema */sms_event AS v
+JOIN /* TEMPLATE: schema */sms AS s ON s.id = v.sms_id
+WHERE s.tenant = @tenant AND s.id = @id
+ORDER BY v.received_at, v.id;
+
+-- name: SMSProviderIDTaken :one
+-- Whether another text holds the provider's id.
+SELECT EXISTS (
+    SELECT 1 FROM /* TEMPLATE: schema */sms WHERE provider_id = @provider_id AND id <> @id
+)::boolean AS taken;

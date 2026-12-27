@@ -62,7 +62,10 @@ Status: v0.x. The API may change in a minor release until v1.
 - `herald.Texter` stores texts and sends them on the application's queue workers, at most
   once each, as `Mailer` does emails, through the same engine: a lost answer is unknown and
   never sent again, a number rejected for an opt-out or for being unable to take texts is
-  suppressed, and a provider fault of the account's holds every text, uncounted. Its events,
+  suppressed, and a provider fault of the account's holds every text, uncounted. Its events
+  move a text on and never back, settle an unknown one under the provider's id, and suppress
+  a number that opted out, can't take texts, or was suspect three times in a week; an
+  opt-out is cleared only by the recipient's opt-in, as no provider API lifts one. Its
   callback handlers and sweep are still to come.
 
 herald handles no signals: end the workers' context on one, as the examples do with

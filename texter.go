@@ -32,6 +32,10 @@ type TexterConfig struct {
 	// Sender sends each text to the provider. Required.
 	Sender TextSender
 
+	// EventQueue applies the provider's events, which RecordEvent stores: a queue of its
+	// own, on herald's database. Required to record events.
+	EventQueue Queue
+
 	// LookupAfter is when a text accepted or unknown with no outcome is next asked about,
 	// the first after it settled so, each next after the last. Nil is DefaultLookupAfter().
 	LookupAfter []time.Duration
@@ -77,6 +81,9 @@ type TexterHooks struct {
 	// OnProviderRecovered is told when a held provider next accepts a text, ending the spell
 	// OnProviderHeld told of: the provider as it was in the spell.
 	OnProviderRecovered func(ctx context.Context, tx pgx.Tx, p ProviderHold) error
+
+	// OnEventApplied is told of each event applied to a text or a number.
+	OnEventApplied func(ctx context.Context, tx pgx.Tx, e AppliedTextEvent) error
 }
 
 // SettledText is a text a hook is told of, as it is settled.
@@ -116,6 +123,7 @@ type Texter struct {
 	schema      string
 	sql         *schemaSQL
 	queue       Queue
+	events      Queue
 	sender      TextSender
 	lookupAfter []time.Duration
 	retry       []time.Duration
@@ -174,7 +182,7 @@ func NewTexter(db DB, cfg TexterConfig) (*Texter, error) {
 	}
 	return &Texter{
 		db: db, queries: dbsqlc.New(), schema: cfg.Schema, sql: newSchemaSQL(cfg.Schema),
-		queue: cfg.Queue, sender: cfg.Sender, lookupAfter: cfg.LookupAfter, retry: cfg.Retry,
+		queue: cfg.Queue, events: cfg.EventQueue, sender: cfg.Sender, lookupAfter: cfg.LookupAfter, retry: cfg.Retry,
 		sendLimit: cfg.SendLimit, grace: cfg.ShutdownGrace, logger: cfg.Logger, hooks: cfg.Hooks,
 		now: cfg.Now,
 	}, nil

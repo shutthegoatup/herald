@@ -34,6 +34,9 @@ var (
 	id   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
+// ValidNumber says whether the number is in E.164 form, such as +447700900123.
+func ValidNumber(number string) bool { return e164.MatchString(number) }
+
 // Validate reports why the message can't be sent, as an error wrapping ErrMessage, or nil.
 func (m Message) Validate() error {
 	switch {

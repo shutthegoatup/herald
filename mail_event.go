@@ -145,11 +145,11 @@ type AppliedEvent struct {
 	Unsuppressed SuppressionReason
 }
 
-// ErrNoEventQueue is a RecordEvent on a Mailer with no MailerConfig.EventQueue.
-var ErrNoEventQueue = errors.New("herald: MailerConfig.EventQueue is required to record events")
+// ErrNoEventQueue is a RecordEvent on a Mailer or Texter with no EventQueue.
+var ErrNoEventQueue = errors.New("herald: an EventQueue is required to record events")
 
 // ErrInvalidEvent is an event that can't be stored as it is.
-var ErrInvalidEvent = errors.New("herald: invalid email event")
+var ErrInvalidEvent = errors.New("herald: invalid event")
 
 // RecordEvent stores the event and queues it to be applied, together, and says whether it
 // was new: false is one stored before, which does nothing. A provider's callback handler
