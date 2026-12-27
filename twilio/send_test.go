@@ -3,6 +3,7 @@ package twilio
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -162,6 +163,34 @@ func TestARedirectIsntFollowed(t *testing.T) {
 	}
 }
 
+// rewinding stands for a transport that sends the request again on a fresh connection.
+type rewinding struct{ next http.RoundTripper }
+
+func (r rewinding) RoundTrip(req *http.Request) (*http.Response, error) {
+	_, _ = io.Copy(io.Discard, req.Body)
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	again := req.Clone(req.Context())
+	again.Body = body
+	return r.next.RoundTrip(again)
+}
+
+func TestARequestCanBeSentAgainWhole(t *testing.T) {
+	t.Parallel()
+	var got string
+	s := newSender(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		got = r.PostForm.Get("Body")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"sid": "SM1"}`))
+	}, func(c *Config) { c.Client = &http.Client{Transport: rewinding{http.DefaultTransport}} })
+	if res := s.Send(t.Context(), text()); res.Outcome != sms.Accepted || got != text().Body {
+		t.Errorf("Send = %+v, body %q: a transport must be able to send the request again", res, got)
+	}
+}
+
 func TestASendThatReachedNothingIsDeferred(t *testing.T) {
 	t.Parallel()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -205,6 +234,11 @@ func TestAContextEndingSaysWhetherTheRequestLeft(t *testing.T) {
 	cancel()
 	if res := s.Send(ctx, text()); res.Outcome != sms.Cancelled {
 		t.Errorf("Send with an ended context = %+v, want cancelled", res)
+	}
+	ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if res := s.Send(ctx, text()); res.Outcome != sms.Deferred || !res.Provider {
+		t.Errorf("Send past its deadline = %+v, want deferred, the provider's", res)
 	}
 	ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()

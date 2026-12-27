@@ -119,13 +119,17 @@ func (s *Sender) send(ctx context.Context, m sms.Message) sms.Result {
 	// The body read whole may already be on the wire, before WroteRequest says so.
 	var wrote atomic.Bool
 	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }}
-	body := &readMarker{r: strings.NewReader(form.Encode()), done: &wrote}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, s.endpoint, body)
+	encoded := form.Encode()
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, s.endpoint, &readMarker{r: strings.NewReader(encoded), done: &wrote})
 	if err != nil {
 		return sms.Result{Outcome: sms.Invalid, Err: fmt.Errorf("%w: %w", sms.ErrMessage, err)}
 	}
-	req.ContentLength = int64(body.r.Len())
-	req.GetBody = nil
+	req.ContentLength = int64(len(encoded))
+	// The transport sends the request again on a connection that died before any of it was
+	// written, as Twilio's edge closing an idle one does, only if it can read the body again.
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(&readMarker{r: strings.NewReader(encoded), done: &wrote}), nil
+	}
 	req.SetBasicAuth(s.cfg.Username, s.cfg.Password)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -135,7 +139,8 @@ func (s *Sender) send(ctx context.Context, m sms.Message) sms.Result {
 		// Even a write that failed may have left whole: a small request fits in one packet.
 		case wrote.Load():
 			return sms.Result{Outcome: sms.Unknown, Err: fmt.Errorf("twilio: the answer to a sent request was lost: %w", err)}
-		case ctx.Err() != nil:
+		// A deadline is the send's limit, not the caller giving up: Twilio couldn't be reached.
+		case ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return sms.Result{Outcome: sms.Cancelled, Err: context.Cause(ctx)}
 		default:
 			return sms.Result{Outcome: sms.Deferred, Provider: true, Err: fmt.Errorf("twilio: %w", err)}

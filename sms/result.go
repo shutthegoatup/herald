@@ -26,7 +26,8 @@ const (
 	// and sending it again risks a duplicate.
 	Unknown
 	// Cancelled is a send the caller's context ended before the request was written:
-	// nothing was taken, and nothing is said about the recipient or the provider.
+	// nothing was taken, and nothing is said about the recipient or the provider. A
+	// deadline that ends it so is Deferred: the provider didn't answer in time.
 	Cancelled
 	// Invalid is a message that can't be sent as it is: its Err wraps ErrMessage.
 	Invalid
