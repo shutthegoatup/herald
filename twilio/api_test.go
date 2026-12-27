@@ -18,7 +18,7 @@ func newAPI(t *testing.T, h http.HandlerFunc) *API {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	a, err := NewAPI(APIConfig{AccountSID: "AC1", Username: "SK1", Password: "secret", URL: srv.URL})
+	a, err := NewAPI(APIConfig{AccountSID: "AC1", Username: "SK1", Password: "secret", URL: srv.URL, Client: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -64,7 +64,7 @@ func newAPI(t *testing.T, answers map[string][]string) (*API, *fakeAPI) {
 	f := &fakeAPI{answers: answers}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
-	a, err := NewAPI(APIConfig{Key: "api-key", URL: srv.URL + "/v3/"})
+	a, err := NewAPI(APIConfig{Key: "api-key", URL: srv.URL + "/v3/", Client: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestALookupWhenSmtp2goLimitsTheRateIsProviderBusy(t *testing.T) {
 	for status, busy := range map[int]bool{http.StatusTooManyRequests: true, http.StatusBadRequest: false} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
 		t.Cleanup(srv.Close)
-		a, err := NewAPI(APIConfig{Key: "k", URL: srv.URL})
+		a, err := NewAPI(APIConfig{Key: "k", URL: srv.URL, Client: srv.Client()})
 		if err != nil {
 			t.Fatal(err)
 		}

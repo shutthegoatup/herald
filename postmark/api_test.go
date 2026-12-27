@@ -33,7 +33,7 @@ func api(t *testing.T, status int, body string) (*API, *http.Request, *string) {
 		_, _ = io.WriteString(w, body)
 	}))
 	t.Cleanup(srv.Close)
-	s, err := NewAPI(APIConfig{Token: "server-token", Stream: "alerts", URL: srv.URL + "/"})
+	s, err := NewAPI(APIConfig{Token: "server-token", Stream: "alerts", URL: srv.URL + "/", Client: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func postmarkAPI(t *testing.T, routes map[string]string) (*API, *[]string) {
 		_, _ = io.WriteString(w, body)
 	}))
 	t.Cleanup(srv.Close)
-	a, err := NewAPI(APIConfig{Token: "server-token", URL: srv.URL})
+	a, err := NewAPI(APIConfig{Token: "server-token", URL: srv.URL, Client: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestALookupWhenPostmarkIsBusyIsProviderBusy(t *testing.T) {
 			_, _ = io.WriteString(w, `{"ErrorCode":0,"Message":"no"}`)
 		}))
 		t.Cleanup(srv.Close)
-		a, err := NewAPI(APIConfig{Token: "t", URL: srv.URL})
+		a, err := NewAPI(APIConfig{Token: "t", URL: srv.URL, Client: srv.Client()})
 		if err != nil {
 			t.Fatal(err)
 		}
