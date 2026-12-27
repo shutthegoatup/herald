@@ -47,7 +47,7 @@ jobs:
       - run: go mod tidy -diff
       - name: the core imports no queue
         run: |
-          if go list -deps . | grep -E '^github.com/(shutthegoatup/drover|riverqueue/)'; then exit 1; fi
+          if go list -deps . ./publisher ./email ./sms ./webhooks ./postmark ./smtp2go ./twilio | grep -E '^github.com/(shutthegoatup/drover|riverqueue/)'; then exit 1; fi
       - name: generated code is current
         run: |
           go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate -f internal/dbsqlc/sqlc.yaml

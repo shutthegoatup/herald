@@ -200,7 +200,7 @@ func (m *Mailer) RecordEvent(ctx context.Context, ev Event) (bool, error) {
 type EventApplier struct{ m *Mailer }
 
 // EventApplier returns what applies the Mailer's recorded events, for the workers of its
-// MailerConfig.EventApplier.
+// MailerConfig.EventQueue.
 func (m *Mailer) EventApplier() *EventApplier { return &EventApplier{m: m} }
 
 // softBounces is how many emails to one address may soft-bounce within softBounceWindow,
@@ -209,6 +209,9 @@ const (
 	softBounces      = 3
 	softBounceWindow = 7 * 24 * time.Hour
 )
+
+// RunKind is herald.RunEmailEvent.
+func (e *EventApplier) RunKind() herald.RunKind { return herald.RunEmailEvent }
 
 // MaxAttempts is 1: an event is applied once, and only herald's faults and crashes run it
 // again.

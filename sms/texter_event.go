@@ -163,6 +163,9 @@ const (
 	suspectWindow  = 7 * 24 * time.Hour
 )
 
+// RunKind is herald.RunTextEvent.
+func (a *EventApplier) RunKind() herald.RunKind { return herald.RunTextEvent }
+
 // MaxAttempts is 1: an event is applied once, and only herald's faults and crashes run it
 // again.
 func (a *EventApplier) MaxAttempts() int { return 1 }

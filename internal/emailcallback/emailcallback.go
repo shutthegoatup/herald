@@ -1,4 +1,4 @@
-// Package callback is what every provider's handler of email event webhooks shares: reading
+// Package emailcallback is what every provider's handler of email event webhooks shares: reading
 // the webhook, checking its credentials, and answering by what came of storing it.
 package emailcallback
 

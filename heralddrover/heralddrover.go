@@ -42,6 +42,7 @@ const crashAllowance = 10
 type Queue struct {
 	drover *drover.Client
 	name   string
+	kind   herald.RunKind
 	logger *slog.Logger
 }
 
@@ -53,7 +54,7 @@ func New(d *drover.Client, cfg Config) *Queue {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return &Queue{drover: d, name: cfg.Queue, logger: cfg.Logger}
+	return &Queue{drover: d, name: cfg.Queue, kind: herald.RunWebhook, logger: cfg.Logger}
 }
 
 // job is a run's payload.
@@ -83,7 +84,7 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_email"
 	}
-	return New(d, cfg)
+	return newKind(d, cfg, herald.RunEmail)
 }
 
 // NewEmailEvents returns a Queue for an email.Mailer's events, its MailerConfig.EventQueue,
@@ -93,7 +94,7 @@ func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_email_events"
 	}
-	return New(d, cfg)
+	return newKind(d, cfg, herald.RunEmailEvent)
 }
 
 // NewText returns a Queue for an sms.Texter's sends, as NewEmail does for a Mailer's.
@@ -102,7 +103,7 @@ func NewText(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_text"
 	}
-	return New(d, cfg)
+	return newKind(d, cfg, herald.RunText)
 }
 
 // NewTextEvents returns a Queue for an sms.Texter's events, its TexterConfig.EventQueue,
@@ -112,7 +113,20 @@ func NewTextEvents(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_text_events"
 	}
-	return New(d, cfg)
+	return newKind(d, cfg, herald.RunTextEvent)
+}
+
+func newKind(d *drover.Client, cfg Config, kind herald.RunKind) *Queue {
+	q := New(d, cfg)
+	q.kind = kind
+	return q
+}
+
+// Scheduled is what a Queue is declared for: a *publisher.Client, an *email.Mailer, an
+// *sms.Texter, or the EventApplier of either.
+type Scheduled interface {
+	RunKind() herald.RunKind
+	MaxAttempts() int
 }
 
 // DeclareOptions are a Declare's choices.
@@ -125,10 +139,13 @@ type DeclareOptions struct {
 }
 
 // Declare creates the queue and its dead-letter queue, or updates them, for the schedule of
-// d, whose runs the queue is for: a *publisher.Client, an *email.Mailer, an *sms.Texter, or
-// the EventApplier of either. Run it after migrating drover, and again when the schedule
-// changes.
-func (q *Queue) Declare(ctx context.Context, d interface{ MaxAttempts() int }, opts DeclareOptions) error {
+// d, whose runs the queue is for. It refuses a d of another kind than the queue was made
+// for, whose schedule could give up on the queue's runs early. Run it after migrating
+// drover, and again when the schedule changes.
+func (q *Queue) Declare(ctx context.Context, d Scheduled, opts DeclareOptions) error {
+	if d.RunKind() != q.kind {
+		return fmt.Errorf("heralddrover: queue %q is for %s runs, not %s runs", q.name, q.kind, d.RunKind())
+	}
 	if opts.RateLimit <= 0 {
 		opts.RateLimit, opts.RatePeriod = -1, 0
 	}

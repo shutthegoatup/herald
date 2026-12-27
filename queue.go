@@ -60,6 +60,17 @@ func (id *RunID) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// RunKind says what a run attempts. A queue holds runs of one kind.
+type RunKind string
+
+const (
+	RunWebhook    RunKind = "webhook"
+	RunEmail      RunKind = "email"
+	RunEmailEvent RunKind = "email event"
+	RunText       RunKind = "text"
+	RunTextEvent  RunKind = "text event"
+)
+
 // Deliverer makes and abandons runs' attempts, for a queue's workers: a *publisher.Client,
 // what publisher.Via returns, an *email.Mailer, an *sms.Texter, or the EventApplier of either.
 type Deliverer interface {

@@ -175,6 +175,9 @@ func unrecordedWait(before int32) time.Duration {
 
 const maxUnrecordedWait = time.Hour
 
+// RunKind is herald.RunWebhook.
+func (c *Client) RunKind() herald.RunKind { return herald.RunWebhook }
+
 // MaxAttempts is the most attempts one run of a delivery makes: the first and its retries.
 // A delivery sent again starts a new run.
 func (c *Client) MaxAttempts() int {

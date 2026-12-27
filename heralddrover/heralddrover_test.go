@@ -12,9 +12,11 @@ import (
 	"github.com/shutthegoatup/drover"
 
 	"github.com/shutthegoatup/herald"
+	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
 	"github.com/shutthegoatup/herald/internal/storetest"
 	"github.com/shutthegoatup/herald/publisher"
+	"github.com/shutthegoatup/herald/sms"
 	"github.com/shutthegoatup/herald/webhooks"
 )
 
@@ -282,6 +284,31 @@ func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 		if got.TimeLimit > 0 || got.MaxAttempts != attempts || got.Lease != time.Minute || got.RetryDelay != herald.FaultWait ||
 			got.Backoff != drover.Constant || got.MaxRunning > 0 || got.RateLimit > 0 {
 			t.Errorf("%s = %+v; want herald's settings, %d attempts", name, got, attempts)
+		}
+	}
+}
+
+func TestDeclareRefusesAnotherKindOfRun(t *testing.T) {
+	t.Parallel()
+	queues := []*Queue{
+		New(nil, Config{}), NewEmail(nil, Config{}), NewEmailEvents(nil, Config{}),
+		NewText(nil, Config{}), NewTextEvents(nil, Config{}),
+	}
+	// In the order of the queues they are for.
+	scheduled := []Scheduled{
+		&publisher.Client{}, &email.Mailer{}, &email.EventApplier{}, &sms.Texter{}, &sms.EventApplier{},
+	}
+	for i, q := range queues {
+		for j, d := range scheduled {
+			if i == j {
+				if d.RunKind() != q.kind {
+					t.Errorf("queue %q is for %s runs, not the %s runs of %T", q.name, q.kind, d.RunKind(), d)
+				}
+				continue
+			}
+			if err := q.Declare(t.Context(), d, DeclareOptions{}); err == nil {
+				t.Errorf("queue %q was declared for %T", q.name, d)
+			}
 		}
 	}
 }

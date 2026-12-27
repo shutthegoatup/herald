@@ -255,6 +255,9 @@ func (m *Mailer) Migrate(ctx context.Context) error { return m.db.Migrate(ctx) }
 // may use an enum value an earlier one added; Migrate then finds the work done.
 func (m *Mailer) Migrations() ([]herald.Migration, error) { return m.db.Migrations() }
 
+// RunKind is herald.RunEmail.
+func (m *Mailer) RunKind() herald.RunKind { return herald.RunEmail }
+
 // MaxAttempts is the most sends of an email the relay answers about: the first and its
 // retries. Sends that a held relay or a shutdown kept from being made count nothing.
 func (m *Mailer) MaxAttempts() int { return len(m.retry) + 1 }

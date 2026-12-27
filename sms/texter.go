@@ -221,6 +221,9 @@ func (t *Texter) Migrate(ctx context.Context) error { return t.db.Migrate(ctx) }
 // may use an enum value an earlier one added; Migrate then finds the work done.
 func (t *Texter) Migrations() ([]herald.Migration, error) { return t.db.Migrations() }
 
+// RunKind is herald.RunText.
+func (t *Texter) RunKind() herald.RunKind { return herald.RunText }
+
 // MaxAttempts is the most sends of a text the provider answers about: the first and its
 // retries.
 func (t *Texter) MaxAttempts() int { return len(t.retry) + 1 }
