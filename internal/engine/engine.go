@@ -129,7 +129,7 @@ type Channel[M, O, R any] interface {
 
 // Config is how a channel's sends are made.
 type Config struct {
-	InTx      func(ctx context.Context, f func(pgx.Tx) error) error
+	InTx      InTx
 	SendLimit time.Duration
 	// Grace is how long a send under way may finish after the worker's context ends;
 	// negative is none.
