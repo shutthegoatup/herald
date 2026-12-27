@@ -5,7 +5,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net/mail"
 	"strings"
 	"time"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/internal/dbsqlc"
+	"github.com/shutthegoatup/herald/internal/engine"
 )
 
 // SendOptions are a Send's choices.
@@ -88,87 +88,53 @@ func address(a string) string { return strings.ToLower(a) }
 // whether or not ctx has ended. Call it on a Mailer on herald's pool, not one bound to a
 // transaction by With: the mark must commit before the send.
 func (m *Mailer) Attempt(ctx context.Context, run RunID) (Next, error) {
-	if ctx.Err() != nil {
-		return Next{Kind: NextWait}, nil
-	}
-	var (
-		next = Next{Kind: NextDone}
-		send *dbsqlc.LockEmailToSendRow
-	)
-	// The mark commits whether or not ctx ends meanwhile: a mark cancelled half-way could be
-	// left committed with no send behind it, and taken for a send that was lost.
-	markCtx, cancelMark := outlive(ctx)
-	defer cancelMark()
-	err := m.inTx(markCtx, func(tx pgx.Tx) error {
-		row, err := m.queries.LockEmailToSend(markCtx, m.on(tx), dbsqlc.LockEmailToSendParams{RunID: uuid.UUID(run), Now: m.clock()})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		next, send, err = m.prepare(markCtx, tx, row)
-		return err
-	})
-	if err != nil || send == nil {
-		return next, err
-	}
-	res := m.sendOnce(ctx, *send)
-	ctx, cancel := outlive(ctx)
-	defer cancel()
-	return m.settle(ctx, *send, res)
+	next, err := engine.New(mailSends{m}, engine.Config{
+		InTx: m.inTx, SendLimit: m.sendLimit, Grace: m.grace,
+		LostAfter: m.sendLimit + max(m.grace, 0) + sendSlack,
+		Retry:     m.retry, Record: outlive, RecordTries: recordTries,
+	}).Attempt(ctx, uuid.UUID(run))
+	return nextOf(next), err
 }
 
-// prepare decides, holding the email, whether it is sent now: if it is, it marks the send.
-func (m *Mailer) prepare(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailToSendRow) (Next, *dbsqlc.LockEmailToSendRow, error) {
-	now := row.Now
-	q := m.on(tx)
-	outcome := SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient}
-	switch {
-	case row.SendingAt != nil && row.Answer != nil:
-		res, err := answerFrom(row.Answer)
-		if err != nil {
-			return Next{}, nil, err
-		}
-		next, err := m.record(ctx, tx, dbsqlc.LockEmailSentRow{
-			ID: row.ID, Tenant: row.Tenant, Recipient: row.Recipient, Attempts: row.Attempts,
-			State: dbsqlc.EmailStateQueued, Now: now,
-		}, res)
-		return next, nil, err
-	case row.SendingAt != nil:
-		lostAfter := m.sendLimit + max(m.grace, 0) + sendSlack
-		if since := now.Sub(*row.SendingAt); since < lostAfter {
-			return Next{Kind: NextWait, After: lostAfter - since}, nil, nil
-		}
-		return Next{Kind: NextDone}, nil, m.unknown(ctx, tx, row.ID, row.Attempts, now, outcome, errLost)
-	case row.NotAfter != nil && !now.Before(*row.NotAfter):
-		return m.fail(ctx, tx, row.ID, row.Attempts, now, outcome, EmailFailureExpired, nil)
-	case row.Suppressed:
-		return m.fail(ctx, tx, row.ID, row.Attempts, now, outcome, EmailFailureSuppressed, nil)
-	case now.Before(row.NextAttemptAt):
-		return Next{Kind: NextWait, After: until(row.NextAttemptAt.Sub(now), now, row.NotAfter)}, nil, nil
-	case row.HeldUntil != nil && now.Before(*row.HeldUntil):
-		held := row.HeldUntil.Sub(now)
-		// Spread over as long again, so a backlog doesn't come back at once.
-		return Next{Kind: NextWait, After: until(held+rand.N(held), now, row.NotAfter)}, nil, nil
+func nextOf(n engine.Next) Next {
+	switch n.Kind {
+	case engine.Done:
+		return Next{Kind: NextDone, After: n.After, Err: n.Err}
+	case engine.RetryLater:
+		return Next{Kind: NextRetry, After: n.After, Err: n.Err}
+	case engine.Wait:
+		return Next{Kind: NextWait, After: n.After, Err: n.Err}
 	}
-	if err := m.queries.MarkEmailSending(ctx, q, dbsqlc.MarkEmailSendingParams{ID: row.ID, Now: &now}); err != nil {
-		return Next{}, nil, err
-	}
-	row.SendingAt = &now
-	return Next{}, &row, nil
+	return Next{}
 }
 
-// until is wait, or less if the email expires sooner, so it fails as expired on time.
-func until(wait time.Duration, now time.Time, notAfter *time.Time) time.Duration {
-	if notAfter == nil {
-		return wait
+// mailSends is the Mailer's emails, to the send engine.
+type mailSends struct{ m *Mailer }
+
+var _ engine.Channel[dbsqlc.LockEmailToSendRow, SettledEmail, email.Result] = mailSends{}
+
+func (s mailSends) LockToSend(ctx context.Context, tx pgx.Tx, run uuid.UUID) (engine.Pending[dbsqlc.LockEmailToSendRow, SettledEmail], bool, error) {
+	m := s.m
+	row, err := m.queries.LockEmailToSend(ctx, m.on(tx), dbsqlc.LockEmailToSendParams{RunID: run, Now: m.clock()})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return engine.Pending[dbsqlc.LockEmailToSendRow, SettledEmail]{}, false, nil
 	}
-	return min(wait, notAfter.Sub(now))
+	if err != nil {
+		return engine.Pending[dbsqlc.LockEmailToSendRow, SettledEmail]{}, false, err
+	}
+	return engine.Pending[dbsqlc.LockEmailToSendRow, SettledEmail]{
+		ID: row.ID, Attempts: row.Attempts, SendingAt: row.SendingAt, Answer: row.Answer,
+		NotAfter: row.NotAfter, Suppressed: row.Suppressed, NextAttemptAt: row.NextAttemptAt,
+		HeldUntil: row.HeldUntil, Now: row.Now, Message: row,
+		Of: SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient},
+	}, true, nil
 }
 
-// sendOnce sends the email. Its context ends ShutdownGrace after ctx does, or at SendLimit.
-func (m *Mailer) sendOnce(ctx context.Context, row dbsqlc.LockEmailToSendRow) email.Result {
+func (s mailSends) MarkSending(ctx context.Context, tx pgx.Tx, id uuid.UUID, now time.Time) error {
+	return s.m.queries.MarkEmailSending(ctx, s.m.on(tx), dbsqlc.MarkEmailSendingParams{ID: id, Now: &now})
+}
+
+func (s mailSends) Send(ctx context.Context, row dbsqlc.LockEmailToSendRow) email.Result {
 	msg := email.Message{
 		ID: row.ID.String(), From: row.FromAddress, To: row.ToAddress, ReplyTo: row.ReplyTo,
 		Subject: row.Subject, Text: row.TextBody, HTML: row.HtmlBody, Unsubscribe: row.Unsubscribe,
@@ -176,212 +142,174 @@ func (m *Mailer) sendOnce(ctx context.Context, row dbsqlc.LockEmailToSendRow) em
 	if err := json.Unmarshal(row.Headers, &msg.Header); err != nil {
 		return email.Result{Outcome: email.Invalid, Err: fmt.Errorf("herald: reading the email's headers: %w", err)}
 	}
-	if ctx.Err() != nil {
-		return email.Result{Outcome: email.Cancelled, Err: context.Cause(ctx)}
-	}
-	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.sendLimit)
-	defer cancel()
-	stop := context.AfterFunc(ctx, func() {
-		if m.grace < 0 {
-			cancel()
-			return
-		}
-		select {
-		case <-time.After(m.grace):
-			cancel()
-		case <-sendCtx.Done():
-		}
-	})
-	defer stop()
-	return m.sender.Send(sendCtx, msg)
+	return s.m.sender.Send(ctx, msg)
 }
 
-// settle records what came of the send marked at send.SendingAt, and says what the run does
-// next. A record that fails, as on a hook's error, is tried again; one that keeps failing
-// leaves the answer with the mark, for the next run to record, and is herald's fault.
-func (m *Mailer) settle(ctx context.Context, send dbsqlc.LockEmailToSendRow, res email.Result) (Next, error) {
-	for try := 1; ; try++ {
-		next, err := m.settleOnce(ctx, send, res)
-		if err == nil {
-			return next, nil
-		}
-		if try == recordTries || ctx.Err() != nil {
-			answer, jerr := json.Marshal(answerOf(res))
-			if jerr == nil {
-				jerr = m.queries.StoreEmailAnswer(ctx, m.conn(), dbsqlc.StoreEmailAnswerParams{ID: send.ID, SendingAt: send.SendingAt, Answer: answer})
-			}
-			if jerr != nil {
-				m.logger.ErrorContext(ctx, "herald: an email's answer couldn't be kept, and the send will be taken for lost", "email", EmailID(send.ID), "error", jerr)
-			}
-			return Next{}, err
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(time.Duration(try) * time.Second):
-		}
-	}
+func (mailSends) Cancelled(ctx context.Context) email.Result {
+	return email.Result{Outcome: email.Cancelled, Err: context.Cause(ctx)}
 }
 
-func (m *Mailer) settleOnce(ctx context.Context, send dbsqlc.LockEmailToSendRow, res email.Result) (Next, error) {
-	next := Next{Kind: NextDone}
-	err := m.inTx(ctx, func(tx pgx.Tx) error {
-		row, err := m.queries.LockEmailSent(ctx, m.on(tx), dbsqlc.LockEmailSentParams{ID: send.ID, SendingAt: send.SendingAt, Now: m.clock()})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil // settled by another run, as abandoned
-		}
-		if err != nil {
-			return err
-		}
-		next, err = m.record(ctx, tx, row, res)
-		return err
-	})
-	if err != nil {
-		return Next{}, err
-	}
-	return next, nil
-}
-
-func (m *Mailer) record(ctx context.Context, tx pgx.Tx, row dbsqlc.LockEmailSentRow, res email.Result) (Next, error) {
-	now := row.Now
-	q := m.on(tx)
-	outcome := SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient, Err: res.Err}
-	if row.State == dbsqlc.EmailStateUnknown {
-		// A late answer that settles the email replaces the guess; one that would send it
-		// again can't, as it was given up on.
-		switch res.Outcome {
-		case email.Accepted, email.Refused, email.Rejected, email.Invalid:
-		default:
-			return Next{Kind: NextDone}, nil
-		}
-		if res.Step.Relay() {
-			return Next{Kind: NextDone}, nil
-		}
-	}
-	answered := row.Attempts + 1
+// Verdict reads the relay's answer: a relay that couldn't be reached, secured or logged in
+// to is held, whatever the answer was.
+func (mailSends) Verdict(res email.Result) engine.Verdict {
 	switch {
 	case res.Outcome == email.Accepted:
-		if err := m.settleEmail(ctx, q, settleParams(row.ID, dbsqlc.EmailStateAccepted, nil, answered, now, res)); err != nil {
-			return Next{}, err
-		}
-		ended, err := m.queries.RelayAccepted(ctx, q)
-		if err != nil {
-			return Next{}, err
-		}
-		if len(ended) > 0 && m.hooks.OnRelayRecovered != nil {
-			spell := ended[0]
-			r := Relay{Holds: int(spell.Holds), Err: spell.LastError}
-			if spell.HeldUntil != nil {
-				r.HeldUntil = *spell.HeldUntil
-			}
-			if spell.HeldSince != nil {
-				r.HeldSince = *spell.HeldSince
-			}
-			if err := m.hooks.OnRelayRecovered(ctx, tx, r); err != nil {
-				return Next{}, err
-			}
-		}
-		return Next{Kind: NextDone}, nil
+		return engine.Accepted
 	case res.Outcome == email.Cancelled:
-		return Next{Kind: NextWait}, m.clear(ctx, q, row.ID, now, now, res)
+		return engine.Cancelled
 	case res.Outcome == email.Invalid:
-		return m.failNext(ctx, tx, row.ID, row.Attempts, now, outcome, EmailFailureInvalid, &res)
+		return engine.Invalid
 	case res.Step.Relay():
-		return m.holdRelay(ctx, tx, row.ID, now, res)
+		return engine.Hold
 	case res.Outcome == email.Deferred:
-		if int(answered) > len(m.retry) {
-			return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailFailureExhausted, &res)
-		}
-		wait := m.retry[answered-1]
-		p := settleParams(row.ID, dbsqlc.EmailStateQueued, nil, answered, now, res)
-		p.NextAttemptAt = now.Add(wait)
-		if err := m.settleEmail(ctx, q, p); err != nil {
-			return Next{}, err
-		}
-		return Next{Kind: NextRetry, After: wait, Err: res.Err}, nil
-	case res.Outcome == email.Rejected:
-		if res.Status.Cause() == email.CauseAddress {
-			if _, err := m.queries.SuppressEmailAddress(ctx, q, dbsqlc.SuppressEmailAddressParams{
-				Address: row.Recipient, Reason: dbsqlc.EmailSuppressionReasonRejected, EmailID: &row.ID,
-				Detail: errText(res.Err), Now: &now,
-			}); err != nil {
-				return Next{}, err
-			}
-		}
-		return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailFailureRejected, &res)
-	case res.Outcome == email.Refused:
-		return m.failNext(ctx, tx, row.ID, answered, now, outcome, EmailFailureRefused, &res)
-	default: // email.Unknown
-		if err := m.settleEmail(ctx, q, settleParams(row.ID, dbsqlc.EmailStateUnknown, nil, answered, now, res)); err != nil {
-			return Next{}, err
-		}
-		if m.hooks.OnEmailUnknown != nil {
-			outcome.State = EmailUnknown
-			if err := m.hooks.OnEmailUnknown(ctx, tx, outcome); err != nil {
-				return Next{}, err
-			}
-		}
-		return Next{Kind: NextDone}, nil
+		return engine.Retry
+	case res.Outcome == email.Rejected, res.Outcome == email.Refused:
+		return engine.Failed
+	}
+	return engine.Unknown
+}
+
+func (mailSends) Lost() email.Result { return email.Result{Err: errLost} }
+
+func (mailSends) Err(res email.Result) error { return res.Err }
+
+func (s mailSends) LockSent(ctx context.Context, tx pgx.Tx, id uuid.UUID, sendingAt time.Time) (engine.Sent[SettledEmail], bool, error) {
+	m := s.m
+	row, err := m.queries.LockEmailSent(ctx, m.on(tx), dbsqlc.LockEmailSentParams{ID: id, SendingAt: &sendingAt, Now: m.clock()})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return engine.Sent[SettledEmail]{}, false, nil
+	}
+	if err != nil {
+		return engine.Sent[SettledEmail]{}, false, err
+	}
+	return engine.Sent[SettledEmail]{
+		ID: row.ID, Attempts: row.Attempts, Unknown: row.State == dbsqlc.EmailStateUnknown, Now: row.Now,
+		Of: SettledEmail{ID: EmailID(row.ID), Tenant: Tenant(row.Tenant), Recipient: row.Recipient},
+	}, true, nil
+}
+
+func (s mailSends) KeepAnswer(ctx context.Context, id uuid.UUID, sendingAt time.Time, res email.Result) {
+	m := s.m
+	answer, err := json.Marshal(answerOf(res))
+	if err == nil {
+		err = m.queries.StoreEmailAnswer(ctx, m.conn(), dbsqlc.StoreEmailAnswerParams{ID: id, SendingAt: &sendingAt, Answer: answer})
+	}
+	if err != nil {
+		m.logger.ErrorContext(ctx, "herald: an email's answer couldn't be kept, and the send will be taken for lost", "email", EmailID(id), "error", err)
 	}
 }
 
-// holdRelay holds the relay after a send it couldn't be reached, secured or logged in for,
-// and sends the email again once the hold is over, counting nothing.
-func (m *Mailer) holdRelay(ctx context.Context, tx pgx.Tx, id uuid.UUID, now time.Time, res email.Result) (Next, error) {
+func (mailSends) ReadAnswer(answer []byte) (email.Result, error) { return answerFrom(answer) }
+
+func (s mailSends) Accept(ctx context.Context, tx pgx.Tx, sent engine.Sent[SettledEmail], attempts int32, res email.Result) error {
+	m := s.m
 	q := m.on(tx)
-	h, err := m.queries.HoldRelay(ctx, q, dbsqlc.HoldRelayParams{Now: now, Base: relayHold, Most: maxHold, LastError: errText(res.Err)})
-	if err != nil {
-		return Next{}, err
+	if err := m.settleEmail(ctx, q, settleParams(sent.ID, dbsqlc.EmailStateAccepted, nil, attempts, sent.Now, res)); err != nil {
+		return err
 	}
-	if err := m.clear(ctx, q, id, now, h.HeldUntil, res); err != nil {
-		return Next{}, err
+	ended, err := m.queries.RelayAccepted(ctx, q)
+	if err != nil {
+		return err
+	}
+	if len(ended) == 0 || m.hooks.OnRelayRecovered == nil {
+		return nil
+	}
+	spell := ended[0]
+	r := Relay{Holds: int(spell.Holds), Err: spell.LastError}
+	if spell.HeldUntil != nil {
+		r.HeldUntil = *spell.HeldUntil
+	}
+	if spell.HeldSince != nil {
+		r.HeldSince = *spell.HeldSince
+	}
+	return m.hooks.OnRelayRecovered(ctx, tx, r)
+}
+
+func (s mailSends) Requeue(ctx context.Context, tx pgx.Tx, sent engine.Sent[SettledEmail], attempts int32, at time.Time, res email.Result) error {
+	p := settleParams(sent.ID, dbsqlc.EmailStateQueued, nil, attempts, sent.Now, res)
+	p.NextAttemptAt = at
+	return s.m.settleEmail(ctx, s.m.on(tx), p)
+}
+
+func (s mailSends) Clear(ctx context.Context, tx pgx.Tx, id uuid.UUID, now, at time.Time, res email.Result) error {
+	p := settleParams(id, dbsqlc.EmailStateQueued, nil, 0, now, res)
+	return s.m.queries.ClearEmailSending(ctx, s.m.on(tx), dbsqlc.ClearEmailSendingParams{
+		ID: id, NextAttemptAt: at, Code: p.Code, Status: p.Status, Step: p.Step, Error: p.Error, Now: now,
+	})
+}
+
+// HoldProvider holds the relay after a send it couldn't be reached, secured or logged in
+// for: the email is sent again once the hold is over, counting nothing.
+func (s mailSends) HoldProvider(ctx context.Context, tx pgx.Tx, id uuid.UUID, now time.Time, res email.Result) (time.Time, error) {
+	m := s.m
+	h, err := m.queries.HoldRelay(ctx, m.on(tx), dbsqlc.HoldRelayParams{Now: now, Base: relayHold, Most: maxHold, LastError: errText(res.Err)})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := s.Clear(ctx, tx, id, now, h.HeldUntil, res); err != nil {
+		return time.Time{}, err
 	}
 	if h.Began && m.hooks.OnRelayHeld != nil {
 		if err := m.hooks.OnRelayHeld(ctx, tx, Relay{HeldUntil: h.HeldUntil, HeldSince: now, Holds: 1, Err: errText(res.Err)}); err != nil {
-			return Next{}, err
+			return time.Time{}, err
 		}
 	}
-	held := h.HeldUntil.Sub(now)
-	return Next{Kind: NextWait, After: held + rand.N(held)}, nil
+	return h.HeldUntil, nil
 }
 
-func (m *Mailer) clear(ctx context.Context, q templated, id uuid.UUID, now, next time.Time, res email.Result) error {
-	p := settleParams(id, dbsqlc.EmailStateQueued, nil, 0, now, res)
-	return m.queries.ClearEmailSending(ctx, q, dbsqlc.ClearEmailSendingParams{
-		ID: id, NextAttemptAt: next, Code: p.Code, Status: p.Status, Step: p.Step, Error: p.Error, Now: now,
-	})
-}
-
-func (m *Mailer) fail(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, f EmailFailure, res *email.Result) (Next, *dbsqlc.LockEmailToSendRow, error) {
-	next, err := m.failNext(ctx, tx, id, attempts, now, outcome, f, res)
-	return next, nil, err
-}
-
-func (m *Mailer) failNext(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, f EmailFailure, res *email.Result) (Next, error) {
+func (s mailSends) Fail(ctx context.Context, tx pgx.Tx, outcome SettledEmail, id uuid.UUID, attempts int32, now time.Time, why engine.Why, res *email.Result) (error, error) {
+	m := s.m
 	var r email.Result
 	if res != nil {
 		r = *res
+		outcome.Err = r.Err
+	}
+	var f EmailFailure
+	switch why {
+	case engine.Expired:
+		f = EmailFailureExpired
+	case engine.Suppressed:
+		f = EmailFailureSuppressed
+	case engine.BadMessage:
+		f = EmailFailureInvalid
+	case engine.Exhausted:
+		f = EmailFailureExhausted
+	case engine.Refused:
+		f = EmailFailureRefused
+		if r.Outcome == email.Rejected {
+			f = EmailFailureRejected
+			if r.Status.Cause() == email.CauseAddress {
+				if _, err := m.queries.SuppressEmailAddress(ctx, m.on(tx), dbsqlc.SuppressEmailAddressParams{
+					Address: outcome.Recipient, Reason: dbsqlc.EmailSuppressionReasonRejected, EmailID: &id,
+					Detail: errText(r.Err), Now: &now,
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	failure := dbsqlc.EmailFailure(f)
 	if err := m.settleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateFailed, &failure, attempts, now, r)); err != nil {
-		return Next{}, err
+		return nil, err
 	}
 	outcome.State, outcome.Failure = EmailFailed, f
 	if m.hooks.OnEmailFailed != nil {
 		if err := m.hooks.OnEmailFailed(ctx, tx, outcome); err != nil {
-			return Next{}, err
+			return nil, err
 		}
 	}
-	return Next{Kind: NextDone, Err: fmt.Errorf("herald: the email failed as %s: %w", f, cmpErr(r.Err, errors.New(string(f))))}, nil
+	return fmt.Errorf("herald: the email failed as %s: %w", f, cmpErr(r.Err, errors.New(string(f)))), nil
 }
 
-func (m *Mailer) unknown(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int32, now time.Time, outcome SettledEmail, cause error) error {
-	if err := m.settleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateUnknown, nil, attempts, now, email.Result{Err: cause})); err != nil {
+func (s mailSends) SettleUnknown(ctx context.Context, tx pgx.Tx, outcome SettledEmail, id uuid.UUID, attempts int32, now time.Time, res email.Result) error {
+	m := s.m
+	if err := m.settleEmail(ctx, m.on(tx), settleParams(id, dbsqlc.EmailStateUnknown, nil, attempts, now, res)); err != nil {
 		return err
 	}
 	if m.hooks.OnEmailUnknown == nil {
 		return nil
 	}
-	outcome.State, outcome.Err = EmailUnknown, cause
+	outcome.State, outcome.Err = EmailUnknown, res.Err
 	return m.hooks.OnEmailUnknown(ctx, tx, outcome)
 }
 
