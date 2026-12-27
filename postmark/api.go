@@ -3,6 +3,7 @@ package postmark
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -136,11 +137,16 @@ func (a *API) doRaw(ctx context.Context, method, path string, in, out any) ([]by
 		return nil, fmt.Errorf("reading the answer: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		err := errors.New(resp.Status)
 		var e apiError
 		if json.Unmarshal(answer, &e) == nil && e.Message != "" {
-			return nil, fmt.Errorf("%s: error %d: %s", resp.Status, e.ErrorCode, e.Message)
+			err = fmt.Errorf("%s: error %d: %s", resp.Status, e.ErrorCode, e.Message)
 		}
-		return nil, errors.New(resp.Status)
+		// As postmark.js's RateLimitExceededError and ServiceUnavailablerError.
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			err = fmt.Errorf("%w: %w", herald.ErrProviderBusy, err)
+		}
+		return nil, err
 	}
 	if err := json.Unmarshal(answer, out); err != nil {
 		return nil, fmt.Errorf("reading the answer: %w", err)
@@ -170,8 +176,29 @@ type messageEvent struct {
 	ReceivedAt string
 	Details    struct {
 		DeliveryMessage string
-		BounceID        string
+		BounceID        bounceID
 	}
+}
+
+// bounceID is a bounce's ID in a message's events, which postmark.js has as a number and
+// postmark-dotnet as a string: either is read.
+type bounceID string
+
+func (b *bounceID) UnmarshalJSON(data []byte) error {
+	switch v := jsontext.Value(data); v.Kind() {
+	case '0':
+		*b = bounceID(v)
+	case '"':
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return err
+		}
+		*b = bounceID(s)
+	case 'n':
+	default:
+		return fmt.Errorf("postmark: a BounceID of %s", v)
+	}
+	return nil
 }
 
 // LookupEmail asks Postmark for the email, by the metadata Sender set, and returns its
@@ -212,7 +239,7 @@ func (a *API) LookupEmail(ctx context.Context, e herald.SentEmail) (herald.Looke
 			if me.Details.BounceID == "" {
 				continue
 			}
-			ev, ok, err := a.bounce(ctx, me.Details.BounceID)
+			ev, ok, err := a.bounce(ctx, string(me.Details.BounceID))
 			if err != nil {
 				return herald.LookedUp{}, err
 			}

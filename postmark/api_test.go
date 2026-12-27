@@ -179,3 +179,38 @@ func TestALookupSaysWhatFailed(t *testing.T) {
 		t.Errorf("a bounce Postmark can't read: %v, want an error naming it", err)
 	}
 }
+
+func TestALookupReadsABounceIDGivenAsANumber(t *testing.T) {
+	t.Parallel()
+	emailID, _ := herald.ParseEmailID(id)
+	a, _ := postmarkAPI(t, map[string]string{
+		"/messages/outbound": `{"TotalCount":1,"Messages":[{"MessageID":"m1","Status":"Sent"}]}`,
+		"/messages/outbound/m1/details": `{"MessageID":"m1","Status":"Sent","MessageEvents":[
+			{"Recipient":"margareth@nasa.com","Type":"Bounced","ReceivedAt":"2026-11-05T12:00:00-05:00","Details":{"BounceID":692560173}},
+			{"Recipient":"margareth@nasa.com","Type":"Bounced","ReceivedAt":"2026-11-05T12:00:00-05:00","Details":{"BounceID":null}}]}`,
+		"/bounces/692560173": string(fixture(t, "bounce")),
+	})
+	got, err := a.LookupEmail(t.Context(), herald.SentEmail{ID: emailID, Recipient: "margareth@nasa.com"})
+	if err != nil || len(got.Events) != 1 || got.Events[0].Kind != herald.EventHardBounce {
+		t.Errorf("LookupEmail = %+v, %v; want the numbered bounce", got, err)
+	}
+}
+
+func TestALookupWhenPostmarkIsBusyIsProviderBusy(t *testing.T) {
+	t.Parallel()
+	for status, busy := range map[int]bool{http.StatusTooManyRequests: true, http.StatusServiceUnavailable: true, http.StatusUnauthorized: false, http.StatusInternalServerError: false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"ErrorCode":0,"Message":"no"}`)
+		}))
+		t.Cleanup(srv.Close)
+		a, err := NewAPI(APIConfig{Token: "t", URL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = a.LookupEmail(t.Context(), herald.SentEmail{Recipient: "a@example.org"})
+		if err == nil || errors.Is(err, herald.ErrProviderBusy) != busy {
+			t.Errorf("a %d: %v, want busy %v", status, err, busy)
+		}
+	}
+}

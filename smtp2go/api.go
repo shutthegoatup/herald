@@ -316,16 +316,20 @@ func (a *API) do(ctx context.Context, path string, in, out any) error {
 		return fmt.Errorf("reading the answer: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		err := errors.New(resp.Status)
 		var e apiError
 		if json.Unmarshal(answer, &e) == nil {
 			if e.Error == "" {
 				e.Error, e.ErrorCode = e.Data.Error, e.Data.ErrorCode
 			}
 			if e.Error != "" {
-				return fmt.Errorf("%s: %s: %s", resp.Status, e.ErrorCode, e.Error)
+				err = fmt.Errorf("%s: %s: %s", resp.Status, e.ErrorCode, e.Error)
 			}
 		}
-		return errors.New(resp.Status)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			err = fmt.Errorf("%w: %w", herald.ErrProviderBusy, err)
+		}
+		return err
 	}
 	if err := json.Unmarshal(answer, out, lenient...); err != nil {
 		return fmt.Errorf("reading the answer: %w", err)
