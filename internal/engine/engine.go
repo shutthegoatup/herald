@@ -121,9 +121,9 @@ type Channel[M, O, R any] interface {
 	// HoldProvider holds the provider, clears the send to be made again once the hold is
 	// over, and says when that is.
 	HoldProvider(ctx context.Context, tx pgx.Tx, id uuid.UUID, now time.Time, r R) (until time.Time, err error)
-	// Fail fails the message, with the result it failed on, if any, and says the run's
-	// error.
-	Fail(ctx context.Context, tx pgx.Tx, of O, id uuid.UUID, attempts int32, now time.Time, why Why, r *R) (error, error)
+	// Fail fails the message, with the result it failed on, if any. runErr is why, for the
+	// queue; err is a failure to record it.
+	Fail(ctx context.Context, tx pgx.Tx, of O, id uuid.UUID, attempts int32, now time.Time, why Why, r *R) (runErr, err error)
 	SettleUnknown(ctx context.Context, tx pgx.Tx, of O, id uuid.UUID, attempts int32, now time.Time, r R) error
 }
 
@@ -298,7 +298,10 @@ func (e *Engine[M, O, R]) record(ctx context.Context, tx pgx.Tx, s Sent[O], res 
 	answered := s.Attempts + 1
 	switch v {
 	case Accepted:
-		return Next{Kind: Done}, e.ch.Accept(ctx, tx, s, answered, res)
+		if err := e.ch.Accept(ctx, tx, s, answered, res); err != nil {
+			return Next{}, err
+		}
+		return Next{Kind: Done}, nil
 	case Cancelled:
 		return Next{Kind: Wait}, e.ch.Clear(ctx, tx, s.ID, now, now, res)
 	case Invalid:
@@ -322,7 +325,10 @@ func (e *Engine[M, O, R]) record(ctx context.Context, tx pgx.Tx, s Sent[O], res 
 	case Failed:
 		return e.fail(ctx, tx, s.Of, s.ID, answered, now, Refused, &res)
 	case Unknown:
-		return Next{Kind: Done}, e.ch.SettleUnknown(ctx, tx, s.Of, s.ID, answered, now, res)
+		if err := e.ch.SettleUnknown(ctx, tx, s.Of, s.ID, answered, now, res); err != nil {
+			return Next{}, err
+		}
+		return Next{Kind: Done}, nil
 	}
 	return Next{}, errors.New("herald: a send's answer has no verdict")
 }

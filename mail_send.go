@@ -257,7 +257,7 @@ func (s mailSends) HoldProvider(ctx context.Context, tx pgx.Tx, id uuid.UUID, no
 	return h.HeldUntil, nil
 }
 
-func (s mailSends) Fail(ctx context.Context, tx pgx.Tx, outcome SettledEmail, id uuid.UUID, attempts int32, now time.Time, why engine.Why, res *email.Result) (error, error) {
+func (s mailSends) Fail(ctx context.Context, tx pgx.Tx, outcome SettledEmail, id uuid.UUID, attempts int32, now time.Time, why engine.Why, res *email.Result) (runErr, err error) {
 	m := s.m
 	var r email.Result
 	if res != nil {
