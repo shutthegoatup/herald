@@ -34,8 +34,8 @@ github.com/riverqueue/river/rivertype v0.51.3 h1:gpluzVvHuA3eQZQFCApp97/BTzYAItg
 github.com/riverqueue/river/rivertype v0.51.3/go.mod h1:VbNpqVacLS0aBGPbb7GIUP8rwuMO7hTt42SvYdFmEnU=
 github.com/robfig/cron/v3 v3.0.1 h1:WdRxkvbJztn8LMz/QEvLN5sBU+xKpSqwwUO1Pjr4qDs=
 github.com/robfig/cron/v3 v3.0.1/go.mod h1:eQICP3HwyT7UooqI/z+Ov+PtYAWygg1TEWWzGIFLtro=
-github.com/shutthegoatup/drover v0.28.2 h1:iP2/6BhnivSDPiY0mJIkXzuMhKtYVprWhPVnNiU1b0E=
-github.com/shutthegoatup/drover v0.28.2/go.mod h1:epdrCH79t+qIlKWuwkH92UlC/Oc6miSLa4313gLxSaA=
+github.com/shutthegoatup/drover v0.29.0 h1:IrC4FTX0psXWedzbakJM00Ugi2JSTWThIYirOlZwIS4=
+github.com/shutthegoatup/drover v0.29.0/go.mod h1:epdrCH79t+qIlKWuwkH92UlC/Oc6miSLa4313gLxSaA=
 github.com/standard-webhooks/standard-webhooks/libraries v1.4.2 h1:A7/FofTuJ/zL1oZaw+K4BzGafKMcf3lg1gy6YWF8gPM=
 github.com/standard-webhooks/standard-webhooks/libraries v1.4.2/go.mod h1:L1MQhA6x4dn9r007T033lsaZMv9EmBAdXyU/+EF40fo=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=

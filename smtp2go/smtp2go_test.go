@@ -11,20 +11,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
-	"github.com/shutthegoatup/herald/internal/callback"
+	"github.com/shutthegoatup/herald/internal/emailcallback"
 )
 
 const secret = "s3cret"
 
 type recorder struct {
 	mu     sync.Mutex
-	events []herald.EmailEvent
+	events []email.Event
 	err    error
 }
 
-func (r *recorder) RecordEvent(_ context.Context, ev herald.EmailEvent) (bool, error) {
+func (r *recorder) RecordEvent(_ context.Context, ev email.Event) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.err != nil {
@@ -77,8 +76,8 @@ func TestAWebhookIsReadAsJSONOrForm(t *testing.T) {
 			t.Fatalf("%s: %d, %d events; want 200 and one", name, w.Code, len(r.events))
 		}
 		ev := r.events[0]
-		want, _ := herald.ParseEmailID(id)
-		if ev.Provider != Provider || ev.Kind != herald.EventHardBounce || ev.Email != want ||
+		want, _ := email.ParseID(id)
+		if ev.Provider != Provider || ev.Kind != email.EventHardBounce || ev.Message != want ||
 			ev.Recipient != "Ada@Example.org" || ev.Status != (email.Status{Class: 5, Subject: 1, Detail: 1}) ||
 			!ev.OccurredAt.Equal(time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)) || string(ev.Payload) != strings.Trim(body, "[]") {
 			t.Errorf("%s: %+v", name, ev)
@@ -93,16 +92,16 @@ func TestAWebhookIsReadAsJSONOrForm(t *testing.T) {
 
 func TestEventTypesMapToHeraldsKinds(t *testing.T) {
 	t.Parallel()
-	for event, want := range map[string]herald.EmailEventKind{
-		`"delivered"`:                      herald.EventDelivered,
-		`"bounce","bounce":"soft"`:         herald.EventSoftBounce,
-		`"bounce","bounce":"hard"`:         herald.EventHardBounce,
-		`"spam"`:                           herald.EventComplaint,
-		`"reject"`:                         herald.EventRejected,
-		`"unsubscribe"`:                    herald.EventUnsubscribed,
-		`"something_new"`:                  herald.EventOther,
-		`"bounce","message":"550 5.1.1 x"`: herald.EventHardBounce,
-		`"bounce","message":"451 4.4.1 x"`: herald.EventSoftBounce,
+	for event, want := range map[string]email.EventKind{
+		`"delivered"`:                      email.EventDelivered,
+		`"bounce","bounce":"soft"`:         email.EventSoftBounce,
+		`"bounce","bounce":"hard"`:         email.EventHardBounce,
+		`"spam"`:                           email.EventComplaint,
+		`"reject"`:                         email.EventRejected,
+		`"unsubscribe"`:                    email.EventUnsubscribed,
+		`"something_new"`:                  email.EventOther,
+		`"bounce","message":"550 5.1.1 x"`: email.EventHardBounce,
+		`"bounce","message":"451 4.4.1 x"`: email.EventSoftBounce,
 	} {
 		evs, err := Parse([]byte(`{"event":` + event + `,"rcpt":"a@example.org"}`))
 		if err != nil || len(evs) != 1 || evs[0].Kind != want {
@@ -118,7 +117,7 @@ func TestEventTypesMapToHeraldsKinds(t *testing.T) {
 
 func TestOnlyHeraldsMessageIDsNameAnEmail(t *testing.T) {
 	t.Parallel()
-	want, _ := herald.ParseEmailID(id)
+	want, _ := email.ParseID(id)
 	for mid, ok := range map[string]bool{
 		"<" + id + "@example.com>":  true,
 		id + "@example.com":         true,
@@ -128,7 +127,7 @@ func TestOnlyHeraldsMessageIDsNameAnEmail(t *testing.T) {
 		"":                          false,
 	} {
 		got := emailID(mid)
-		if (got == want) != ok || (!ok && got != (herald.EmailID{})) {
+		if (got == want) != ok || (!ok && got != (email.ID{})) {
 			t.Errorf("%q: %v", mid, got)
 		}
 	}
@@ -174,7 +173,7 @@ func TestAWebhookIsAnsweredByWhatCameOfStoringIt(t *testing.T) {
 		"not JSON":       {`{"event":`, nil, http.StatusBadRequest},
 		"no event":       {`{"rcpt":"a@example.org"}`, nil, http.StatusBadRequest},
 		"no recipient":   {`{"event":"delivered"}`, nil, http.StatusBadRequest},
-		"too large":      {`{"event":"delivered","rcpt":"a@example.org","message":"` + strings.Repeat("x", callback.MaxBody) + `"}`, nil, http.StatusRequestEntityTooLarge},
+		"too large":      {`{"event":"delivered","rcpt":"a@example.org","message":"` + strings.Repeat("x", emailcallback.MaxBody) + `"}`, nil, http.StatusRequestEntityTooLarge},
 	} {
 		if w := post(t, newHandler(t, &recorder{err: tc.err}), "Bearer "+secret, "application/json", tc.body); w.Code != tc.want {
 			t.Errorf("%s: %d, want %d", name, w.Code, tc.want)

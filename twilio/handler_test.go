@@ -11,7 +11,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/sms"
 )
 
@@ -19,11 +18,11 @@ var quiet = slog.New(slog.DiscardHandler)
 
 type recorder struct {
 	mu     sync.Mutex
-	events []herald.TextEvent
+	events []sms.Event
 	err    error
 }
 
-func (r *recorder) RecordEvent(_ context.Context, ev herald.TextEvent) (bool, error) {
+func (r *recorder) RecordEvent(_ context.Context, ev sms.Event) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.err != nil {
@@ -73,8 +72,8 @@ func TestAStatusIsStoredAsItsTextsEvent(t *testing.T) {
 		t.Fatalf("stored %d events, want 1", len(rec.events))
 	}
 	ev := rec.events[0]
-	want, _ := herald.ParseTextID(id)
-	if ev.Provider != "twilio" || ev.Key != "SM1:undelivered:30006" || ev.Kind != sms.EventSuspectNumber || ev.Text != want ||
+	want, _ := sms.ParseID(id)
+	if ev.Provider != "twilio" || ev.Key != "SM1:undelivered:30006" || ev.Kind != sms.EventSuspectNumber || ev.Message != want ||
 		ev.ProviderID != "SM1" || ev.Number != "+447700900123" || ev.ProviderStatus != "undelivered" || ev.Code != 30006 {
 		t.Errorf("stored %+v", ev)
 	}
@@ -92,7 +91,7 @@ func TestAStatusOfAMessageHeraldDidntNameIsStoredByItsSID(t *testing.T) {
 		}
 	}
 	for _, ev := range rec.events {
-		if ev.Text != (herald.TextID{}) || ev.ProviderID != "SM1" {
+		if ev.Message != (sms.ID{}) || ev.ProviderID != "SM1" {
 			t.Errorf("stored %+v, want no text, the SID", ev)
 		}
 	}
@@ -169,7 +168,7 @@ func TestAnOptOutOrInIsStoredAndOtherRepliesArent(t *testing.T) {
 	}
 	for i, want := range []sms.EventKind{sms.EventOptedOut, sms.EventOptedOut, sms.EventOptedIn} {
 		ev := rec.events[i]
-		if ev.Kind != want || ev.Number != "+447700900123" || ev.ProviderID != "" || ev.Text != (herald.TextID{}) || ev.Provider != "twilio" {
+		if ev.Kind != want || ev.Number != "+447700900123" || ev.ProviderID != "" || ev.Message != (sms.ID{}) || ev.Provider != "twilio" {
 			t.Errorf("event %d = %+v, want %s of the sender's number, naming no text", i, ev, want)
 		}
 	}

@@ -9,9 +9,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/droverpg"
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
+	"github.com/shutthegoatup/herald/sms"
 )
 
 func TestTextConformance(t *testing.T) { heraldtest.RunText(t, textHarness{}) }
@@ -27,33 +30,26 @@ func (q textQueue) Events() herald.Queue { return q.events }
 
 func (textHarness) TextQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.TextQueue {
 	t.Helper()
-	d, err := drover.New(pool, drover.Config{Schema: heraldtest.Schema(t, "herald_drover"), Logger: heraldtest.Logger(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	return textQueue{NewText(d, Config{Logger: heraldtest.Logger(t)}), NewTextEvents(d, Config{Logger: heraldtest.Logger(t)})}
+	d := newDrover(t, pool, droverpg.Config{})
+	return textQueue{NewText(d, Config{Logger: storetest.Logger(t)}), NewTextEvents(d, Config{Logger: storetest.Logger(t)})}
 }
 
-func (q textQueue) Prepare(t testing.TB, m *herald.Texter) {
+func (q textQueue) Prepare(t testing.TB, m *sms.Texter) {
 	t.Helper()
-	if err := q.DeclareText(t.Context(), m, 100, time.Second); err != nil {
+	if err := q.Declare(t.Context(), m, DeclareOptions{RateLimit: 100, RatePeriod: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.events.DeclareTextEvents(t.Context()); err != nil {
+	if err := q.events.Declare(t.Context(), m.EventApplier(), DeclareOptions{}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (q textQueue) Work(t testing.TB, m *herald.Texter, concurrency int) func() {
+func (q textQueue) Work(t testing.TB, m *sms.Texter, concurrency int) func() {
 	t.Helper()
 	w := drover.NewWorker(q.drover, drover.WorkerConfig{
 		PollInterval:    2 * time.Millisecond,
 		PollIntervalMax: 5 * time.Millisecond,
-		Supervisor:      drover.SupervisorConfig{Interval: 5 * time.Millisecond},
-		Logger:          heraldtest.Logger(t),
+		Logger:          storetest.Logger(t),
 		// Shorter than a send, so a shutdown cancels it, and the Texter's grace carries it.
 		ShutdownTimeout: 50 * time.Millisecond,
 	})
@@ -75,18 +71,12 @@ func (q textQueue) Work(t testing.TB, m *herald.Texter, concurrency int) func() 
 	return stop
 }
 
-func TestATextQueueRefusesTheOtherKindsDeclare(t *testing.T) {
+func TestTextQueuesHaveTheirOwnNames(t *testing.T) {
 	t.Parallel()
-	if err := NewText(nil, Config{}).DeclareEmail(t.Context(), nil, 0, 0); err == nil {
-		t.Error("a text queue declared for a Mailer")
+	if q := NewText(nil, Config{}); q.name != "herald_text" {
+		t.Errorf("a send queue is named %q, want herald_text", q.name)
 	}
-	if err := NewEmail(nil, Config{}).DeclareText(t.Context(), nil, 0, 0); err == nil {
-		t.Error("an email queue declared for a Texter")
-	}
-	if err := NewText(nil, Config{}).DeclareTextEvents(t.Context()); err == nil {
-		t.Error("a Texter's send queue declared for its events")
-	}
-	if q, e := NewText(nil, Config{}), NewTextEvents(nil, Config{}); q.name != "herald_text" || e.name != "herald_text_events" {
-		t.Errorf("text queues are named %q and %q", q.name, e.name)
+	if q := NewTextEvents(nil, Config{}); q.name != "herald_text_events" {
+		t.Errorf("an events queue is named %q, want herald_text_events", q.name)
 	}
 }

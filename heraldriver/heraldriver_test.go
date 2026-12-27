@@ -20,6 +20,8 @@ import (
 
 	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/internal/heraldtest"
+	"github.com/shutthegoatup/herald/internal/storetest"
+	"github.com/shutthegoatup/herald/publisher"
 	"github.com/shutthegoatup/herald/webhooks"
 )
 
@@ -52,11 +54,11 @@ type testQueue struct {
 
 func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) heraldtest.Queue {
 	t.Helper()
-	schema := heraldtest.Schema(t, "herald_river")
+	schema := storetest.Schema(t, "herald_river")
 	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
-	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: heraldtest.Logger(t)})
+	m, err := rivermigrate.New(riverpgxv5.New(pool), &rivermigrate.Config{Schema: schema, Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,20 +67,20 @@ func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) h
 	}
 	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
 		Schema: schema,
-		Logger: heraldtest.Logger(t),
+		Logger: storetest.Logger(t),
 		Test:   river.TestConfig{Time: stubTime{now}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := New(rc, Config{Logger: heraldtest.Logger(t), SweepInterval: 50 * time.Millisecond})
+	q := New(rc, Config{Logger: storetest.Logger(t), SweepInterval: 50 * time.Millisecond})
 	q.now = now
 	return &testQueue{Queue: q, pool: pool, schema: schema, now: now, remote: h.remote}
 }
 
-func (q *testQueue) Prepare(testing.TB, *herald.Client) {}
+func (q *testQueue) Prepare(testing.TB, *publisher.Client) {}
 
-func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
+func (q *testQueue) Work(t testing.TB, c *publisher.Client, concurrency int) {
 	t.Helper()
 	workers := river.NewWorkers()
 	var d herald.Deliverer = c
@@ -90,7 +92,7 @@ func (q *testQueue) Work(t testing.TB, c *herald.Client, concurrency int) {
 	}
 	rc, err := river.NewClient(riverpgxv5.New(q.pool), &river.Config{
 		Schema:               q.schema,
-		Logger:               heraldtest.Logger(t),
+		Logger:               storetest.Logger(t),
 		Queues:               map[string]river.QueueConfig{q.queue: {MaxWorkers: concurrency}},
 		Workers:              workers,
 		PeriodicJobs:         []*river.PeriodicJob{q.SweepJob()},
@@ -184,10 +186,10 @@ func TestResultRefusesAnUnsetNext(t *testing.T) {
 func TestSweepAbandonsWhatRiverDiscarded(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	clock := heraldtest.NewClock()
-	pool := heraldtest.Pool(t)
+	clock := storetest.NewClock()
+	pool := storetest.Pool(t)
 	q := harness{}.Queue(t, pool, clock.Now).(*testQueue)
-	c, err := herald.New(pool, herald.Config{Schema: heraldtest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: q, Now: clock.Now, Logger: heraldtest.Logger(t)})
+	c, err := publisher.New(pool, publisher.Config{Schema: storetest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: q, Now: clock.Now, Logger: storetest.Logger(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,11 +197,11 @@ func TestSweepAbandonsWhatRiverDiscarded(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 3 {
-		if _, _, err := c.CreateEndpoint(ctx, "t", herald.EndpointInput{URL: "https://example.com/a", EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
+		if _, _, err := c.CreateEndpoint(ctx, "t", publisher.EndpointInput{URL: "https://example.com/a", EventTypes: []publisher.EventType{publisher.AllEvents}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
+	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }, publisher.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	// Two discarded, by the rescuer and by an operator's cancel; one still running.
@@ -233,11 +235,11 @@ func TestSweepAbandonsWhatRiverDiscarded(t *testing.T) {
 func TestNeitherATimeoutNorAStopCounts(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	clock := heraldtest.NewClock()
-	pool := heraldtest.Pool(t)
+	clock := storetest.NewClock()
+	pool := storetest.Pool(t)
 	q := harness{}.Queue(t, pool, clock.Now).(*testQueue)
-	c, err := herald.New(pool, herald.Config{
-		Schema: heraldtest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: q, Now: clock.Now, Logger: heraldtest.Logger(t),
+	c, err := publisher.New(pool, publisher.Config{
+		Schema: storetest.Schema(t, "herald_test"), Sealer: heraldtest.Sealer{}, Queue: q, Now: clock.Now, Logger: storetest.Logger(t),
 		Sender: webhooks.NewSender(webhooks.Options{AllowPrivate: true, AllowHTTP: true}),
 	})
 	if err != nil {
@@ -255,17 +257,17 @@ func TestNeitherATimeoutNorAStopCounts(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	t.Cleanup(slow.Close)
-	if _, _, err := c.CreateEndpoint(ctx, "t", herald.EndpointInput{URL: slow.URL, EventTypes: []herald.EventType{herald.AllEvents}}); err != nil {
+	if _, _, err := c.CreateEndpoint(ctx, "t", publisher.EndpointInput{URL: slow.URL, EventTypes: []publisher.EventType{publisher.AllEvents}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }, herald.PublishOptions{}); err != nil {
+	if _, err := c.Publish(ctx, "t", "a", func() (any, error) { return nil, nil }, publisher.PublishOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var d herald.RunID
 	if err := pool.QueryRow(ctx, "SELECT run_id FROM "+c.Schema()+".delivery").Scan(&d); err != nil {
 		t.Fatal(err)
 	}
-	w := &attemptWorker[attemptArgs]{client: c, timeout: time.Minute, logger: heraldtest.Logger(t)}
+	w := &attemptWorker[attemptArgs]{client: c, timeout: time.Minute, logger: storetest.Logger(t)}
 	j := &river.Job[attemptArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: crashAllowance}, Args: attemptArgs{Run: d}}
 
 	stop, stopped := context.WithCancelCause(ctx)

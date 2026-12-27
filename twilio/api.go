@@ -29,13 +29,13 @@ type APIConfig struct {
 }
 
 // API reads the account's messages, to look up what came of a text, as a
-// herald.TextLookup.
+// sms.Lookup.
 type API struct {
 	cfg      APIConfig
 	messages string
 }
 
-var _ herald.TextLookup = (*API)(nil)
+var _ sms.Lookup = (*API)(nil)
 
 // NewAPI returns the account's API.
 func NewAPI(cfg APIConfig) (*API, error) {
@@ -94,25 +94,26 @@ const maxListed = 1000
 // would have told it, with the same key. A message Twilio hasn't sent yet is found only on
 // a later lookup, and one it failed without sending, or whose body a Messaging Service's
 // Smart Encoding or Link Shortening changed, or redaction emptied, isn't found that way at
-// all: the text stays unknown. Twilio limiting the requests' rate is an error wrapping herald.ErrProviderBusy.
-func (a *API) LookupText(ctx context.Context, t herald.SentText) (herald.LookedUpText, error) {
+// all: the text stays unknown. Twilio limiting the requests' rate is an error
+// wrapping herald.ErrProviderBusy.
+func (a *API) LookupText(ctx context.Context, t sms.SentMessage) (sms.LookedUp, error) {
 	if t.ProviderID != "" {
 		var m message
 		found, err := a.get(ctx, a.messages+"/"+url.PathEscape(t.ProviderID)+".json", &m)
 		if err != nil || !found {
-			return herald.LookedUpText{}, wrap("reading message "+t.ProviderID, err)
+			return sms.LookedUp{}, wrap("reading message "+t.ProviderID, err)
 		}
 		return lookedUp(m), nil
 	}
 	m, found, err := a.find(ctx, t)
 	if err != nil || !found {
-		return herald.LookedUpText{}, wrap("finding text "+t.ID.String(), err)
+		return sms.LookedUp{}, wrap("finding text "+t.ID.String(), err)
 	}
 	return lookedUp(m), nil
 }
 
 // find is the one message Twilio made of the unknown text, if it is one.
-func (a *API) find(ctx context.Context, t herald.SentText) (message, bool, error) {
+func (a *API) find(ctx context.Context, t sms.SentMessage) (message, bool, error) {
 	q := url.Values{
 		"To": {t.Recipient},
 		// An RFC 3339 time, as twilio-go sends it.
@@ -145,8 +146,8 @@ func (a *API) find(ctx context.Context, t herald.SentText) (message, bool, error
 }
 
 // lookedUp is what Twilio's message says of the text.
-func lookedUp(m message) herald.LookedUpText {
-	got := herald.LookedUpText{Found: true, ProviderID: m.SID}
+func lookedUp(m message) sms.LookedUp {
+	got := sms.LookedUp{Found: true, ProviderID: m.SID}
 	if !sms.ValidNumber(m.To) || m.Status == "" {
 		return got
 	}
@@ -165,13 +166,13 @@ func lookedUp(m message) herald.LookedUpText {
 	if s.ErrorCode != 0 {
 		payload.Set("ErrorCode", strconv.Itoa(s.ErrorCode))
 	}
-	ev := herald.TextEvent{
+	ev := sms.Event{
 		Provider: Provider, Key: s.Key(), Kind: s.Kind(), ProviderID: s.SID, Number: s.To,
 		ProviderStatus: s.State, Code: s.ErrorCode, Payload: []byte(payload.Encode()),
 	}
 	// OccurredAt stays zero, as the callback's: Twilio says when the message last changed,
 	// not when its status did.
-	got.Events = []herald.TextEvent{ev}
+	got.Events = []sms.Event{ev}
 	return got
 }
 

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"uuid"
+
+	"github.com/shutthegoatup/herald"
 )
 
 const (
@@ -65,10 +67,6 @@ type Found struct {
 	ProviderID string
 }
 
-// ErrProviderBusy is a lookup the provider refused for its rate: the sweep stops, giving
-// the message back uncounted, rather than ask of the rest.
-var ErrProviderBusy = errors.New("herald: the provider is busy")
-
 // Swept is what a sweep did.
 type Swept struct {
 	LookedUp, Accepted, Events, Failed int
@@ -106,7 +104,7 @@ func Sweep[C, E any](ctx context.Context, l Lookups[C, E], after []time.Duration
 		swept.LookedUp++
 		if err := sweepOne(ctx, l, after, c, &swept); err != nil {
 			errs = append(errs, err)
-			if errors.Is(err, ErrProviderBusy) {
+			if errors.Is(err, herald.ErrProviderBusy) {
 				break
 			}
 		}
@@ -135,7 +133,7 @@ func sweepOne[C, E any](ctx context.Context, l Lookups[C, E], after []time.Durat
 		return errors.Join(cause, l.End(context.WithoutCancel(ctx), c, End{Failures: c.Failures, LookupAt: &t}))
 	}
 	found, events, err := l.Look(ctx, c)
-	if errors.Is(err, ErrProviderBusy) && ctx.Err() == nil {
+	if errors.Is(err, herald.ErrProviderBusy) && ctx.Err() == nil {
 		swept.Failed++
 		return giveBack(err)
 	}

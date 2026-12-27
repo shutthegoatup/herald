@@ -12,8 +12,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shutthegoatup/drover"
+	"github.com/shutthegoatup/drover/drovermigrate"
+	"github.com/shutthegoatup/drover/droverpg"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
 	"github.com/shutthegoatup/herald/heralddrover"
 	"github.com/shutthegoatup/herald/smtp2go"
@@ -30,11 +31,15 @@ func Example_mailer() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	d, err := drover.New(pool, drover.Config{})
+	d, err := droverpg.New(pool, droverpg.Config{})
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := d.Migrate(ctx); err != nil {
+	dm, err := drovermigrate.New(pool, drovermigrate.Config{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := dm.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
 	sender, err := email.NewSender(email.Options{
@@ -45,17 +50,17 @@ func Example_mailer() {
 	}
 	queue := heralddrover.NewEmail(d, heralddrover.Config{})
 	events := heralddrover.NewEmailEvents(d, heralddrover.Config{})
-	m, err := herald.NewMailer(pool, herald.MailerConfig{Queue: queue, EventQueue: events, Sender: sender})
+	m, err := email.NewMailer(pool, email.MailerConfig{Queue: queue, EventQueue: events, Sender: sender})
 	if err != nil {
 		log.Fatal(err)
 	}
 	if err := m.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
-	if err := queue.DeclareEmail(ctx, m, 10, time.Second); err != nil {
+	if err := queue.Declare(ctx, m, heralddrover.DeclareOptions{RateLimit: 10, RatePeriod: time.Second}); err != nil {
 		log.Fatal(err)
 	}
-	if err := events.DeclareEmailEvents(ctx); err != nil {
+	if err := events.Declare(ctx, m.EventApplier(), heralddrover.DeclareOptions{}); err != nil {
 		log.Fatal(err)
 	}
 	// A send runs up to the Mailer's SendLimit, 2 minutes: let one under way finish on
@@ -76,7 +81,7 @@ func Example_mailer() {
 
 	if _, err := m.Send(ctx, "acme", email.Message{
 		From: "Alerts <alerts@example.com>", To: "ada@example.org", Subject: "Disk full", Text: "The disk is full.",
-	}, herald.SendOptions{}); err != nil {
+	}, email.SendOptions{}); err != nil {
 		log.Fatal(err)
 	}
 

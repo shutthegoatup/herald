@@ -8,6 +8,8 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/shutthegoatup/herald"
 )
 
 // Events is one channel's provider events, applied on a queue of their own, each once.
@@ -22,6 +24,10 @@ type Events[E, A any] interface {
 
 // InTx runs f in a transaction.
 type InTx func(ctx context.Context, f func(pgx.Tx) error) error
+
+// EventSendWait is how long an event of a message whose send is still being recorded waits
+// to be applied: the record follows the provider's answer at once, unless it failed.
+const EventSendWait = 30 * time.Second
 
 // Record stores an event with insert, which says whether it was new, and if it was queues
 // its run with enqueue, together; it says whether it was new.
@@ -41,8 +47,8 @@ func Record(ctx context.Context, inTx InTx, insert func(context.Context, pgx.Tx)
 }
 
 // ApplyEvent applies run's event, if it hasn't been.
-func ApplyEvent[E, A any](ctx context.Context, inTx InTx, ev Events[E, A], run uuid.UUID) (Next, error) {
-	next := Next{Kind: Done}
+func ApplyEvent[E, A any](ctx context.Context, inTx InTx, ev Events[E, A], run uuid.UUID) (herald.Next, error) {
+	next := herald.Next{Kind: herald.NextDone}
 	err := inTx(ctx, func(tx pgx.Tx) error {
 		e, ok, err := ev.LockEvent(ctx, tx, run)
 		if err != nil || !ok {
@@ -53,13 +59,13 @@ func ApplyEvent[E, A any](ctx context.Context, inTx InTx, ev Events[E, A], run u
 			return err
 		}
 		if wait > 0 {
-			next = Next{Kind: Wait, After: wait}
+			next = herald.Next{Kind: herald.NextWait, After: wait}
 			return nil
 		}
 		return ev.MarkApplied(ctx, tx, e, applied)
 	})
 	if err != nil {
-		return Next{}, err
+		return herald.Next{}, err
 	}
 	return next, nil
 }

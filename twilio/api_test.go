@@ -18,7 +18,7 @@ func newAPI(t *testing.T, h http.HandlerFunc) *API {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	a, err := NewAPI(APIConfig{AccountSID: "AC1", Username: "SK1", Password: "secret", URL: srv.URL})
+	a, err := NewAPI(APIConfig{AccountSID: "AC1", Username: "SK1", Password: "secret", URL: srv.URL, Client: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestLookupTextReadsTheMessageBySID(t *testing.T) {
 		}
 		fmt.Fprint(w, messageJSON("SM7", "+447700900123", "hi", "undelivered", "30005", sentAt))
 	})
-	got, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7", Recipient: "+447700900123", Body: "hi", SentAt: sentAt})
+	got, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7", Recipient: "+447700900123", Body: "hi", SentAt: sentAt})
 	if err != nil || !got.Found || got.ProviderID != "SM7" || len(got.Events) != 1 {
 		t.Fatalf("LookupText = %+v, %v", got, err)
 	}
@@ -67,7 +67,7 @@ func TestLookupTextOfAMessageTwilioDoesntHaveFindsNothing(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"code":20404,"message":"The requested resource was not found"}`)
 	})
-	got, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7"})
+	got, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7"})
 	if err != nil || got.Found {
 		t.Errorf("LookupText = %+v, %v; want not found", got, err)
 	}
@@ -83,7 +83,7 @@ func TestLookupTextWhenTwilioLimitsTheRateIsBusy(t *testing.T) {
 			w.WriteHeader(answer.status)
 			fmt.Fprint(w, answer.body)
 		})
-		_, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7"})
+		_, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7"})
 		if !errors.Is(err, herald.ErrProviderBusy) {
 			t.Errorf("a 429 (%q): %v, want ErrProviderBusy", answer.body, err)
 		}
@@ -96,19 +96,19 @@ func TestLookupTextFailsOnTwilioErrors(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 		fmt.Fprint(w, `{"code":20003,"message":"Authenticate"}`)
 	})
-	_, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7"})
+	_, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7"})
 	if e, ok := errors.AsType[*Error](err); !ok || e.Code != 20003 || errors.Is(err, herald.ErrProviderBusy) {
 		t.Errorf("a 401: %v, want Twilio's error", err)
 	}
 	a = newAPI(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
-	if _, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7"}); err == nil {
+	if _, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7"}); err == nil {
 		t.Error("a 404 without Twilio's code: no error")
 	}
 	a = newAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"code":20404,"message":"not found"}`)
 	})
-	if _, err := a.LookupText(t.Context(), herald.SentText{Recipient: "+447700900123", Body: "hi", SentAt: sentAt}); err == nil {
+	if _, err := a.LookupText(t.Context(), sms.SentMessage{Recipient: "+447700900123", Body: "hi", SentAt: sentAt}); err == nil {
 		t.Error("a list of the account's messages that isn't there: no error")
 	}
 }
@@ -131,7 +131,7 @@ func TestLookupTextFindsAnUnknownTextByItsOneMatch(t *testing.T) {
 		messageJSON("SM2", "+447700900123", "Your code is 2", "delivered", "", sentAt.Add(time.Minute)),
 		messageJSON("SM3", "+447700900123", "Your code is 1", "delivered", "", sentAt.Add(-time.Hour)),
 	))
-	got, err := a.LookupText(t.Context(), herald.SentText{Recipient: "+447700900123", Body: "Your code is 1", SentAt: sentAt})
+	got, err := a.LookupText(t.Context(), sms.SentMessage{Recipient: "+447700900123", Body: "Your code is 1", SentAt: sentAt})
 	if err != nil || !got.Found || got.ProviderID != "SM1" || len(got.Events) != 1 || got.Events[0].Kind != sms.EventDelivered {
 		t.Errorf("LookupText = %+v, %v; want SM1, delivered", got, err)
 	}
@@ -139,7 +139,7 @@ func TestLookupTextFindsAnUnknownTextByItsOneMatch(t *testing.T) {
 
 func TestLookupTextOfAnUnknownTextFindsNothingUnlessSure(t *testing.T) {
 	t.Parallel()
-	text := herald.SentText{Recipient: "+447700900123", Body: "hi", SentAt: sentAt}
+	text := sms.SentMessage{Recipient: "+447700900123", Body: "hi", SentAt: sentAt}
 	for name, h := range map[string]http.HandlerFunc{
 		"two alike": listing(t, "",
 			messageJSON("SM1", "+447700900123", "hi", "delivered", "", sentAt),
@@ -162,7 +162,7 @@ func TestLookupTextOfAQueuedMessageHasNoFinalWord(t *testing.T) {
 	a := newAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, messageJSON("SM7", "+447700900123", "hi", "queued", "", sentAt))
 	})
-	got, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7"})
+	got, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7"})
 	if err != nil || !got.Found || len(got.Events) != 1 || got.Events[0].Kind != sms.EventOther {
 		t.Errorf("LookupText = %+v, %v; want found, its status other", got, err)
 	}
@@ -186,7 +186,7 @@ func TestLookupTextListsFromShortlyBeforeTheTextInUTC(t *testing.T) {
 		}
 		fmt.Fprintf(w, `{"messages":[%s]}`, messageJSON("SM1", "+447700900123", "hi", "delivered", "", at.Add(-time.Minute)))
 	})
-	got, err := a.LookupText(t.Context(), herald.SentText{Recipient: "+447700900123", Body: "hi", SentAt: at})
+	got, err := a.LookupText(t.Context(), sms.SentMessage{Recipient: "+447700900123", Body: "hi", SentAt: at})
 	if err != nil || !got.Found {
 		t.Errorf("LookupText = %+v, %v; want found", got, err)
 	}
@@ -197,7 +197,7 @@ func TestLookupTextOfAMessageToANumberHeraldCantTextHasNoEvents(t *testing.T) {
 	a := newAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, messageJSON("SM7", "whatsapp:+447700900123", "hi", "delivered", "", sentAt))
 	})
-	got, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7"})
+	got, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7"})
 	if err != nil || !got.Found || len(got.Events) != 0 {
 		t.Errorf("LookupText = %+v, %v; want found, no events", got, err)
 	}
@@ -206,7 +206,7 @@ func TestLookupTextOfAMessageToANumberHeraldCantTextHasNoEvents(t *testing.T) {
 func TestLookupTextOfAnUnknownTextWhenTwilioLimitsTheRateIsBusy(t *testing.T) {
 	t.Parallel()
 	a := newAPI(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) })
-	_, err := a.LookupText(t.Context(), herald.SentText{Recipient: "+447700900123", Body: "hi", SentAt: sentAt})
+	_, err := a.LookupText(t.Context(), sms.SentMessage{Recipient: "+447700900123", Body: "hi", SentAt: sentAt})
 	if !errors.Is(err, herald.ErrProviderBusy) {
 		t.Errorf("a 429 listing: %v, want ErrProviderBusy", err)
 	}
@@ -217,7 +217,7 @@ func TestLookupTextPayloadLeavesOutWhatTheMessageHasnt(t *testing.T) {
 	a := newAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, strings.Replace(messageJSON("SM7", "+447700900123", "hi", "delivered", "", sentAt), `"from"`, `"messaging_service_sid":"MG1","from"`, 1))
 	})
-	got, err := a.LookupText(t.Context(), herald.SentText{ProviderID: "SM7"})
+	got, err := a.LookupText(t.Context(), sms.SentMessage{ProviderID: "SM7"})
 	if err != nil || len(got.Events) != 1 {
 		t.Fatalf("LookupText = %+v, %v", got, err)
 	}
@@ -232,7 +232,7 @@ func TestLookupTextRefusesAnOversizedAnswer(t *testing.T) {
 	a := newAPI(t, func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, `{"messages":[],"x":%q}`, strings.Repeat("x", maxAnswer))
 	})
-	if _, err := a.LookupText(t.Context(), herald.SentText{Recipient: "+447700900123", Body: "hi", SentAt: sentAt}); err == nil || !strings.Contains(err.Error(), "over") {
+	if _, err := a.LookupText(t.Context(), sms.SentMessage{Recipient: "+447700900123", Body: "hi", SentAt: sentAt}); err == nil || !strings.Contains(err.Error(), "over") {
 		t.Errorf("an oversized answer: %v, want it refused as such", err)
 	}
 }

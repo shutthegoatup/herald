@@ -13,9 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/shutthegoatup/herald"
 	"github.com/shutthegoatup/herald/email"
-	"github.com/shutthegoatup/herald/internal/callback"
+	"github.com/shutthegoatup/herald/internal/emailcallback"
 )
 
 const (
@@ -25,11 +24,11 @@ const (
 
 type recorder struct {
 	mu     sync.Mutex
-	events []herald.EmailEvent
+	events []email.Event
 	err    error
 }
 
-func (r *recorder) RecordEvent(_ context.Context, ev herald.EmailEvent) (bool, error) {
+func (r *recorder) RecordEvent(_ context.Context, ev email.Event) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.err != nil {
@@ -75,7 +74,7 @@ func fixture(t *testing.T, name string) []byte {
 	return b
 }
 
-func parseOne(t *testing.T, body string) herald.EmailEvent {
+func parseOne(t *testing.T, body string) email.Event {
 	t.Helper()
 	evs, err := Parse([]byte(body))
 	if err != nil || len(evs) != 1 {
@@ -86,32 +85,32 @@ func parseOne(t *testing.T, body string) herald.EmailEvent {
 
 func TestPostmarksExampleWebhooksAreRead(t *testing.T) {
 	t.Parallel()
-	email1, _ := herald.ParseEmailID(id)
+	email1, _ := email.ParseID(id)
 	at := time.Date(2026, 11, 5, 16, 33, 54, 907025900, time.UTC)
-	for name, want := range map[string]herald.EmailEvent{
+	for name, want := range map[string]email.Event{
 		"bounce": {
-			Kind: herald.EventHardBounce, Key: "Bounce:692560173", Status: email.Status{Class: 5, Subject: 1, Detail: 1},
+			Kind: email.EventHardBounce, Key: "Bounce:692560173", Status: email.Status{Class: 5, Subject: 1, Detail: 1},
 			Detail: "smtp;550 5.1.1 The email account that you tried to reach does not exist.", ProviderSuppressed: true,
 		},
 		"spam_complaint": {
-			Kind: herald.EventComplaint, Key: "SpamComplaint:692560174", Detail: "Test spam complaint details", ProviderSuppressed: true,
+			Kind: email.EventComplaint, Key: "SpamComplaint:692560174", Detail: "Test spam complaint details", ProviderSuppressed: true,
 		},
 		"delivery": {
-			Kind: herald.EventDelivered, Key: "Delivery:883953f4-6105-42a2-a16a-77a8eac79483:margareth@nasa.com",
+			Kind: email.EventDelivered, Key: "Delivery:883953f4-6105-42a2-a16a-77a8eac79483:margareth@nasa.com",
 			Status: email.Status{Class: 2}, Detail: "250 2.0.0 OK  1762360434 x12-20020a05 - gsmtp",
 		},
-		"subscription_change": {Kind: herald.EventUnsubscribed},
+		"subscription_change": {Kind: email.EventUnsubscribed},
 	} {
 		body := fixture(t, name)
 		got := parseOne(t, string(body))
-		want.Provider, want.Email, want.Recipient, want.OccurredAt, want.Payload = Provider, email1, "margareth@nasa.com", at, body
+		want.Provider, want.Message, want.Recipient, want.OccurredAt, want.Payload = Provider, email1, "margareth@nasa.com", at, body
 		if want.Key == "" {
 			if typ, hash, ok := strings.Cut(got.Key, ":"); !ok || typ == "" || len(hash) != 64 {
 				t.Errorf("%s: key %q, want a hash", name, got.Key)
 			}
 			want.Key = got.Key
 		}
-		if got.Provider != want.Provider || got.Key != want.Key || got.Kind != want.Kind || got.Email != want.Email ||
+		if got.Provider != want.Provider || got.Key != want.Key || got.Kind != want.Kind || got.Message != want.Message ||
 			got.Recipient != want.Recipient || got.Status != want.Status || got.Detail != want.Detail ||
 			got.ProviderSuppressed != want.ProviderSuppressed || !got.OccurredAt.Equal(want.OccurredAt) || string(got.Payload) != string(want.Payload) {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, want)
@@ -123,32 +122,32 @@ func TestBounceTypesMapToHeraldsKinds(t *testing.T) {
 	t.Parallel()
 	policy := email.Status{Class: 5, Subject: 7, Detail: 1}
 	for typ, want := range map[string]struct {
-		kind   herald.EmailEventKind
+		kind   email.EventKind
 		status email.Status
 	}{
-		"HardBounce":              {herald.EventHardBounce, email.Status{}},
-		"BadEmailAddress":         {herald.EventHardBounce, email.Status{}},
-		"Blocked":                 {herald.EventHardBounce, policy},
-		"DMARCPolicy":             {herald.EventHardBounce, policy},
-		"SoftBounce":              {herald.EventSoftBounce, email.Status{}},
-		"DnsError":                {herald.EventSoftBounce, email.Status{}},
-		"SpamComplaint":           {herald.EventComplaint, email.Status{}},
-		"ManuallyDeactivated":     {herald.EventRejected, email.Status{}},
-		"Unsubscribe":             {herald.EventUnsubscribed, email.Status{}},
-		"Transient":               {herald.EventOther, email.Status{}},
-		"Subscribe":               {herald.EventOther, email.Status{}},
-		"AutoResponder":           {herald.EventOther, email.Status{}},
-		"AddressChange":           {herald.EventOther, email.Status{}},
-		"SpamNotification":        {herald.EventOther, email.Status{}},
-		"OpenRelayTest":           {herald.EventOther, email.Status{}},
-		"Unknown":                 {herald.EventOther, email.Status{}},
-		"VirusNotification":       {herald.EventOther, email.Status{}},
-		"ChallengeVerification":   {herald.EventOther, email.Status{}},
-		"Unconfirmed":             {herald.EventOther, email.Status{}},
-		"SMTPApiError":            {herald.EventRejected, policy},
-		"InboundError":            {herald.EventOther, email.Status{}},
-		"TemplateRenderingFailed": {herald.EventOther, email.Status{}},
-		"a type yet to come":      {herald.EventOther, email.Status{}},
+		"HardBounce":              {email.EventHardBounce, email.Status{}},
+		"BadEmailAddress":         {email.EventHardBounce, email.Status{}},
+		"Blocked":                 {email.EventHardBounce, policy},
+		"DMARCPolicy":             {email.EventHardBounce, policy},
+		"SoftBounce":              {email.EventSoftBounce, email.Status{}},
+		"DnsError":                {email.EventSoftBounce, email.Status{}},
+		"SpamComplaint":           {email.EventComplaint, email.Status{}},
+		"ManuallyDeactivated":     {email.EventRejected, email.Status{}},
+		"Unsubscribe":             {email.EventUnsubscribed, email.Status{}},
+		"Transient":               {email.EventOther, email.Status{}},
+		"Subscribe":               {email.EventOther, email.Status{}},
+		"AutoResponder":           {email.EventOther, email.Status{}},
+		"AddressChange":           {email.EventOther, email.Status{}},
+		"SpamNotification":        {email.EventOther, email.Status{}},
+		"OpenRelayTest":           {email.EventOther, email.Status{}},
+		"Unknown":                 {email.EventOther, email.Status{}},
+		"VirusNotification":       {email.EventOther, email.Status{}},
+		"ChallengeVerification":   {email.EventOther, email.Status{}},
+		"Unconfirmed":             {email.EventOther, email.Status{}},
+		"SMTPApiError":            {email.EventRejected, policy},
+		"InboundError":            {email.EventOther, email.Status{}},
+		"TemplateRenderingFailed": {email.EventOther, email.Status{}},
+		"a type yet to come":      {email.EventOther, email.Status{}},
 	} {
 		ev := parseOne(t, `{"RecordType":"Bounce","ID":1,"Type":"`+typ+`","Email":"a@example.org","Details":"no reply quoted"}`)
 		if ev.Kind != want.kind || ev.Status != want.status {
@@ -185,14 +184,14 @@ func TestASubscriptionChangeIsNewsOnlyAsAnUnsubscribeOrAReactivation(t *testing.
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		body string
-		want herald.EmailEventKind
+		want email.EventKind
 	}{
-		"the recipient unsubscribed":  {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, herald.EventUnsubscribed},
-		"for a hard bounce":           {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"HardBounce"`, herald.EventOther},
-		"for a complaint":             {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"SpamComplaint"`, herald.EventOther},
-		"by the account":              {`"Origin":"Customer","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, herald.EventOther},
-		"a reactivation":              {`"Origin":"Admin","SuppressSending":false,"SuppressionReason":null`, herald.EventReactivated},
-		"a recipient's resubscribing": {`"Origin":"Recipient","SuppressSending":false,"SuppressionReason":null`, herald.EventReactivated},
+		"the recipient unsubscribed":  {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, email.EventUnsubscribed},
+		"for a hard bounce":           {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"HardBounce"`, email.EventOther},
+		"for a complaint":             {`"Origin":"Recipient","SuppressSending":true,"SuppressionReason":"SpamComplaint"`, email.EventOther},
+		"by the account":              {`"Origin":"Customer","SuppressSending":true,"SuppressionReason":"ManualSuppression"`, email.EventOther},
+		"a reactivation":              {`"Origin":"Admin","SuppressSending":false,"SuppressionReason":null`, email.EventReactivated},
+		"a recipient's resubscribing": {`"Origin":"Recipient","SuppressSending":false,"SuppressionReason":null`, email.EventReactivated},
 	} {
 		ev := parseOne(t, `{"RecordType":"SubscriptionChange","Recipient":"a@example.org","MessageID":null,`+tc.body+`}`)
 		if ev.Kind != tc.want || ev.ProviderSuppressed {
@@ -208,15 +207,15 @@ func TestOpensAndClicksAreNotStored(t *testing.T) {
 			t.Errorf("%s: %+v, %v; want nothing", typ, evs, err)
 		}
 	}
-	if ev := parseOne(t, `{"RecordType":"SomethingNew","Recipient":"a@example.org"}`); ev.Kind != herald.EventOther {
+	if ev := parseOne(t, `{"RecordType":"SomethingNew","Recipient":"a@example.org"}`); ev.Kind != email.EventOther {
 		t.Errorf("a record type yet to come: %s, want other", ev.Kind)
 	}
 }
 
 func TestOnlyHeraldsMetadataNamesAnEmail(t *testing.T) {
 	t.Parallel()
-	want, _ := herald.ParseEmailID(id)
-	for metadata, wantID := range map[string]herald.EmailID{
+	want, _ := email.ParseID(id)
+	for metadata, wantID := range map[string]email.ID{
 		`{"herald-email":"` + id + `"}`:   want,
 		`{"Herald-Email":"` + id + `"}`:   want,
 		`{"herald-email":" ` + id + ` "}`: want,
@@ -228,8 +227,8 @@ func TestOnlyHeraldsMetadataNamesAnEmail(t *testing.T) {
 		`{"Herald-Email":"not-an-id","herald-email":"` + id + `"}`: want,
 	} {
 		ev := parseOne(t, `{"RecordType":"Delivery","Recipient":"a@example.org","Metadata":`+metadata+`}`)
-		if ev.Email != wantID {
-			t.Errorf("%s: %v, want %v", metadata, ev.Email, wantID)
+		if ev.Message != wantID {
+			t.Errorf("%s: %v, want %v", metadata, ev.Message, wantID)
 		}
 	}
 }
@@ -285,7 +284,7 @@ func TestAWebhookIsAnsweredByWhatCameOfStoringIt(t *testing.T) {
 		"not JSON":       {`{"RecordType":`, nil, http.StatusBadRequest},
 		"no record type": {`{"Email":"a@example.org"}`, nil, http.StatusBadRequest},
 		"no recipient":   {`{"RecordType":"Delivery"}`, nil, http.StatusBadRequest},
-		"too large":      {`{"RecordType":"Delivery","Recipient":"a@example.org","Details":"` + strings.Repeat("x", callback.MaxBody) + `"}`, nil, http.StatusRequestEntityTooLarge},
+		"too large":      {`{"RecordType":"Delivery","Recipient":"a@example.org","Details":"` + strings.Repeat("x", emailcallback.MaxBody) + `"}`, nil, http.StatusRequestEntityTooLarge},
 	} {
 		if w := post(t, newHandler(t, &recorder{err: tc.err}), basic("", secret), tc.body); w.Code != tc.want {
 			t.Errorf("%s: %d, want %d", name, w.Code, tc.want)
