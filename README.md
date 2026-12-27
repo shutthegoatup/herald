@@ -58,8 +58,12 @@ Status: v0.x. The API may change in a minor release until v1.
   Messages API, telling a request that reached nothing, sent again safely, from one that
   may have been taken, which is unknown: Twilio takes no idempotency key. It checks
   callbacks against their configured public URL and reads message statuses and STOP and
-  START texts. It is built from Twilio's documentation, not yet its live callbacks; herald
-  doesn't store or send texts yet.
+  START texts. It is built from Twilio's documentation, not yet its live callbacks.
+- `herald.Texter` stores texts and sends them on the application's queue workers, at most
+  once each, as `Mailer` does emails, through the same engine: a lost answer is unknown and
+  never sent again, a number rejected for an opt-out or for being unable to take texts is
+  suppressed, and a provider fault of the account's holds every text, uncounted. Its events,
+  callback handlers and sweep are still to come.
 
 herald handles no signals: end the workers' context on one, as the examples do with
 `signal.NotifyContext`.
