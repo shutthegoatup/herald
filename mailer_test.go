@@ -396,11 +396,13 @@ func TestARejectedAddressIsSuppressedOnlyWhenTheAddressIsAtFault(t *testing.T) {
 func TestPermanentAnswersFailAtOnce(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		res  email.Result
-		want EmailFailure
+		res      email.Result
+		want     EmailFailure
+		attempts int
 	}{
-		{email.Result{Outcome: email.Refused, Step: email.StepMessage, Code: 554, Err: errors.New("content")}, EmailFailureRefused},
-		{email.Result{Outcome: email.Invalid, Err: email.ErrMessage}, EmailFailureInvalid},
+		{email.Result{Outcome: email.Refused, Step: email.StepMessage, Code: 554, Err: errors.New("content")}, EmailFailureRefused, 1},
+		// The relay never answered for a message that couldn't be sent: it counts nothing.
+		{email.Result{Outcome: email.Invalid, Err: email.ErrMessage}, EmailFailureInvalid, 0},
 	} {
 		mt := newMailer(t, MailerConfig{})
 		mt.sender.then(tt.res)
@@ -408,8 +410,8 @@ func TestPermanentAnswersFailAtOnce(t *testing.T) {
 		if next := mt.attempt(t, t.Context(), run); next.Kind != NextDone || next.Err == nil {
 			t.Errorf("%v: next = %+v, want done with why", tt.want, next)
 		}
-		if e := mt.get(t, id); e.State != EmailFailed || e.Failure != tt.want {
-			t.Errorf("email = %+v, want failed as %v", e, tt.want)
+		if e := mt.get(t, id); e.State != EmailFailed || e.Failure != tt.want || e.Attempts != tt.attempts {
+			t.Errorf("email = %+v, want failed as %v after %d attempts", e, tt.want, tt.attempts)
 		}
 	}
 }
@@ -787,6 +789,39 @@ func TestALateRejectionReplacesAnInferredUnknown(t *testing.T) {
 	}
 	if got := mt.suppressed(t, "ada@example.org"); !slices.Equal(got, []SuppressionReason{SuppressedRejected}) {
 		t.Errorf("suppressed %q, want rejected", got)
+	}
+}
+
+func TestALateAnswerThatWouldSendAgainLeavesAnInferredUnknown(t *testing.T) {
+	t.Parallel()
+	for name, res := range map[string]email.Result{
+		"deferred":        {Outcome: email.Deferred, Step: email.StepEnvelope, Code: 451, Err: errors.New("try later")},
+		"the relay's own": {Outcome: email.Deferred, Step: email.StepConnect, Err: errors.New("unreachable")},
+		"a login refused": {Outcome: email.Refused, Step: email.StepLogin, Code: 535, Err: errors.New("bad credentials")},
+	} {
+		mt := newMailer(t, MailerConfig{})
+		sending, release := make(chan struct{}), make(chan struct{})
+		mt.sender.answers = []func(context.Context) email.Result{func(context.Context) email.Result {
+			close(sending)
+			<-release
+			return res
+		}}
+		id, run := mt.send(t, "ada@example.org", SendOptions{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = mt.Attempt(t.Context(), run)
+		}()
+		<-sending
+		mt.clock.Advance(mt.sendLimit + mt.grace + sendSlack)
+		mt.attempt(t, t.Context(), run)
+		close(release)
+		<-done
+		mt.clock.Advance(24 * time.Hour)
+		mt.attempt(t, t.Context(), run)
+		if e := mt.get(t, id); e.State != EmailUnknown || len(mt.sender.sends()) != 1 || len(mt.log.held) != 0 {
+			t.Errorf("%s: email = %+v after %d sends, relay held %d times; want unknown, sent once, nothing held", name, e, len(mt.sender.sends()), len(mt.log.held))
+		}
 	}
 }
 
