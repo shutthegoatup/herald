@@ -51,10 +51,10 @@ func Example_mailer() {
 	if err := m.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
-	if err := queue.DeclareEmail(ctx, m, 10, time.Second); err != nil {
+	if err := queue.Declare(ctx, m, heralddrover.DeclareOptions{RateLimit: 10, RatePeriod: time.Second}); err != nil {
 		log.Fatal(err)
 	}
-	if err := events.DeclareEmailEvents(ctx); err != nil {
+	if err := events.Declare(ctx, m.EventApplier(), heralddrover.DeclareOptions{}); err != nil {
 		log.Fatal(err)
 	}
 	// A send runs up to the Mailer's SendLimit, 2 minutes: let one under way finish on

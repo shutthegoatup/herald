@@ -210,6 +210,10 @@ const (
 	softBounceWindow = 7 * 24 * time.Hour
 )
 
+// MaxAttempts is 1: an event is applied once, and only herald's faults and crashes run it
+// again.
+func (e *EventApplier) MaxAttempts() int { return 1 }
+
 // Attempt applies the run's event, if it hasn't been. An error is herald's own: see
 // FaultWait.
 func (e *EventApplier) Attempt(ctx context.Context, run herald.RunID) (herald.Next, error) {

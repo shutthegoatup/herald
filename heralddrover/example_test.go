@@ -46,7 +46,7 @@ func Example() {
 	if err := c.Migrate(ctx); err != nil {
 		log.Fatal(err)
 	}
-	if err := queue.Declare(ctx, c); err != nil {
+	if err := queue.Declare(ctx, c, heralddrover.DeclareOptions{}); err != nil {
 		log.Fatal(err)
 	}
 	worker := drover.NewWorker(d, drover.WorkerConfig{})

@@ -41,10 +41,10 @@ func (textHarness) TextQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.TextQu
 
 func (q textQueue) Prepare(t testing.TB, m *sms.Texter) {
 	t.Helper()
-	if err := q.DeclareText(t.Context(), m, 100, time.Second); err != nil {
+	if err := q.Declare(t.Context(), m, DeclareOptions{RateLimit: 100, RatePeriod: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.events.DeclareTextEvents(t.Context()); err != nil {
+	if err := q.events.Declare(t.Context(), m.EventApplier(), DeclareOptions{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -77,18 +77,12 @@ func (q textQueue) Work(t testing.TB, m *sms.Texter, concurrency int) func() {
 	return stop
 }
 
-func TestATextQueueRefusesTheOtherKindsDeclare(t *testing.T) {
+func TestTextQueuesHaveTheirOwnNames(t *testing.T) {
 	t.Parallel()
-	if err := NewText(nil, Config{}).DeclareEmail(t.Context(), nil, 0, 0); err == nil {
-		t.Error("a text queue declared for a Mailer")
+	if q := NewText(nil, Config{}); q.name != "herald_text" {
+		t.Errorf("a send queue is named %q, want herald_text", q.name)
 	}
-	if err := NewEmail(nil, Config{}).DeclareText(t.Context(), nil, 0, 0); err == nil {
-		t.Error("an email queue declared for a Texter")
-	}
-	if err := NewText(nil, Config{}).DeclareTextEvents(t.Context()); err == nil {
-		t.Error("a Texter's send queue declared for its events")
-	}
-	if q, e := NewText(nil, Config{}), NewTextEvents(nil, Config{}); q.name != "herald_text" || e.name != "herald_text_events" {
-		t.Errorf("text queues are named %q and %q", q.name, e.name)
+	if q := NewTextEvents(nil, Config{}); q.name != "herald_text_events" {
+		t.Errorf("an events queue is named %q, want herald_text_events", q.name)
 	}
 }

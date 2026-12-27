@@ -48,7 +48,7 @@ func (h harness) Queue(t testing.TB, pool *pgxpool.Pool, now func() time.Time) h
 
 func (q *testQueue) Prepare(t testing.TB, c *publisher.Client) {
 	t.Helper()
-	if err := q.Declare(t.Context(), c); err != nil {
+	if err := q.Declare(t.Context(), c, DeclareOptions{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -270,7 +270,7 @@ func TestDeclarePinsWhatHeraldReliesOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := New(d, Config{})
-	if err := q.Declare(t.Context(), c); err != nil {
+	if err := q.Declare(t.Context(), c, DeclareOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	for name, attempts := range map[string]int{q.name: c.MaxAttempts() + crashAllowance, q.abandoned(): crashAllowance} {

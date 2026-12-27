@@ -17,9 +17,6 @@ import (
 	"github.com/shutthegoatup/drover"
 
 	"github.com/shutthegoatup/herald"
-	"github.com/shutthegoatup/herald/email"
-	"github.com/shutthegoatup/herald/publisher"
-	"github.com/shutthegoatup/herald/sms"
 )
 
 // Config configures a Queue.
@@ -46,19 +43,7 @@ type Queue struct {
 	drover *drover.Client
 	name   string
 	logger *slog.Logger
-	kind   kind
 }
-
-// kind is what a Queue runs: each kind has its own runs, which the others find nothing of.
-type kind int
-
-const (
-	attempts    kind = iota // a Client's attempts
-	emails                  // a Mailer's sends
-	emailEvents             // a Mailer's events
-	texts                   // a Texter's sends
-	textEvents              // a Texter's events
-)
 
 // New returns a Queue on the drover client, which must be on herald's database.
 func New(d *drover.Client, cfg Config) *Queue {
@@ -91,15 +76,6 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error
 	return err
 }
 
-// Declare creates the queue and its dead-letter queue, or updates them, for the client's
-// schedule. Run it after migrating drover, and again when the schedule changes.
-func (q *Queue) Declare(ctx context.Context, c *publisher.Client) error {
-	if q.kind != attempts {
-		return errors.New("heralddrover: Declare is for a Queue from New")
-	}
-	return q.declare(ctx, c.MaxAttempts(), -1, 0)
-}
-
 // NewEmail returns a Queue for an email.Mailer's sends, as New does for a Client's
 // attempts. Its queue defaults to "herald_email": a Client's and a Mailer's runs can't
 // share one, since each finds nothing of the other's.
@@ -107,9 +83,7 @@ func NewEmail(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_email"
 	}
-	q := New(d, cfg)
-	q.kind = emails
-	return q
+	return New(d, cfg)
 }
 
 // NewEmailEvents returns a Queue for an email.Mailer's events, its MailerConfig.EventQueue,
@@ -119,33 +93,7 @@ func NewEmailEvents(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_email_events"
 	}
-	q := New(d, cfg)
-	q.kind = emailEvents
-	return q
-}
-
-// DeclareEmailEvents creates or updates the queue and its dead-letter queue for a Mailer's
-// events, on a Queue from NewEmailEvents.
-func (q *Queue) DeclareEmailEvents(ctx context.Context) error {
-	if q.kind != emailEvents {
-		return errors.New("heralddrover: DeclareEmailEvents is for a Queue from NewEmailEvents")
-	}
-	// An event is applied once; only herald's faults and crashes run it again.
-	return q.declare(ctx, 1, -1, 0)
-}
-
-// DeclareEmail creates or updates the queue and its dead-letter queue for a Mailer's
-// sends, as Declare does for a Client's attempts, on a Queue from NewEmail. rateLimit and ratePeriod
-// bound the sends that start across every worker, as the relay's own limit asks, such as
-// 10 a second; rateLimit 0 is no limit. A held relay's waits count as starts.
-func (q *Queue) DeclareEmail(ctx context.Context, m *email.Mailer, rateLimit int, ratePeriod time.Duration) error {
-	if q.kind != emails {
-		return errors.New("heralddrover: DeclareEmail is for a Queue from NewEmail")
-	}
-	if rateLimit <= 0 {
-		rateLimit, ratePeriod = -1, 0
-	}
-	return q.declare(ctx, m.MaxAttempts(), rateLimit, ratePeriod)
+	return New(d, cfg)
 }
 
 // NewText returns a Queue for an sms.Texter's sends, as NewEmail does for a Mailer's.
@@ -154,9 +102,7 @@ func NewText(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_text"
 	}
-	q := New(d, cfg)
-	q.kind = texts
-	return q
+	return New(d, cfg)
 }
 
 // NewTextEvents returns a Queue for an sms.Texter's events, its TexterConfig.EventQueue,
@@ -166,35 +112,26 @@ func NewTextEvents(d *drover.Client, cfg Config) *Queue {
 	if cfg.Queue == "" {
 		cfg.Queue = "herald_text_events"
 	}
-	q := New(d, cfg)
-	q.kind = textEvents
-	return q
+	return New(d, cfg)
 }
 
-// DeclareText creates or updates the queue and its dead-letter queue for a Texter's sends,
-// as DeclareEmail does for a Mailer's, on a Queue from NewText. rateLimit and ratePeriod
-// bound the sends that start across every worker, as the provider's own limit asks;
-// rateLimit 0 is no limit. A held provider's waits count as starts.
-func (q *Queue) DeclareText(ctx context.Context, t *sms.Texter, rateLimit int, ratePeriod time.Duration) error {
-	if q.kind != texts {
-		return errors.New("heralddrover: DeclareText is for a Queue from NewText")
-	}
-	if rateLimit <= 0 {
-		rateLimit, ratePeriod = -1, 0
-	}
-	return q.declare(ctx, t.MaxAttempts(), rateLimit, ratePeriod)
+// DeclareOptions are a Declare's choices.
+type DeclareOptions struct {
+	// RateLimit and RatePeriod bound the runs that start across every worker, as a relay's
+	// or a provider's own limit asks, such as 10 a second. RateLimit 0 is no limit. A held
+	// provider's waits count as starts.
+	RateLimit  int
+	RatePeriod time.Duration
 }
 
-// DeclareTextEvents creates or updates the queue and its dead-letter queue for a Texter's
-// events, on a Queue from NewTextEvents.
-func (q *Queue) DeclareTextEvents(ctx context.Context) error {
-	if q.kind != textEvents {
-		return errors.New("heralddrover: DeclareTextEvents is for a Queue from NewTextEvents")
+// Declare creates the queue and its dead-letter queue, or updates them, for the schedule of
+// d, whose runs the queue is for: a *publisher.Client, an *email.Mailer, an *sms.Texter, or
+// the EventApplier of either. Run it after migrating drover, and again when the schedule
+// changes.
+func (q *Queue) Declare(ctx context.Context, d interface{ MaxAttempts() int }, opts DeclareOptions) error {
+	if opts.RateLimit <= 0 {
+		opts.RateLimit, opts.RatePeriod = -1, 0
 	}
-	return q.declare(ctx, 1, -1, 0)
-}
-
-func (q *Queue) declare(ctx context.Context, maxAttempts, rateLimit int, ratePeriod time.Duration) error {
 	// What herald relies on is set here, not left to the application's queue defaults: a
 	// time limit would cut an endpoint short as herald's fault, never the endpoint's; a long
 	// lease or retry delay would leave a dead worker's delivery for as long; a limit on what
@@ -213,8 +150,8 @@ func (q *Queue) declare(ctx context.Context, maxAttempts, rateLimit int, ratePer
 	if err := q.drover.DeclareQueue(ctx, q.abandoned(), pinned(drover.QueueConfig{MaxAttempts: crashAllowance})); err != nil {
 		return err
 	}
-	cfg := pinned(drover.QueueConfig{MaxAttempts: maxAttempts + crashAllowance, DeadLetter: q.abandoned()})
-	cfg.RateLimit, cfg.RatePeriod = rateLimit, ratePeriod
+	cfg := pinned(drover.QueueConfig{MaxAttempts: d.MaxAttempts() + crashAllowance, DeadLetter: q.abandoned()})
+	cfg.RateLimit, cfg.RatePeriod = opts.RateLimit, opts.RatePeriod
 	return q.drover.DeclareQueue(ctx, q.name, cfg)
 }
 

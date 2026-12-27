@@ -41,10 +41,10 @@ func (mailHarness) MailQueue(t testing.TB, pool *pgxpool.Pool) heraldtest.MailQu
 
 func (q mailQueue) Prepare(t testing.TB, m *email.Mailer) {
 	t.Helper()
-	if err := q.DeclareEmail(t.Context(), m, 100, time.Second); err != nil {
+	if err := q.Declare(t.Context(), m, DeclareOptions{RateLimit: 100, RatePeriod: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.events.DeclareEmailEvents(t.Context()); err != nil {
+	if err := q.events.Declare(t.Context(), m.EventApplier(), DeclareOptions{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -77,19 +77,10 @@ func (q mailQueue) Work(t testing.TB, m *email.Mailer, concurrency int) func() {
 	return stop
 }
 
-func TestAQueueRefusesTheOtherKindsDeclare(t *testing.T) {
+func TestEmailQueuesHaveTheirOwnNames(t *testing.T) {
 	t.Parallel()
-	if err := NewEmail(nil, Config{}).Declare(t.Context(), nil); err == nil {
-		t.Error("an email queue declared for a Client")
-	}
-	if err := New(nil, Config{}).DeclareEmail(t.Context(), nil, 0, 0); err == nil {
-		t.Error("a Client's queue declared for a Mailer")
-	}
 	if q := NewEmail(nil, Config{}); q.name != "herald_email" {
-		t.Errorf("an email queue is named %q, want herald_email", q.name)
-	}
-	if err := NewEmail(nil, Config{}).DeclareEmailEvents(t.Context()); err == nil {
-		t.Error("a Mailer's send queue declared for its events")
+		t.Errorf("a send queue is named %q, want herald_email", q.name)
 	}
 	if q := NewEmailEvents(nil, Config{}); q.name != "herald_email_events" {
 		t.Errorf("an events queue is named %q, want herald_email_events", q.name)
