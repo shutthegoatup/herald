@@ -173,12 +173,16 @@ func (q *Queue) Declare(ctx context.Context, d Scheduled, opts DeclareOptions) e
 	return q.drover.DeclareQueue(ctx, q.name, cfg)
 }
 
-// Register has the worker run d's attempts and abandon what drover gives up on. d is what
-// the queue was declared for: a *publisher.Client, whose attempts need the worker on herald's
+// Register has the worker run d's attempts and abandon what drover gives up on. It panics
+// if d is for another run kind than q. d must be what the queue was declared for: a
+// *publisher.Client, whose attempts need the worker on herald's
 // database, or publisher.Via one in another process, for a worker that has no database, such
 // as one on drover's HTTP transport; an *email.Mailer or an *sms.Texter; or the
 // EventApplier of either.
 func (q *Queue) Register(w *drover.Worker, d herald.Deliverer, opts ...drover.WorkOption) {
+	if got := d.RunKind(); got != q.kind {
+		panic(fmt.Sprintf("heralddrover: queue %q is for %s runs, not %s runs", q.name, q.kind, got))
+	}
 	r := runner{client: d, logger: q.logger}
 	drover.Work(w, q.name, r.attempt, opts...)
 	drover.Work(w, q.abandoned(), r.abandon)

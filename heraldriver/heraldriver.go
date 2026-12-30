@@ -106,6 +106,21 @@ const (
 	textEvents              // a Texter's events
 )
 
+func (k kind) runKind() herald.RunKind {
+	switch k {
+	case emails:
+		return herald.RunEmail
+	case emailEvents:
+		return herald.RunEmailEvent
+	case texts:
+		return herald.RunText
+	case textEvents:
+		return herald.RunTextEvent
+	default:
+		return herald.RunWebhook
+	}
+}
+
 // New returns a Queue on the River client, which must be on herald's database and have a
 // pool, for the sweep. It may be insert-only.
 func New(client *river.Client[pgx.Tx], cfg Config) *Queue {
@@ -305,13 +320,17 @@ func (q *Queue) Enqueue(ctx context.Context, tx pgx.Tx, runs []herald.Run) error
 	return err
 }
 
-// Register adds the workers that run d's attempts and the sweep. d is what the queue was
-// made for: a *publisher.Client, or publisher.Via one in another process; an *email.Mailer or an
+// Register adds the workers that run d's attempts and the sweep. It returns an error when
+// d's run kind does not match the queue. d must be the deliverer the queue was made for: a
+// *publisher.Client, or publisher.Via one in another process; an *email.Mailer or an
 // *sms.Texter; or the EventApplier of either. Every River client that is started on
 // herald's database must have them, and SweepJob among its periodic jobs: River's rescuer and periodic jobs run on whichever
 // client is elected leader, and its rescuer discards a stuck job whose kind the leader
 // can't work.
 func (q *Queue) Register(workers *river.Workers, d herald.Deliverer) error {
+	if got, want := d.RunKind(), q.kind.runKind(); got != want {
+		return fmt.Errorf("heraldriver: queue %q is for %s runs, not %s runs", q.queue, want, got)
+	}
 	switch q.kind {
 	case emails:
 		return register[emailArgs, emailSweepArgs](q, workers, d)

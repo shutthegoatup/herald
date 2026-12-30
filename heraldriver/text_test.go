@@ -104,7 +104,7 @@ func TestEveryKindRegistersTogether(t *testing.T) {
 	t.Parallel()
 	workers := river.NewWorkers()
 	for _, q := range []*Queue{New(nil, Config{}), NewEmail(nil, Config{}), NewEmailEvents(nil, Config{}), NewText(nil, Config{}), NewTextEvents(nil, Config{})} {
-		if err := q.Register(workers, nil); err != nil {
+		if err := q.Register(workers, testDeliverer{kind: q.kind.runKind()}); err != nil {
 			t.Errorf("registering %s: %v", q.queue, err)
 		}
 	}

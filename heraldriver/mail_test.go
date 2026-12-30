@@ -103,13 +103,13 @@ func (q mailQueue) Work(t testing.TB, m *email.Mailer, concurrency int) func() {
 func TestAClientAndAMailerRegisterTogether(t *testing.T) {
 	t.Parallel()
 	workers := river.NewWorkers()
-	if err := New(nil, Config{}).Register(workers, nil); err != nil {
+	if err := New(nil, Config{}).Register(workers, testDeliverer{kind: herald.RunWebhook}); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewEmail(nil, Config{}).Register(workers, nil); err != nil {
+	if err := NewEmail(nil, Config{}).Register(workers, testDeliverer{kind: herald.RunEmail}); err != nil {
 		t.Errorf("registering a Mailer's workers beside a Client's: %v", err)
 	}
-	if err := NewEmailEvents(nil, Config{}).Register(workers, nil); err != nil {
+	if err := NewEmailEvents(nil, Config{}).Register(workers, testDeliverer{kind: herald.RunEmailEvent}); err != nil {
 		t.Errorf("registering a Mailer's events' workers beside its sends': %v", err)
 	}
 	if New(nil, Config{}).SweepJob() == nil || NewEmail(nil, Config{}).queue != "herald_email" {
