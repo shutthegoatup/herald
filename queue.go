@@ -74,6 +74,8 @@ const (
 // Deliverer makes and abandons runs' attempts, for a queue's workers: a *publisher.Client,
 // what publisher.Via returns, an *email.Mailer, an *sms.Texter, or the EventApplier of either.
 type Deliverer interface {
+	// RunKind is the kind of run this deliverer attempts.
+	RunKind() RunKind
 	Attempt(ctx context.Context, run RunID) (Next, error)
 	Abandon(ctx context.Context, runs ...RunID) error
 }

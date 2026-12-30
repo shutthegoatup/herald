@@ -221,6 +221,9 @@ type via struct {
 	sender *webhooks.Sender
 }
 
+// RunKind is herald.RunWebhook.
+func (via) RunKind() herald.RunKind { return herald.RunWebhook }
+
 func (v via) Attempt(ctx context.Context, run herald.RunID) (herald.Next, error) {
 	p, err := v.Prepare(ctx, run)
 	if err != nil {
